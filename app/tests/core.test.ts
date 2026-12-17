@@ -36,6 +36,7 @@ import {
   redactCloudBillingAccount,
   signAliyunAcs3,
   signAwsV4,
+  signHuaweiSdkHmac,
   signTencentTc3
 } from '../src/main/cloudSigners.ts'
 
@@ -365,9 +366,25 @@ describe('Multi-cloud request signers, redaction, budget alerts & currency aggre
       tc.Authorization,
       /^TC3-HMAC-SHA256 Credential=AKIDExample\/2026-12-17\/billing\/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=[0-9a-f]{64}$/
     )
+
+    const hw = signHuaweiSdkHmac({
+      method: 'GET',
+      host: 'bss.myhuaweicloud.com',
+      path: '/v2/promotions/benefits/coupons',
+      query: { status: '1', limit: '100' },
+      accessKey: 'HWAKEXAMPLE123',
+      secretKey: 'HWSKEXAMPLE456',
+      now: fixedDate
+    })
+    assert.equal(hw.queryString, 'limit=100&status=1')
+    assert.equal(hw.headers['X-Sdk-Date'], '20261217T100000Z')
+    assert.match(
+      hw.headers.Authorization,
+      /^SDK-HMAC-SHA256 Access=HWAKEXAMPLE123, SignedHeaders=content-type;host;x-sdk-date, Signature=[0-9a-f]{64}$/
+    )
   })
 
-  it('redacts all 5 cloud provider secrets over IPC and preserves them on partial edit', () => {
+  it('redacts all 6 cloud provider secrets over IPC and preserves them on partial edit', () => {
     const stored: CloudBillingAccount = {
       id: 'aws-1',
       name: 'AWS Prod',
@@ -377,16 +394,22 @@ describe('Multi-cloud request signers, redaction, budget alerts & currency aggre
       autoRefreshMinutes: 720,
       creditGrants: [],
       awsAccessKeyId: 'AKIA123',
-      awsSecretAccessKey: 'SUPER_SECRET_AWS_KEY'
+      awsSecretAccessKey: 'SUPER_SECRET_AWS_KEY',
+      huaweiAccessKey: 'HWAK123',
+      huaweiSecretKey: 'SUPER_SECRET_HW_KEY'
     }
     const dto = redactCloudBillingAccount(stored)
     assert.equal(dto.awsSecretAccessKey, undefined)
     assert.equal(dto.hasAwsSecret, true)
+    assert.equal(dto.huaweiSecretKey, undefined)
+    assert.equal(dto.hasHuaweiSecret, true)
 
     const merged = mergeCloudBillingSecrets({ ...dto, monthlyBudget: 50 }, stored)
     assert.equal(merged.awsSecretAccessKey, 'SUPER_SECRET_AWS_KEY')
+    assert.equal(merged.huaweiSecretKey, 'SUPER_SECRET_HW_KEY')
     assert.equal(merged.monthlyBudget, 50)
     assert.equal('hasAwsSecret' in merged, false)
+    assert.equal('hasHuaweiSecret' in merged, false)
   })
 
   it('evaluates budget over/warn/low-credit/expiring alerts and groups totals strictly by currency', () => {

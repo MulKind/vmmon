@@ -19,6 +19,7 @@ import {
   mergeCloudBillingSecrets,
   signAliyunAcs3,
   signAwsV4,
+  signHuaweiSdkHmac,
   signTencentTc3
 } from './cloudSigners'
 import { notificationHub } from './notifier'
@@ -791,6 +792,214 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
   })
 }
 
+// ---------- 6. Huawei Cloud BSS v2 Provider (SDK-HMAC-SHA256) ----------
+
+async function huaweiBssCall(
+  acc: CloudBillingAccount,
+  method: 'GET' | 'POST',
+  apiPath: string,
+  opts: { query?: Record<string, string>; body?: Record<string, unknown> } = {}
+): Promise<Record<string, unknown>> {
+  const accessKey = (acc.huaweiAccessKey || '').trim()
+  const secretKey = (acc.huaweiSecretKey || '').trim()
+  if (!accessKey || !secretKey) {
+    throw new Error('请填写华为云 Access Key (AK) 与 Secret Key (SK)')
+  }
+  const host = acc.huaweiSite === 'intl' ? 'bss-intl.myhuaweicloud.com' : 'bss.myhuaweicloud.com'
+  const bodyStr = opts.body ? JSON.stringify(opts.body) : ''
+  const signed = signHuaweiSdkHmac({
+    method,
+    host,
+    path: apiPath,
+    query: opts.query,
+    accessKey,
+    secretKey,
+    body: bodyStr
+  })
+  const url = `https://${host}${apiPath}${signed.queryString ? '?' + signed.queryString : ''}`
+  const res = await httpsWithFallback(url, {
+    method,
+    headers: signed.headers,
+    body: bodyStr || undefined,
+    timeoutMs: 20000
+  })
+  const json = (res.json || {}) as Record<string, unknown>
+  if (res.status >= 400 || json.error_code) {
+    const msg = String(json.error_msg || json.error_code || res.text.slice(0, 220) || `HTTP ${res.status}`)
+    throw new Error(`华为云 ${apiPath} 调用失败 (${res.status}): ${msg}`)
+  }
+  return json
+}
+
+async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const now = new Date()
+  const curCycle = currentDashMonth(now)
+  const prevCycle = prevDashMonth(now)
+  const warnings: string[] = []
+
+  const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
+    huaweiBssCall(acc, 'GET', '/v2/accounts/customer-accounts/balances'),
+    huaweiBssCall(acc, 'POST', '/v2/bills/customer-bills/monthly-sum', {
+      body: { bill_cycle: curCycle, method: 'onself', limit: 100 }
+    }),
+    huaweiBssCall(acc, 'POST', '/v2/bills/customer-bills/monthly-sum', {
+      body: { bill_cycle: prevCycle, method: 'onself', limit: 100 }
+    }).catch(() => null),
+    huaweiBssCall(acc, 'GET', '/v2/promotions/benefits/coupons', {
+      query: { status: '1', limit: '100' }
+    }).catch((e) => {
+      warnings.push(`未能拉取华为云优惠券明细（${(e as Error).message}），可检查 IAM 是否授予 BSS 只读权限。`)
+      return null
+    })
+  ])
+
+  type HwBalance = { account_type?: number; amount?: number; currency?: string }
+  const balances = (balRes.account_balances as HwBalance[]) || []
+  let cashBalance = 0
+  let bonusBalance = 0
+  let currency = (String(balRes.currency || curBillRes.currency || acc.currency || (acc.huaweiSite === 'intl' ? 'USD' : 'CNY'))).toUpperCase()
+
+  for (const b of balances) {
+    if (b.currency) currency = String(b.currency).toUpperCase()
+    // account_type: 1 = cash, 3 = bonus/promotional balance
+    if (b.account_type === 1) cashBalance += num(b.amount)
+    else if (b.account_type === 3) bonusBalance += num(b.amount)
+  }
+
+  type HwBillItem = {
+    cloud_service_type_name?: string
+    service_type_name?: string
+    official_amount?: number
+    discount_amount?: number
+    coupon_amount?: number
+    cash_amount?: number
+    credit_amount?: number
+    consume_amount?: number
+  }
+  const curItems = (curBillRes.bill_sums as HwBillItem[]) || []
+  const prevItems = (prevBillRes?.bill_sums as HwBillItem[]) || []
+
+  let monthGross = 0
+  let monthCoupon = 0
+  let monthDiscount = 0
+  let monthNet = 0
+  const svcMap = new Map<string, { gross: number; credits: number; net: number }>()
+
+  for (const it of curItems) {
+    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount))
+    const official = Math.max(consume, num(it.official_amount ?? consume))
+    const coupon = Math.max(0, num(it.coupon_amount))
+    const discount = Math.max(0, num(it.discount_amount))
+    const net = num(it.cash_amount != null ? num(it.cash_amount) + num(it.credit_amount) : consume - coupon)
+    monthGross += official
+    monthCoupon += coupon
+    monthDiscount += discount
+    monthNet += net
+    const name = it.cloud_service_type_name || it.service_type_name || '其他云服务'
+    const entry = svcMap.get(name) || { gross: 0, credits: 0, net: 0 }
+    entry.gross += official
+    entry.credits += coupon + discount
+    entry.net += net
+    svcMap.set(name, entry)
+  }
+
+  let prevMonthGross = 0
+  let prevMonthNet = 0
+  for (const it of prevItems) {
+    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount))
+    prevMonthGross += Math.max(consume, num(it.official_amount ?? consume))
+    prevMonthNet += num(it.cash_amount != null ? num(it.cash_amount) + num(it.credit_amount) : consume - num(it.coupon_amount))
+  }
+
+  type HwCoupon = {
+    coupon_id?: string
+    coupon_name?: string
+    face_value?: number
+    balance?: number
+    expire_time?: string
+  }
+  const rawCoupons = (couponRes?.user_coupons as HwCoupon[]) || []
+  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
+    const total = Math.max(0, num(c.face_value))
+    const remaining = Math.max(0, num(c.balance ?? c.face_value))
+    return {
+      id: c.coupon_id || `hw-c-${idx}`,
+      name: c.coupon_name || `华为云代金券 #${idx + 1}`,
+      total,
+      used: Math.max(0, total - remaining),
+      remaining,
+      expiresAt: c.expire_time ? c.expire_time.slice(0, 10) : undefined,
+      expired: false
+    }
+  })
+  if (bonusBalance > 0) {
+    grantsBreakdown.unshift({
+      id: 'hw-bonus',
+      name: '华为云奖励金/赠送余额',
+      total: bonusBalance,
+      used: 0,
+      remaining: bonusBalance,
+      expired: false
+    })
+  }
+
+  const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
+  const totalCreditUsed = grantsBreakdown.reduce((s, g) => s + g.used, 0)
+  const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+  const expiries = grantsBreakdown
+    .map((g) => g.expiresAt)
+    .filter((d): d is string => Boolean(d))
+    .sort()
+
+  const dayOfMonth = Math.max(1, now.getDate())
+  const dailyBurnRate7d = monthGross / dayOfMonth
+  const availablePool = totalCreditRemaining + cashBalance
+  const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
+
+  const byService = [...svcMap.entries()]
+    .map(([service, v]) => ({
+      service,
+      gross: Number(v.gross.toFixed(2)),
+      credits: Number(v.credits.toFixed(2)),
+      net: Number(v.net.toFixed(2))
+    }))
+    .sort((a, b) => b.gross - a.gross)
+
+  return finalizeSummary(acc, {
+    fetchedAt: Date.now(),
+    mode: 'bigquery',
+    currency,
+    invoiceMonth: currentYearMonth(now),
+    account: {
+      name: `huawei/${acc.name}`,
+      displayName: `华为云 (${acc.huaweiSite === 'intl' ? '国际站' : '中国站'} · ${acc.huaweiAccessKey?.slice(0, 8)}***)`,
+      open: true,
+      billingAccountId: acc.huaweiAccessKey ? `${acc.huaweiAccessKey.slice(0, 8)}***` : 'HuaweiCloud'
+    },
+    accounts: [],
+    cashBalance: Number(cashBalance.toFixed(2)),
+    monthGrossCost: Number(monthGross.toFixed(2)),
+    monthPromoDeduction: Number(monthCoupon.toFixed(2)),
+    monthOtherDiscounts: Number(monthDiscount.toFixed(2)),
+    monthNetCost: Number(monthNet.toFixed(2)),
+    prevMonthGrossCost: Number(prevMonthGross.toFixed(2)),
+    prevMonthNetCost: Number(prevMonthNet.toFixed(2)),
+    totalCreditGranted: Number(totalCreditGranted.toFixed(2)),
+    totalCreditUsed: Number(totalCreditUsed.toFixed(2)),
+    totalCreditRemaining: Number(totalCreditRemaining.toFixed(2)),
+    earliestExpiry: expiries[0] || null,
+    dailyBurnRate7d,
+    estimatedRunwayDays,
+    grantsBreakdown,
+    discoveredCredits: monthCoupon > 0 ? [{ name: '华为云代金券抵扣', type: 'PROMOTION', allTimeApplied: monthCoupon, monthApplied: monthCoupon }] : [],
+    dailyTrend: [],
+    byService,
+    byProject: [],
+    topSkus: [],
+    warnings
+  })
+}
+
 // ---------- Multi-Cloud Demo Summary Generator ----------
 
 export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSummary {
@@ -801,7 +1010,7 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
 
   const now = new Date()
   const ym = currentYearMonth(now)
-  const isCny = acc.provider === 'aliyun' || acc.provider === 'tencent'
+  const isCny = acc.provider === 'aliyun' || acc.provider === 'tencent' || (acc.provider === 'huawei' && acc.huaweiSite !== 'intl')
   const currency = (acc.currency || (isCny ? 'CNY' : 'USD')).toUpperCase()
   const scale = isCny ? 7.2 : 1
 
@@ -833,6 +1042,13 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
       grantName: '腾讯云赠送金与代金券',
       grantTotal: 200,
       cash: 188.5
+    },
+    huawei: {
+      title: '华为云演示账户',
+      services: [['弹性云服务器 ECS', 0.50], ['云耀云服务器 HECS', 0.28], ['弹性公网 IP / 带宽', 0.14], ['对象存储服务 OBS', 0.08]],
+      grantName: '华为云优惠券与代金券',
+      grantTotal: 250,
+      cash: 210.0
     }
   }
 
@@ -947,6 +1163,7 @@ export class CloudBillingManager extends EventEmitter {
     if (acc.provider === 'azure') return Boolean(acc.azureTenantId && acc.azureClientId && acc.azureClientSecret && acc.azureSubscriptionId)
     if (acc.provider === 'aliyun') return Boolean(acc.aliyunAccessKeyId && acc.aliyunAccessKeySecret)
     if (acc.provider === 'tencent') return Boolean(acc.tencentSecretId && acc.tencentSecretKey)
+    if (acc.provider === 'huawei') return Boolean(acc.huaweiAccessKey && acc.huaweiSecretKey)
     return false
   }
 
@@ -990,7 +1207,11 @@ export class CloudBillingManager extends EventEmitter {
     const existing = store.getCloudBillingAccount(id)
     const candidate = mergeCloudBillingSecrets({ ...incoming, id }, existing)
     candidate.name = (candidate.name || `${candidate.provider.toUpperCase()} 账户`).trim()
-    candidate.currency = (candidate.currency || (candidate.provider === 'aliyun' || candidate.provider === 'tencent' ? 'CNY' : 'USD')).toUpperCase()
+    const defaultCny =
+      candidate.provider === 'aliyun' ||
+      candidate.provider === 'tencent' ||
+      (candidate.provider === 'huawei' && candidate.huaweiSite !== 'intl')
+    candidate.currency = (candidate.currency || (defaultCny ? 'CNY' : 'USD')).toUpperCase()
     if (!Array.isArray(candidate.creditGrants)) candidate.creditGrants = []
 
     // Strict in-memory validation BEFORE writing to disk
@@ -1077,6 +1298,7 @@ export class CloudBillingManager extends EventEmitter {
       else if (acc.provider === 'azure') summary = await fetchAzureAccountSummary(acc)
       else if (acc.provider === 'aliyun') summary = await fetchAliyunAccountSummary(acc)
       else if (acc.provider === 'tencent') summary = await fetchTencentAccountSummary(acc)
+      else if (acc.provider === 'huawei') summary = await fetchHuaweiAccountSummary(acc)
       else throw new Error(`不支持的云厂商: ${acc.provider}`)
     } else {
       throw new Error('该云账户尚未配置数据源')

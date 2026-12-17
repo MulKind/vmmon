@@ -18,7 +18,8 @@ const PROVIDERS: { id: CloudProvider; label: string; defaultCurrency: string; de
   { id: 'aws', label: 'AWS Cost Explorer', defaultCurrency: 'USD', defaultInterval: 720, color: '#FF9900' },
   { id: 'azure', label: 'Microsoft Azure', defaultCurrency: 'USD', defaultInterval: 60, color: '#0078D4' },
   { id: 'aliyun', label: '阿里云 (Aliyun)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#FF6A00' },
-  { id: 'tencent', label: '腾讯云 (Tencent)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#00A4FF' }
+  { id: 'tencent', label: '腾讯云 (Tencent)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#00A4FF' },
+  { id: 'huawei', label: '华为云 (Huawei)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#CF0A2C' }
 ]
 
 function buildInitial(): CloudBillingAccount {
@@ -59,6 +60,7 @@ function switchProvider(p: CloudProvider): void {
   f.autoRefreshMinutes = meta.defaultInterval
   if (p === 'gcp' && !f.gcpDatasetId) f.gcpDatasetId = 'billing_export'
   if (p === 'aws' && !f.awsRegion) f.awsRegion = 'us-east-1'
+  if (p === 'huawei' && !f.huaweiSite) f.huaweiSite = 'cn'
 }
 
 async function pickJsonFile(): Promise<void> {
@@ -125,6 +127,9 @@ async function save(): Promise<void> {
     } else if (f.provider === 'tencent') {
       if (!f.tencentSecretId?.trim()) return toast('请填写腾讯云 SecretId', 'error')
       if (!f.tencentSecretKey && !f.hasTencentSecret) return toast('请填写腾讯云 SecretKey', 'error')
+    } else if (f.provider === 'huawei') {
+      if (!f.huaweiAccessKey?.trim()) return toast('请填写华为云 Access Key (AK)', 'error')
+      if (!f.huaweiSecretKey && !f.hasHuaweiSecret) return toast('请填写华为云 Secret Key (SK)', 'error')
     }
   }
 
@@ -214,6 +219,10 @@ async function removeAccount(): Promise<void> {
           <template v-else-if="f.provider === 'tencent'">
             <b>腾讯云 Billing 只读权限</b>
             <p class="muted">在 CAM 控制台创建子账号并授予 <code>QcloudFinanceReadOnlyAccess</code>（或账单只读策略），即可直接读取现金余额、赠送金、代金券及按产品月账单。</p>
+          </template>
+          <template v-else-if="f.provider === 'huawei'">
+            <b>华为云 BSS 费用中心只读权限</b>
+            <p class="muted">在华为云「统一身份认证 IAM → 访问密钥」生成 AK/SK，并为该 IAM 用户授予 <code>BSS ReadOnlyAccess</code> 策略，即可直接读取现金余额、奖励金、可用优惠券及按云服务月度汇总账单（支持中国站与国际站）。</p>
           </template>
         </div>
 
@@ -377,6 +386,36 @@ async function removeAccount(): Promise<void> {
               </div>
             </div>
           </template>
+
+          <!-- Huawei Cloud -->
+          <template v-else-if="f.provider === 'huawei'">
+            <div class="grid2">
+              <div>
+                <label>华为云 Access Key (AK)</label>
+                <input v-model.trim="f.huaweiAccessKey" class="mono" placeholder="输入 IAM Access Key" />
+              </div>
+              <div>
+                <label>华为云 Secret Key (SK，加密存储)</label>
+                <input
+                  v-model.trim="f.huaweiSecretKey"
+                  type="password"
+                  class="mono"
+                  :placeholder="f.hasHuaweiSecret ? '已加密保存（留空保持不变）' : '输入 IAM Secret Key'"
+                />
+              </div>
+            </div>
+            <div>
+              <label>站点区域</label>
+              <div class="seg">
+                <button :class="{ on: (f.huaweiSite || 'cn') === 'cn' }" @click="f.huaweiSite = 'cn'; f.currency = 'CNY'">
+                  中国站 (bss.myhuaweicloud.com · CNY)
+                </button>
+                <button :class="{ on: f.huaweiSite === 'intl' }" @click="f.huaweiSite = 'intl'; f.currency = 'USD'">
+                  国际站 (bss-intl.myhuaweicloud.com · USD)
+                </button>
+              </div>
+            </div>
+          </template>
         </template>
 
         <!-- Budget, Alerts & Refresh -->
@@ -419,12 +458,12 @@ async function removeAccount(): Promise<void> {
         </div>
 
         <!-- Optional Manual Credit Grants (primarily for GCP / AWS / Azure where API doesn't expose initial wallet) -->
-        <div v-if="f.provider !== 'aliyun' && f.provider !== 'tencent'" class="section-box">
+        <div v-if="f.provider !== 'aliyun' && f.provider !== 'tencent' && f.provider !== 'huawei'" class="section-box">
           <div class="row" style="margin-bottom: 6px">
             <div class="grow">
               <b style="font-size: 13px">手动/同步赠金池（可选，无赠金请留空）</b>
               <div class="dim" style="font-size: 11.5px">
-                阿里云与腾讯云会自动从 API 拉取真实代金券/赠送金；GCP/AWS/Azure 如持有赠金可在此手动登记。
+                阿里云、腾讯云与华为云会自动从 API 拉取真实代金券/优惠券；GCP/AWS/Azure 如持有赠金可在此手动登记。
               </div>
             </div>
             <button v-if="f.creditGrants.length" class="sm danger" @click="f.creditGrants = []">清空</button>

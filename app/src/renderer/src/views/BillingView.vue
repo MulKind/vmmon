@@ -15,7 +15,8 @@ const PROVIDER_META: Record<CloudProvider, { name: string; short: string; color:
   aws: { name: 'AWS', short: 'AWS', color: '#FF9900', consoleUrl: 'https://us-east-1.console.aws.amazon.com/costmanagement/home' },
   azure: { name: 'Azure', short: 'Azure', color: '#0078D4', consoleUrl: 'https://portal.azure.com/#view/Microsoft_Azure_CostManagement/Menu/~/costanalysis' },
   aliyun: { name: '阿里云', short: '阿里云', color: '#FF6A00', consoleUrl: 'https://billing-cost.console.aliyun.com/home' },
-  tencent: { name: '腾讯云', short: '腾讯云', color: '#00A4FF', consoleUrl: 'https://console.cloud.tencent.com/expense/rmc/accountinfo' }
+  tencent: { name: '腾讯云', short: '腾讯云', color: '#00A4FF', consoleUrl: 'https://console.cloud.tencent.com/expense/rmc/accountinfo' },
+  huawei: { name: '华为云', short: '华为云', color: '#CF0A2C', consoleUrl: 'https://account.huaweicloud.com/usercenter/#/userindex/allview' }
 }
 
 const CURRENCY_SYM: Record<string, string> = {
@@ -141,6 +142,10 @@ function openProviderConsole(acc: CloudBillingAccount, creditsOnly = false): voi
     openGcpConsoleTab(url, creditsOnly ? 'GCP 赠金明细 (Credits)' : 'GCP 结算总览')
     return
   }
+  if (acc.provider === 'huawei' && acc.huaweiSite === 'intl') {
+    void window.api.openExternal('https://account-intl.huaweicloud.com/usercenter/#/userindex/allview')
+    return
+  }
   void window.api.openExternal(PROVIDER_META[acc.provider].consoleUrl)
 }
 
@@ -219,6 +224,18 @@ async function addDemoSuite(): Promise<void> {
         budgetAlertPct: 80,
         autoRefreshMinutes: 60,
         creditGrants: []
+      },
+      {
+        id: '',
+        name: '华为云演示账号',
+        provider: 'huawei',
+        mode: 'demo',
+        currency: 'CNY',
+        monthlyBudget: 220,
+        budgetAlertPct: 80,
+        autoRefreshMinutes: 60,
+        creditGrants: [],
+        huaweiSite: 'cn'
       }
     ]
     for (const d of demos) {
@@ -227,7 +244,7 @@ async function addDemoSuite(): Promise<void> {
       if (res.summary) state.cloudBillingSummaries[res.account.id] = res.summary
     }
     activeView.value = 'all'
-    toast('已生成多云演示账单（GCP / AWS / 阿里云 / 腾讯云）', 'ok')
+    toast('已生成多云演示账单（GCP / AWS / 阿里云 / 腾讯云 / 华为云）', 'ok')
   } catch (e) {
     toast(errMsg(e), 'error')
   } finally {
@@ -319,7 +336,7 @@ onBeforeUnmount(() => {
           <span v-if="accounts.length" class="badge">{{ accounts.length }} 个云账户</span>
         </h2>
         <div class="sub muted">
-          统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 消费、赠金/代金券余额与月度预算告警（按币种精确分列）
+          统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云 消费、赠金/代金券余额与月度预算告警（按币种精确分列）
         </div>
       </div>
       <div class="grow" />
@@ -353,7 +370,7 @@ onBeforeUnmount(() => {
       <div class="big">☁️</div>
       <h2>统一管理你的多云账单、赠金余额与月度预算告警</h2>
       <p class="muted">
-        原生支持 <b>GCP (BigQuery)</b>、<b>AWS (Cost Explorer)</b>、<b>Azure (Cost Management)</b>、<b>阿里云 (BSSOpenApi)</b> 与 <b>腾讯云 (Billing v3)</b>，全部采用只读 API 与系统级加密存储，支持月度预算超支桌面通知告警。
+        原生支持 <b>GCP (BigQuery)</b>、<b>AWS (Cost Explorer)</b>、<b>Azure (Cost Management)</b>、<b>阿里云 (BSSOpenApi)</b>、<b>腾讯云 (Billing v3)</b> 与 <b>华为云 (BSS v2)</b>，全部采用只读 API 与系统级加密存储，支持月度预算超支桌面通知告警。
       </p>
       <div class="row" style="justify-content: center; flex-wrap: wrap; gap: 10px">
         <button class="primary" @click="openAddDialog">＋ 添加第一个云账户</button>

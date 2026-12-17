@@ -198,6 +198,59 @@ export function signTencentTc3(input: TencentTc3SignInput): Record<string, strin
   return headers
 }
 
+// ---------- Huawei Cloud SDK-HMAC-SHA256 ----------
+
+export interface HuaweiSdkSignInput {
+  method: 'GET' | 'POST'
+  host: string
+  path: string
+  query?: Record<string, string>
+  accessKey: string
+  secretKey: string
+  body?: string
+  now?: Date
+}
+
+export function signHuaweiSdkHmac(input: HuaweiSdkSignInput): { queryString: string; headers: Record<string, string> } {
+  const now = input.now || new Date()
+  const xSdkDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '') // YYYYMMDDTHHMMSSZ
+  const body = input.body || ''
+  const hashedPayload = sha256Hex(body)
+  const contentType = 'application/json;charset=UTF-8'
+
+  // Huawei Cloud SDK-HMAC-SHA256 requires canonicalUri to start and end with '/'
+  const normalizedPath = input.path.startsWith('/') ? input.path : '/' + input.path
+  const canonicalUri = normalizedPath.endsWith('/') ? normalizedPath : normalizedPath + '/'
+
+  const queryString = Object.entries(input.query || {})
+    .filter(([, v]) => v !== undefined && v !== '')
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${rfc3986Encode(k)}=${rfc3986Encode(v)}`)
+    .join('&')
+
+  const canonicalHeaders = `content-type:${contentType}\nhost:${input.host}\nx-sdk-date:${xSdkDate}\n`
+  const signedHeaders = 'content-type;host;x-sdk-date'
+  const canonicalRequest = [
+    input.method,
+    canonicalUri,
+    queryString,
+    canonicalHeaders,
+    signedHeaders,
+    hashedPayload
+  ].join('\n')
+
+  const stringToSign = ['SDK-HMAC-SHA256', xSdkDate, sha256Hex(canonicalRequest)].join('\n')
+  const signature = hmacHex(input.secretKey, stringToSign)
+
+  const headers: Record<string, string> = {
+    Host: input.host,
+    'Content-Type': contentType,
+    'X-Sdk-Date': xSdkDate,
+    Authorization: `SDK-HMAC-SHA256 Access=${input.accessKey}, SignedHeaders=${signedHeaders}, Signature=${signature}`
+  }
+  return { queryString, headers }
+}
+
 // ---------- Multi-Cloud Credential Redaction & Merging ----------
 
 export const CLOUD_SECRET_FIELDS = [
@@ -206,7 +259,8 @@ export const CLOUD_SECRET_FIELDS = [
   'awsSessionToken',
   'azureClientSecret',
   'aliyunAccessKeySecret',
-  'tencentSecretKey'
+  'tencentSecretKey',
+  'huaweiSecretKey'
 ] as const
 
 export function redactCloudBillingAccount(acc: CloudBillingAccount): CloudBillingAccount {
@@ -218,11 +272,13 @@ export function redactCloudBillingAccount(acc: CloudBillingAccount): CloudBillin
     azureClientSecret: undefined,
     aliyunAccessKeySecret: undefined,
     tencentSecretKey: undefined,
+    huaweiSecretKey: undefined,
     hasGcpKey: Boolean(acc.gcpServiceAccountJson),
     hasAwsSecret: Boolean(acc.awsSecretAccessKey),
     hasAzureSecret: Boolean(acc.azureClientSecret),
     hasAliyunSecret: Boolean(acc.aliyunAccessKeySecret),
-    hasTencentSecret: Boolean(acc.tencentSecretKey)
+    hasTencentSecret: Boolean(acc.tencentSecretKey),
+    hasHuaweiSecret: Boolean(acc.huaweiSecretKey)
   }
 }
 
@@ -251,6 +307,9 @@ export function mergeCloudBillingSecrets(
     if (!merged.tencentSecretKey && !merged.clearTencentSecret && existing.tencentSecretKey) {
       merged.tencentSecretKey = existing.tencentSecretKey
     }
+    if (!merged.huaweiSecretKey && !merged.clearHuaweiSecret && existing.huaweiSecretKey) {
+      merged.huaweiSecretKey = existing.huaweiSecretKey
+    }
   }
   delete merged.hasGcpKey
   delete merged.clearGcpKey
@@ -262,6 +321,8 @@ export function mergeCloudBillingSecrets(
   delete merged.clearAliyunSecret
   delete merged.hasTencentSecret
   delete merged.clearTencentSecret
+  delete merged.hasHuaweiSecret
+  delete merged.clearHuaweiSecret
   return merged
 }
 
@@ -282,7 +343,8 @@ const PROVIDER_LABELS: Record<CloudProvider, string> = {
   aws: 'AWS',
   azure: 'Azure',
   aliyun: '阿里云',
-  tencent: '腾讯云'
+  tencent: '腾讯云',
+  huawei: '华为云'
 }
 
 export function evaluateBillingAlerts(

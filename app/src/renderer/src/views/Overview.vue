@@ -104,7 +104,7 @@ async function addDemo(): Promise<void> {
                   {{ state.budgetAlerts[0].title }}
                 </span>
               </template>
-              <template v-else>按币种汇总 GCP / AWS / Azure / 阿里云 / 腾讯云</template>
+              <template v-else>按币种汇总 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云</template>
             </div>
           </div>
         </div>
@@ -128,7 +128,7 @@ async function addDemo(): Promise<void> {
           <div>
             <b>多云账单与预算告警中心</b>
             <div class="muted" style="font-size: 12px">
-              统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 消费、赠金/代金券余额与月度预算超支告警
+              统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云 消费、赠金/代金券余额与月度预算超支告警
             </div>
           </div>
         </div>

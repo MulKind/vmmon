@@ -326,7 +326,7 @@ export interface GcpBillingSummary {
 
 // ---------- Multi-Cloud Billing Center & Budget Alerts ----------
 
-export type CloudProvider = 'gcp' | 'aws' | 'azure' | 'aliyun' | 'tencent'
+export type CloudProvider = 'gcp' | 'aws' | 'azure' | 'aliyun' | 'tencent' | 'huawei'
 
 export interface CloudBillingAccount {
   id: string
@@ -383,6 +383,14 @@ export interface CloudBillingAccount {
   tencentSecretKey?: string
   hasTencentSecret?: boolean
   clearTencentSecret?: boolean
+
+  // Huawei Cloud (BSS v2 SDK-HMAC-SHA256)
+  huaweiAccessKey?: string
+  huaweiSecretKey?: string
+  /** 'cn' = bss.myhuaweicloud.com (default), 'intl' = bss-intl.myhuaweicloud.com */
+  huaweiSite?: 'cn' | 'intl'
+  hasHuaweiSecret?: boolean
+  clearHuaweiSecret?: boolean
 }
 
 export interface BudgetStatus {
