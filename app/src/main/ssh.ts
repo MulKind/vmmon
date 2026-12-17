@@ -10,19 +10,34 @@ export { computeHostFingerprint, verifyOrPinHostKey }
 /** Open a raw TCP socket to host:port through an HTTP CONNECT or SOCKS5 proxy (or directly). */
 export function proxySocket(proxy: ProxySettings, host: string, port: number, timeoutMs = 15000): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
+    let settled = false
+
     if (proxy.type === 'none') {
       const s = net.connect({ host, port })
       const t = setTimeout(() => {
+        if (settled) return
+        settled = true
         s.destroy()
         reject(new Error(`连接 ${host}:${port} 超时`))
       }, timeoutMs)
       s.once('connect', () => {
+        if (settled) return
+        settled = true
         clearTimeout(t)
         resolve(s)
       })
-      s.once('error', (e) => {
+      // Keep a persistent error listener so post-connect / post-destroy socket errors never become uncaughtException
+      s.on('error', (e) => {
+        if (settled) return
+        settled = true
         clearTimeout(t)
         reject(e)
+      })
+      s.once('close', () => {
+        if (settled) return
+        settled = true
+        clearTimeout(t)
+        reject(new Error(`连接 ${host}:${port} 已关闭`))
       })
       return
     }
@@ -30,17 +45,20 @@ export function proxySocket(proxy: ProxySettings, host: string, port: number, ti
     const sock = net.connect({ host: proxy.host, port: proxy.port })
     let buf = Buffer.alloc(0)
     let stage = 0
-    const timer = setTimeout(() => fail(new Error(`通过代理 ${proxy.host}:${proxy.port} 连接 ${host}:${port} 超时`)), timeoutMs)
     const fail = (e: Error): void => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
-      sock.removeAllListeners('data')
+      sock.removeListener('data', onData)
       sock.destroy()
       reject(e)
     }
+    const timer = setTimeout(() => fail(new Error(`通过代理 ${proxy.host}:${proxy.port} 连接 ${host}:${port} 超时`)), timeoutMs)
     const done = (rest: Buffer): void => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
       sock.removeListener('data', onData)
-      sock.removeAllListeners('error')
       if (rest.length) sock.unshift(rest)
       resolve(sock)
     }
@@ -84,7 +102,9 @@ export function proxySocket(proxy: ProxySettings, host: string, port: number, ti
     }
 
     sock.on('data', onData)
-    sock.once('error', (e) => fail(new Error(`无法连接代理 ${proxy.host}:${proxy.port}: ${e.message}`)))
+    // Persistent error listener prevents ECONNRESET/EPIPE during or after handshake from throwing uncaughtException
+    sock.on('error', (e) => fail(new Error(`无法连接代理 ${proxy.host}:${proxy.port}: ${e.message}`)))
+    sock.once('close', () => fail(new Error(`代理 ${proxy.host}:${proxy.port} 提前关闭连接`)))
     sock.once('connect', () => {
       if (proxy.type === 'http') {
         sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`)
@@ -179,24 +199,45 @@ export class SshSession extends EventEmitter {
         return true
       }) as ConnectConfig['hostVerifier']
     }
-    if (vm.authType === 'key') {
-      if (!vm.privateKeyPath) throw new Error('未设置私钥文件')
-      cfg.privateKey = readFileSync(vm.privateKeyPath)
-      if (vm.passphrase) cfg.passphrase = vm.passphrase
-    } else if (vm.authType === 'password') {
-      cfg.password = vm.password
-      cfg.tryKeyboard = true
-    } else {
-      cfg.agent = process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : process.env.SSH_AUTH_SOCK
+    try {
+      if (vm.authType === 'key') {
+        if (!vm.privateKeyPath) throw new Error('未设置私钥文件')
+        cfg.privateKey = readFileSync(vm.privateKeyPath)
+        if (vm.passphrase) cfg.passphrase = vm.passphrase
+      } else if (vm.authType === 'password') {
+        cfg.password = vm.password
+        cfg.tryKeyboard = true
+      } else {
+        cfg.agent = process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : process.env.SSH_AUTH_SOCK
+      }
+    } catch (e) {
+      sock.destroy()
+      throw e
     }
 
+    const client = this.client
     await new Promise<void>((resolve, reject) => {
-      const onErr = (e: Error): void => {
-        sock.destroy()
-        reject(mismatchError || e)
-      }
-      this.client.once('ready', () => {
-        this.client.removeListener('error', onErr)
+      let settled = false
+      // Persistent error handler: ssh2 often emits multiple 'error' events when a host is unreachable
+      client.on('error', (e: Error) => {
+        if (!settled) {
+          settled = true
+          sock.destroy()
+          reject(mismatchError || e)
+        } else {
+          console.warn(`[ssh ${vm.name}]`, e.message)
+        }
+      })
+      client.once('close', () => {
+        if (!settled) {
+          settled = true
+          sock.destroy()
+          reject(mismatchError || new Error('SSH 连接在握手完成前已关闭'))
+        }
+      })
+      client.once('ready', () => {
+        if (settled) return
+        settled = true
         this.connected = true
         if (pendingPin) {
           vm.hostFingerprint = pendingPin
@@ -204,10 +245,9 @@ export class SshSession extends EventEmitter {
         }
         resolve()
       })
-      this.client.once('error', onErr)
       if (vm.authType === 'password') {
         let passwordSent = false
-        this.client.on('keyboard-interactive', (_n, _i, _l, prompts, finish) => {
+        client.on('keyboard-interactive', (_n, _i, _l, prompts, finish) => {
           if (passwordSent || !prompts.length || !prompts.some((p) => p.echo === false)) {
             finish([])
             return
@@ -216,11 +256,10 @@ export class SshSession extends EventEmitter {
           finish(prompts.map((p) => (p.echo === false ? vm.password || '' : '')))
         })
       }
-      this.client.connect(cfg)
+      client.connect(cfg)
     })
 
-    this.client.on('error', (e) => console.warn(`[ssh ${vm.name}]`, e.message))
-    this.client.on('close', () => {
+    client.on('close', () => {
       this.connected = false
       this.closeTunnels()
       this.emit('close')
@@ -254,6 +293,10 @@ export class SshSession extends EventEmitter {
         stream.stderr.on('data', (d: Buffer) => {
           stderr += d.toString()
           feed(d.toString())
+        })
+        stream.on('error', (e: Error) => {
+          if (timer) clearTimeout(timer)
+          reject(e)
         })
         stream.on('close', (code: number | null) => {
           if (timer) clearTimeout(timer)
@@ -316,6 +359,7 @@ export class SshSession extends EventEmitter {
     const sockets = new Set<net.Socket>()
     const server = net.createServer((local) => {
       sockets.add(local)
+      local.on('error', () => local.destroy())
       local.on('close', () => sockets.delete(local))
       local.setNoDelay(true)
       this.client.forwardOut('127.0.0.1', local.remotePort || 0, remoteHost, remotePort, (err, remote) => {
@@ -350,6 +394,7 @@ export class SshSession extends EventEmitter {
     } catch {
       localPort = await listen(0)
     }
+    server.on('error', (e) => console.warn(`[ssh tunnel ${key}]`, e.message))
     const t: Tunnel = { key, localPort, remoteHost, remotePort, server, sockets, onClose }
     this.tunnels.set(key, t)
     return t

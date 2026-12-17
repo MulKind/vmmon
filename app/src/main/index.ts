@@ -781,6 +781,15 @@ function registerIpc(): void {
   })
 }
 
+// Prevent Electron's default blocking native modal ("A JavaScript error occurred in the main process")
+// from popping up on transient network/socket/SSH errors; log cleanly instead.
+process.on('uncaughtException', (err) => {
+  console.error('[main] uncaughtException:', err?.message || err)
+})
+process.on('unhandledRejection', (reason) => {
+  console.error('[main] unhandledRejection:', reason)
+})
+
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
