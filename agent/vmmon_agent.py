@@ -6,6 +6,7 @@ Python 3.7+ standard library only. Linux target (importable on Windows for unit 
 """
 
 import argparse
+import concurrent.futures
 import hmac
 import http.client
 import ipaddress
@@ -42,7 +43,7 @@ except ImportError:  # Windows compatibility for tests
     pwd = None  # type: ignore
 
 
-AGENT_VERSION = "0.1.0"
+AGENT_VERSION = "0.3.3"
 DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
@@ -565,6 +566,103 @@ def summarize_tcp_states(entries: List[Dict[str, Any]]) -> Dict[str, int]:
     }
 
 
+def parse_proc_net_sockstat(
+    sockstat_text: str,
+    sockstat6_text: str = "",
+    listen_count: int = 0,
+) -> Optional[Dict[str, int]]:
+    """
+    Parse /proc/net/sockstat (and optional /proc/net/sockstat6) in O(1) time.
+    Avoids parsing tens of thousands of lines in /proc/net/tcp{,6} every second.
+    """
+    if not sockstat_text:
+        return None
+    tcp4_inuse: Optional[int] = None
+    tcp_tw = 0
+    for raw_line in sockstat_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("TCP:"):
+            tokens = line[4:].strip().split()
+            for i in range(0, len(tokens) - 1, 2):
+                k, v = tokens[i], tokens[i + 1]
+                try:
+                    iv = int(v)
+                except ValueError:
+                    continue
+                if k == "inuse":
+                    tcp4_inuse = iv
+                elif k == "tw":
+                    tcp_tw = iv
+            break
+
+    if tcp4_inuse is None:
+        return None
+
+    tcp6_inuse = 0
+    if sockstat6_text:
+        for raw_line in sockstat6_text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("TCP6:"):
+                tokens = line[5:].strip().split()
+                for i in range(0, len(tokens) - 1, 2):
+                    if tokens[i] == "inuse":
+                        try:
+                            tcp6_inuse = int(tokens[i + 1])
+                        except ValueError:
+                            pass
+                break
+
+    listen = max(0, int(listen_count))
+    total_inuse = max(0, tcp4_inuse + tcp6_inuse)
+    established = max(0, total_inuse - listen)
+    return {
+        "established": established,
+        "listen": listen,
+        "time_wait": max(0, tcp_tw),
+    }
+
+
+def parse_proc_net_udp(text: str) -> List[Dict[str, Any]]:
+    """
+    Parse /proc/net/udp or /proc/net/udp6 for bound server-side UDP sockets
+    (local_port > 0 and unconnected rem_port == 0).
+    """
+    entries: List[Dict[str, Any]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("sl"):
+            continue
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        try:
+            local_ip, local_port = decode_proc_net_addr(parts[1])
+            rem_ip, rem_port = decode_proc_net_addr(parts[2])
+            state_hex = parts[3].upper()
+            uid = int(parts[7])
+            inode = int(parts[9])
+        except (ValueError, IndexError):
+            continue
+
+        # Server-side UDP sockets are bound to a non-zero local port and unconnected (rem_port == 0, state 07)
+        if local_port <= 0 or rem_port != 0:
+            continue
+
+        entries.append(
+            {
+                "local_ip": local_ip,
+                "local_port": local_port,
+                "rem_ip": rem_ip,
+                "rem_port": rem_port,
+                "state": state_hex,
+                "proto": "udp",
+                "uid": uid,
+                "inode": inode,
+            }
+        )
+    return entries
+
+
 def parse_proc_pid_stat(text: str) -> Optional[Dict[str, Any]]:
     """
     Parse /proc/<pid>/stat single-line content safely (handling spaces/parens in comm).
@@ -1072,6 +1170,38 @@ FINGERPRINTS: List[Dict[str, Any]] = [
         "ports": (9000,),
         "web": None,
     },
+    {
+        "kind": "snowluma",
+        "display_name": "SnowLuma",
+        "category": "app",
+        "tokens": ("snowluma",),
+        "ports": (5099, 6081, 3000, 3001),
+        "web": {"port": 5099, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "napcat",
+        "display_name": "NapCat",
+        "category": "app",
+        "tokens": ("napcat",),
+        "ports": (6099, 3000, 3001),
+        "web": {"port": 6099, "scheme": "http", "path": "/webui"},
+    },
+    {
+        "kind": "astrbot",
+        "display_name": "AstrBot",
+        "category": "app",
+        "tokens": ("astrbot",),
+        "ports": (6185, 6199),
+        "web": {"port": 6185, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "aistudio2api",
+        "display_name": "AIStudio2API",
+        "category": "app",
+        "tokens": ("aistudio2api",),
+        "ports": (2048,),
+        "web": {"port": 2048, "scheme": "http", "path": "/"},
+    },
     # Generic Runtimes (matched after specific apps)
     {
         "kind": "nodejs",
@@ -1124,6 +1254,7 @@ PORT_FALLBACK_KIND: Dict[int, str] = {
     8086: "influxdb",
     1883: "mosquitto",
     8090: "halo",
+    51820: "wireguard",
 }
 
 FINGERPRINT_BY_KIND: Dict[str, Dict[str, Any]] = {
@@ -1859,8 +1990,10 @@ class AgentState:
         self._services_cache: Dict[str, Any] = {"ts": round(time.time(), 3), "services": []}
         self._service_lookup: Dict[str, Dict[str, Any]] = {}
 
-        # Background caches for docker stats & health checks
+        # Background caches for docker stats, stopped container inspect, tcp listen count & health checks
         self._docker_stats_cache: Dict[str, Dict[str, Any]] = {}
+        self._container_inspect_cache: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
+        self._cached_tcp_listen_count: int = 0
         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
         # Cache of HTTP probe results on unknown TCP ports: (service_id, port) -> Optional[{"port": int, "scheme": str, "path": str}]
         self._probed_web_cache: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
@@ -2136,11 +2269,17 @@ class AgentState:
         curr_netdev = parse_proc_net_dev(netdev_text)
         net_metrics = compute_net_metrics(self._prev_netdev, curr_netdev, dt)
 
-        # TCP states
-        tcp4_text = read_text_file("/proc/net/tcp") or ""
-        tcp6_text = read_text_file("/proc/net/tcp6") or ""
-        tcp_entries = parse_proc_net_tcp(tcp4_text) + parse_proc_net_tcp(tcp6_text)
-        tcp_summary = summarize_tcp_states(tcp_entries)
+        # TCP states: O(1) via /proc/net/sockstat{,6}, falling back to /proc/net/tcp{,6} only if unavailable
+        with self.lock:
+            listen_hint = self._cached_tcp_listen_count
+        sockstat4 = read_text_file("/proc/net/sockstat") or ""
+        sockstat6 = read_text_file("/proc/net/sockstat6") or ""
+        tcp_summary = parse_proc_net_sockstat(sockstat4, sockstat6, listen_hint)
+        if tcp_summary is None:
+            tcp4_text = read_text_file("/proc/net/tcp") or ""
+            tcp6_text = read_text_file("/proc/net/tcp6") or ""
+            tcp_entries = parse_proc_net_tcp(tcp4_text) + parse_proc_net_tcp(tcp6_text)
+            tcp_summary = summarize_tcp_states(tcp_entries)
 
         # Processes & per-process CPU
         curr_total_ticks = sum(curr_cpu_stat.get("total", (0,) * 8))
@@ -2281,16 +2420,27 @@ class AgentState:
         except Exception:
             return
 
-        updated: Dict[str, Dict[str, Any]] = {}
+        cids = []
         for c in containers:
             cid = (c.get("Id") or "")[:12]
-            if not cid:
-                continue
-            try:
-                raw_stats = self.docker.get_stats(cid)
-                updated[cid] = compute_docker_stats_summary(raw_stats)
-            except Exception:
-                continue
+            if cid:
+                cids.append(cid)
+
+        updated: Dict[str, Dict[str, Any]] = {}
+        if cids:
+            max_workers = min(8, len(cids))
+
+            def _fetch_one(cid: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+                try:
+                    raw_stats = self.docker.get_stats(cid)
+                    return (cid, compute_docker_stats_summary(raw_stats))
+                except Exception:
+                    return None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for res in pool.map(_fetch_one, cids):
+                    if res is not None:
+                        updated[res[0]] = res[1]
 
         with self.lock:
             self._docker_stats_cache = updated
@@ -2312,53 +2462,100 @@ class AgentState:
 
     def _scan_listening_sockets(self) -> List[Dict[str, Any]]:
         """
-        Scan /proc/net/tcp{,6} for LISTEN (0A) sockets and map inodes to /proc/<pid>/fd.
+        Scan /proc/net/tcp{,6} for LISTEN (0A) sockets and /proc/net/udp{,6} for bound server UDP sockets,
+        mapping socket inodes to /proc/<pid>/fd with early exit once all target inodes are resolved.
         """
         tcp4_text = read_text_file("/proc/net/tcp") or ""
         tcp6_text = read_text_file("/proc/net/tcp6") or ""
         all_tcp = parse_proc_net_tcp(tcp4_text) + parse_proc_net_tcp(tcp6_text)
 
+        udp4_text = read_text_file("/proc/net/udp") or ""
+        udp6_text = read_text_file("/proc/net/udp6") or ""
+        all_udp = parse_proc_net_udp(udp4_text) + parse_proc_net_udp(udp6_text)
+
         listeners_by_inode: Dict[int, Dict[str, Any]] = {}
+        kernel_udp_entries: List[Dict[str, Any]] = []
+        tcp_listen_count = 0
+
         for entry in all_tcp:
             if entry["state"] != "0A":
                 continue
+            tcp_listen_count += 1
             inode = entry["inode"]
             if inode <= 0:
                 continue
-            listeners_by_inode[inode] = entry
+            entry_copy = dict(entry)
+            entry_copy["proto"] = "tcp"
+            listeners_by_inode[inode] = entry_copy
 
-        if not listeners_by_inode or not os.path.isdir("/proc"):
+        with self.lock:
+            self._cached_tcp_listen_count = tcp_listen_count
+
+        for u_entry in all_udp:
+            inode = u_entry["inode"]
+            if inode <= 0:
+                # Kernel-owned UDP socket (e.g. Linux kernel WireGuard module on port 51820)
+                if u_entry["local_port"] in PORT_FALLBACK_KIND:
+                    kernel_udp_entries.append(u_entry)
+                continue
+            if inode not in listeners_by_inode:
+                listeners_by_inode[inode] = u_entry
+
+        if (not listeners_by_inode and not kernel_udp_entries) or not os.path.isdir("/proc"):
             return []
 
         inode_owner: Dict[int, int] = {}
-        try:
-            pids = [d for d in os.listdir("/proc") if d.isdigit()]
-        except OSError:
-            pids = []
-
-        for pid_str in pids:
-            fd_dir = "/proc/{}/fd".format(pid_str)
+        remaining_inodes = set(listeners_by_inode.keys())
+        if remaining_inodes:
             try:
-                fds = os.listdir(fd_dir)
+                pids = [d for d in os.listdir("/proc") if d.isdigit()]
             except OSError:
-                continue
-            for fd in fds:
+                pids = []
+
+            for pid_str in pids:
+                if not remaining_inodes:
+                    break
+                fd_dir = "/proc/{}/fd".format(pid_str)
                 try:
-                    target = os.readlink("{}/{}".format(fd_dir, fd))
+                    fds = os.listdir(fd_dir)
                 except OSError:
                     continue
-                if target.startswith("socket:[") and target.endswith("]"):
+                for fd in fds:
                     try:
-                        ino = int(target[8:-1])
-                    except ValueError:
+                        target = os.readlink("{}/{}".format(fd_dir, fd))
+                    except OSError:
                         continue
-                    if ino in listeners_by_inode and ino not in inode_owner:
-                        inode_owner[ino] = int(pid_str)
+                    if target.startswith("socket:[") and target.endswith("]"):
+                        try:
+                            ino = int(target[8:-1])
+                        except ValueError:
+                            continue
+                        if ino in remaining_inodes:
+                            inode_owner[ino] = int(pid_str)
+                            remaining_inodes.discard(ino)
+                            if not remaining_inodes:
+                                break
+
+        noisy_udp_comms = {
+            "dhclient",
+            "dhcpcd",
+            "systemd-network",
+            "systemd-resolve",
+            "systemd-timesyn",
+            "chronyd",
+            "ntpd",
+            "avahi-daemon",
+            "rpcbind",
+            "NetworkManager",
+            "wpa_supplicant",
+        }
 
         pid_meta_cache: Dict[int, Dict[str, Any]] = {}
         results: List[Dict[str, Any]] = []
 
         for ino, sock_entry in listeners_by_inode.items():
+            proto = sock_entry.get("proto", "tcp")
+            local_port = sock_entry["local_port"]
             pid = inode_owner.get(ino)
             meta: Dict[str, Any] = {
                 "pid": pid,
@@ -2385,18 +2582,43 @@ class AgentState:
                     }
                 meta = pid_meta_cache[pid]
 
+            if proto == "udp":
+                if meta["comm"] in noisy_udp_comms:
+                    continue
+                # Skip ephemeral unbound client UDP sockets unless owned by Docker or matching a known service port
+                if not meta["docker_id"] and local_port >= 32768 and local_port not in PORT_FALLBACK_KIND:
+                    continue
+
             results.append(
                 {
-                    "port": sock_entry["local_port"],
-                    "proto": "tcp",
+                    "port": local_port,
+                    "proto": proto,
                     "bind": sock_entry["local_ip"],
-                    "host_port": sock_entry["local_port"],
+                    "host_port": local_port,
                     "inode": ino,
                     "pid": meta["pid"],
                     "comm": meta["comm"],
                     "cmdline": meta["cmdline"],
                     "docker_id": meta["docker_id"],
                     "systemd_unit": meta["systemd_unit"],
+                }
+            )
+
+        for k_udp in kernel_udp_entries:
+            lp = k_udp["local_port"]
+            fp_kind = PORT_FALLBACK_KIND.get(lp, "udp-{}".format(lp))
+            results.append(
+                {
+                    "port": lp,
+                    "proto": "udp",
+                    "bind": k_udp["local_ip"],
+                    "host_port": lp,
+                    "inode": 0,
+                    "pid": None,
+                    "comm": fp_kind,
+                    "cmdline": fp_kind,
+                    "docker_id": None,
+                    "systemd_unit": None,
                 }
             )
         return results
@@ -2578,23 +2800,43 @@ class AgentState:
             logger.debug("Docker list_containers failed: %s", exc)
             return results
 
+        seen_container_ids: set = set()
         for c in containers:
             try:
                 full_id = c.get("Id") or ""
                 short_id = full_id[:12]
+                if full_id:
+                    seen_container_ids.add(full_id)
                 names = c.get("Names") or []
                 name = (names[0].lstrip("/") if names else short_id) or short_id
                 service_id = "docker:{}".format(name)
                 image = c.get("Image") or ""
+                list_state = str(c.get("State") or "").lower()
+                list_status = str(c.get("Status") or "")
+                is_inactive = list_state in ("exited", "created", "dead")
 
-                inspect_data: Dict[str, Any] = {}
-                try:
-                    inspect_data = self.docker.inspect_container(full_id or short_id)
-                except Exception:
-                    pass
+                inspect_data: Optional[Dict[str, Any]] = None
+                if is_inactive and full_id:
+                    with self.lock:
+                        cached_insp = self._container_inspect_cache.get(full_id)
+                    if cached_insp and cached_insp[0] == list_state and cached_insp[1] == list_status:
+                        inspect_data = cached_insp[2]
+
+                if inspect_data is None:
+                    inspect_data = {}
+                    try:
+                        inspect_data = self.docker.inspect_container(full_id or short_id)
+                    except Exception:
+                        pass
+                    if full_id:
+                        with self.lock:
+                            if is_inactive and inspect_data:
+                                self._container_inspect_cache[full_id] = (list_state, list_status, inspect_data)
+                            else:
+                                self._container_inspect_cache.pop(full_id, None)
 
                 state_obj = inspect_data.get("State") or {}
-                raw_state = (state_obj.get("Status") or c.get("State") or "unknown").lower()
+                raw_state = (state_obj.get("Status") or list_state or "unknown").lower()
                 exit_code = state_obj.get("ExitCode")
                 restarts = int(inspect_data.get("RestartCount") or 0)
                 health_obj = state_obj.get("Health") or {}
@@ -2618,10 +2860,11 @@ class AgentState:
                     if started_ts is not None:
                         uptime = round(max(0.0, now_ts - started_ts), 1)
 
-                # Ports from Docker API + host-network cgroup sockets
+                # Ports from Docker API + host-network cgroup sockets (TCP & UDP)
                 raw_ports: List[Dict[str, Any]] = []
                 for p in c.get("Ports") or []:
-                    if (p.get("Type") or "tcp").lower() != "tcp":
+                    p_proto = (p.get("Type") or "tcp").lower()
+                    if p_proto not in ("tcp", "udp"):
                         continue
                     priv_port = int(p.get("PrivatePort") or 0)
                     pub_port = int(p.get("PublicPort") or 0)
@@ -2629,7 +2872,7 @@ class AgentState:
                         raw_ports.append(
                             {
                                 "port": priv_port or pub_port,
-                                "proto": "tcp",
+                                "proto": p_proto,
                                 "bind": p.get("IP") or "0.0.0.0",
                                 "host_port": pub_port,
                             }
@@ -2639,7 +2882,7 @@ class AgentState:
                     raw_ports.append(
                         {
                             "port": lst["port"],
-                            "proto": "tcp",
+                            "proto": lst.get("proto", "tcp"),
                             "bind": lst["bind"],
                             "host_port": lst["host_port"],
                         }
@@ -2701,6 +2944,11 @@ class AgentState:
             except Exception as exc:
                 logger.debug("Error discovering docker container: %s", exc)
                 continue
+
+        with self.lock:
+            stale_insp = [cid for cid in self._container_inspect_cache if cid not in seen_container_ids]
+            for cid in stale_insp:
+                del self._container_inspect_cache[cid]
 
         return results
 
@@ -2899,7 +3147,7 @@ class AgentState:
             grouped[key]["ports"].append(
                 {
                     "port": lst["port"],
-                    "proto": "tcp",
+                    "proto": lst.get("proto", "tcp"),
                     "bind": lst["bind"],
                     "host_port": lst["host_port"],
                 }
@@ -3034,88 +3282,112 @@ class AgentState:
                 logger.debug("Health check worker error: %s", exc)
             self.stop_event.wait(interval)
 
+    def _probe_single_service(
+        self, svc: Dict[str, Any]
+    ) -> Tuple[str, Optional[Dict[str, Any]], Dict[Tuple[str, int], Optional[Dict[str, Any]]]]:
+        sid = svc["id"]
+        probed_updates: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
+        web = svc.get("web")
+        ports = svc.get("ports") or []
+        tcp_ports = [p for p in ports if str(p.get("proto") or "tcp").lower() == "tcp"]
+        category = svc.get("category") or "app"
+
+        # 1. If web endpoint is already known, probe it directly
+        if web and web.get("port"):
+            chk = probe_http_endpoint(
+                scheme=web.get("scheme", "http"),
+                port=int(web["port"]),
+                path=web.get("path", "/"),
+                timeout=3.0,
+            )
+            return (sid, chk, probed_updates)
+
+        # 2. If no web info and service has TCP ports, probe each TCP port once for HTTP/HTTPS
+        #    (skip probing HTTP for known non-web database/cache services)
+        if tcp_ports and category not in ("database", "cache"):
+            detected_web: Optional[Dict[str, Any]] = None
+            detected_check: Optional[Dict[str, Any]] = None
+
+            for p in tcp_ports:
+                hp = int(p.get("host_port") or p.get("port") or 0)
+                if hp <= 0:
+                    continue
+                cache_key = (sid, hp)
+                with self.lock:
+                    already_probed = cache_key in self._probed_web_cache
+                    cached_web = self._probed_web_cache.get(cache_key)
+
+                if already_probed:
+                    if cached_web:
+                        detected_web = cached_web
+                        detected_check = probe_http_endpoint(
+                            cached_web["scheme"],
+                            cached_web["port"],
+                            cached_web["path"],
+                            timeout=3.0,
+                        )
+                        break
+                    continue
+
+                http_chk = probe_http_endpoint("http", hp, "/", timeout=3.0)
+                if http_chk["ok"] and http_chk["code"] is not None:
+                    w = {"port": hp, "scheme": "http", "path": "/"}
+                    probed_updates[cache_key] = w
+                    detected_web = w
+                    detected_check = http_chk
+                    break
+
+                https_chk = probe_http_endpoint("https", hp, "/", timeout=3.0)
+                if https_chk["ok"] and https_chk["code"] is not None:
+                    w = {"port": hp, "scheme": "https", "path": "/"}
+                    probed_updates[cache_key] = w
+                    detected_web = w
+                    detected_check = https_chk
+                    break
+
+                probed_updates[cache_key] = None
+
+            if detected_web and detected_check:
+                return (sid, detected_check, probed_updates)
+
+        # 3. Non-web service with TCP port(s): perform TCP connect check
+        if tcp_ports:
+            hp = int(tcp_ports[0].get("host_port") or tcp_ports[0].get("port") or 0)
+            if hp > 0:
+                return (sid, probe_tcp_port(hp, timeout=3.0), probed_updates)
+
+        # 4. Pure UDP or portless active daemon (e.g. WireGuard UDP 51820): mark healthy while socket/service is active
+        if ports or svc.get("source") in ("systemd", "docker"):
+            return (
+                sid,
+                {
+                    "ok": True,
+                    "code": None,
+                    "latency_ms": 0.0,
+                    "ts": round(time.time(), 3),
+                    "error": None,
+                },
+                probed_updates,
+            )
+
+        return (sid, None, probed_updates)
+
     def run_health_checks_once(self) -> None:
         with self.lock:
             services_snapshot = [dict(s) for s in self._services_cache.get("services", [])]
 
+        running_svcs = [s for s in services_snapshot if s.get("status") == "running"]
         new_checks: Dict[str, Dict[str, Any]] = {}
         new_probed_web: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
 
-        for svc in services_snapshot:
-            sid = svc["id"]
-            if svc.get("status") != "running":
-                continue
-
-            web = svc.get("web")
-            ports = svc.get("ports") or []
-            category = svc.get("category") or "app"
-
-            # 1. If web endpoint is already known, probe it directly
-            if web and web.get("port"):
-                chk = probe_http_endpoint(
-                    scheme=web.get("scheme", "http"),
-                    port=int(web["port"]),
-                    path=web.get("path", "/"),
-                    timeout=3.0,
-                )
-                new_checks[sid] = chk
-                continue
-
-            # 2. If no web info and service has TCP ports, probe each port once for HTTP/HTTPS
-            #    (skip probing HTTP for known non-web database/cache services)
-            if ports and category not in ("database", "cache"):
-                detected_web: Optional[Dict[str, Any]] = None
-                detected_check: Optional[Dict[str, Any]] = None
-
-                for p in ports:
-                    hp = int(p.get("host_port") or p.get("port") or 0)
-                    if hp <= 0:
-                        continue
-                    cache_key = (sid, hp)
-                    with self.lock:
-                        already_probed = cache_key in self._probed_web_cache
-                        cached_web = self._probed_web_cache.get(cache_key)
-
-                    if already_probed:
-                        if cached_web:
-                            detected_web = cached_web
-                            detected_check = probe_http_endpoint(
-                                cached_web["scheme"],
-                                cached_web["port"],
-                                cached_web["path"],
-                                timeout=3.0,
-                            )
-                            break
-                        continue
-
-                    # Try HTTP then HTTPS once
-                    http_chk = probe_http_endpoint("http", hp, "/", timeout=3.0)
-                    if http_chk["ok"] and http_chk["code"] is not None:
-                        w = {"port": hp, "scheme": "http", "path": "/"}
-                        new_probed_web[cache_key] = w
-                        detected_web = w
-                        detected_check = http_chk
-                        break
-
-                    https_chk = probe_http_endpoint("https", hp, "/", timeout=3.0)
-                    if https_chk["ok"] and https_chk["code"] is not None:
-                        w = {"port": hp, "scheme": "https", "path": "/"}
-                        new_probed_web[cache_key] = w
-                        detected_web = w
-                        detected_check = https_chk
-                        break
-
-                    new_probed_web[cache_key] = None
-
-                if detected_web and detected_check:
-                    new_checks[sid] = detected_check
-                    continue
-
-            # 3. Non-web service with TCP port(s): perform TCP connect check
-            if ports:
-                hp = int(ports[0].get("host_port") or ports[0].get("port") or 0)
-                if hp > 0:
-                    new_checks[sid] = probe_tcp_port(hp, timeout=3.0)
+        if running_svcs:
+            max_workers = min(8, len(running_svcs))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for sid, chk, probed_map in pool.map(self._probe_single_service, running_svcs):
+                    if chk is not None:
+                        new_checks[sid] = chk
+                    if probed_map:
+                        new_probed_web.update(probed_map)
 
         # Merge results back into live cache without blocking discovery (only for still-existing services)
         with self.lock:

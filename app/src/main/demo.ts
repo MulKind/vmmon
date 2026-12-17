@@ -106,7 +106,7 @@ function state(vmId: string): DemoState {
 export function demoInfo(vmId: string, name: string): AgentInfo {
   const s = state(vmId)
   return {
-    agent_version: '0.1.0-demo',
+    agent_version: '0.3.3-demo',
     hostname: name.toLowerCase().replace(/\s+/g, '-'),
     os: 'Debian GNU/Linux 12 (bookworm)',
     kernel: '6.1.0-28-cloud-amd64',

@@ -427,7 +427,7 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                 with urllib.request.urlopen(base_url + "/api/v1/health", timeout=2) as resp:
                     self.assertEqual(resp.status, 200)
                     data = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(data, {"ok": True, "version": "0.1.0"})
+                    self.assertEqual(data, {"ok": True, "version": vmmon_agent.AGENT_VERSION})
 
                 # 2. /api/v1/info without token -> 401
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -494,6 +494,152 @@ class TestConfigAndHTTPServer(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
+    def test_parse_proc_net_sockstat_ipv4_and_ipv6(self) -> None:
+        s4 = (
+            "sockets: used 312\n"
+            "TCP: inuse 28 orphan 0 tw 14 alloc 35 mem 6\n"
+            "UDP: inuse 5 mem 2\n"
+        )
+        s6 = (
+            "TCP6: inuse 12\n"
+            "UDP6: inuse 3\n"
+        )
+        res = vmmon_agent.parse_proc_net_sockstat(s4, s6, listen_count=9)
+        self.assertEqual(res, {"established": 31, "listen": 9, "time_wait": 14})
+        self.assertIsNone(vmmon_agent.parse_proc_net_sockstat("", ""))
+        self.assertIsNone(vmmon_agent.parse_proc_net_sockstat("UDP: inuse 5\n", ""))
+
+    def test_parse_proc_net_udp_and_fingerprints(self) -> None:
+        # 51820 = 0xCA6C on 0.0.0.0:CA6C -> 0.0.0.0:0000 (server listener)
+        # second line has remote port 0035 (53) -> connected client socket, must be ignored
+        udp_text = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+            "   1: 00000000:CA6C 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 45678 2 00000000 0\n"
+            "   2: 0100007F:D123 08080808:0035 01 00000000:00000000 00:00000000 00000000  1000        0 45679 2 00000000 0\n"
+        )
+        entries = vmmon_agent.parse_proc_net_udp(udp_text)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["local_port"], 51820)
+        self.assertEqual(entries[0]["proto"], "udp")
+
+        # Port fallback 51820 -> wireguard
+        fp_wg = vmmon_agent.match_fingerprint(
+            process="wireguard",
+            ports=[{"port": 51820, "host_port": 51820, "proto": "udp"}],
+        )
+        self.assertTrue(fp_wg["matched"])
+        self.assertEqual(fp_wg["kind"], "wireguard")
+
+        # SnowLuma with port 3001 must match snowluma (WebUI 5099), NOT uptime-kuma
+        fp_sl = vmmon_agent.match_fingerprint(
+            image="motricseven7/snowluma:latest",
+            process="snowluma",
+            ports=[
+                {"port": 3000, "host_port": 3000},
+                {"port": 3001, "host_port": 3001},
+                {"port": 5099, "host_port": 5099},
+            ],
+        )
+        self.assertTrue(fp_sl["matched"])
+        self.assertEqual(fp_sl["kind"], "snowluma")
+        self.assertEqual(fp_sl["web"], {"port": 5099, "scheme": "http", "path": "/"})
+
+    def test_parallel_docker_stats_and_stopped_inspect_cache(self) -> None:
+        state = vmmon_agent.AgentState({"token": "test"})
+        inspect_calls = []
+
+        class FakeDocker:
+            def is_available(self) -> bool:
+                return True
+
+            def list_containers(self, all_containers: bool = True):
+                if not all_containers:
+                    return [
+                        {"Id": "111111111111aaaa"},
+                        {"Id": "222222222222bbbb"},
+                        {"Id": "333333333333cccc"},
+                        {"Id": "444444444444dddd"},
+                    ]
+                return self.current_all
+
+            def get_stats(self, cid: str):
+                import time as _t
+                _t.sleep(0.12)
+                return {
+                    "cpu_stats": {"cpu_usage": {"total_usage": 200}, "system_cpu_usage": 2000, "online_cpus": 2},
+                    "precpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 1000},
+                    "memory_stats": {"usage": 50_000_000, "limit": 1_000_000_000},
+                }
+
+            def inspect_container(self, cid: str):
+                inspect_calls.append(cid)
+                return {
+                    "State": {"Status": "exited", "ExitCode": 0, "Pid": 0},
+                    "RestartCount": 0,
+                    "Config": {"Labels": {}},
+                }
+
+        fake = FakeDocker()
+        fake.current_all = [
+            {
+                "Id": "deadbeef1111222233334444",
+                "Names": ["/stopped-box"],
+                "Image": "nginx:alpine",
+                "State": "exited",
+                "Status": "Exited (0) 2 hours ago",
+                "Ports": [],
+            }
+        ]
+        state.docker = fake  # type: ignore
+
+        import time as _t
+        t0 = _t.monotonic()
+        state._refresh_docker_stats()
+        elapsed = _t.monotonic() - t0
+        # 4 containers * 0.12s = 0.48s sequential; parallel pool finishes well under 0.36s
+        self.assertEqual(len(state._docker_stats_cache), 4)
+        self.assertLess(elapsed, 0.36)
+
+        # First discovery inspects the exited container; second discovery reuses cached inspect
+        state._discover_docker_services({}, None, 1732000000.0)
+        state._discover_docker_services({}, None, 1732000005.0)
+        self.assertEqual(len(inspect_calls), 1)
+
+        # Once container disappears, cache entry is pruned
+        fake.current_all = []
+        state._discover_docker_services({}, None, 1732000010.0)
+        self.assertEqual(len(state._container_inspect_cache), 0)
+
+    def test_pure_udp_service_marked_healthy(self) -> None:
+        state = vmmon_agent.AgentState({"token": "test"})
+        state._services_cache = {
+            "ts": 1732000000.0,
+            "services": [
+                {
+                    "id": "process:wireguard",
+                    "name": "wireguard",
+                    "display_name": "WireGuard",
+                    "kind": "wireguard",
+                    "category": "proxy-tool",
+                    "source": "process",
+                    "status": "running",
+                    "health": "unknown",
+                    "ports": [{"port": 51820, "proto": "udp", "bind": "0.0.0.0", "host_port": 51820}],
+                    "web": None,
+                    "check": None,
+                    "uptime": 120.0,
+                    "container": None,
+                    "systemd": None,
+                    "process": None,
+                }
+            ],
+        }
+        state.run_health_checks_once()
+        svcs = state.get_services()["services"]
+        self.assertEqual(svcs[0]["health"], "healthy")
 
 
 if __name__ == "__main__":

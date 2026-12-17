@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { Service, TopProc } from '@shared/types'
+import { EXPECTED_AGENT_VERSION, isAgentOutdated } from '@shared/agentVersion'
 import { state, vmById, goHome, openServiceTab, openTerminalTab, visibleServices, healthCounts, errMsg, toast } from '../store'
 import {
   CATEGORY_LABEL,
@@ -29,6 +30,9 @@ const m = computed(() => state.metrics[props.vmId])
 const hist = computed(() => state.history[props.vmId] || [])
 const online = computed(() => st.value?.state === 'connected')
 const osI = computed(() => osIcon(info.value?.os))
+const agentOutdated = computed(
+  () => vm.value?.kind === 'ssh' && online.value && isAgentOutdated(info.value?.agent_version)
+)
 
 const search = ref('')
 const catFilter = ref('all')
@@ -119,7 +123,9 @@ function handleOpen(s: Service): void {
         </h2>
         <div class="sub mono">
           {{ vm.kind === 'demo' ? 'demo-host' : `${vm.username}@${vm.host}:${vm.port}` }}
-          <template v-if="info"> · {{ info.os }} · {{ info.cpu_model }} ({{ info.cpu_count }} 核)</template>
+          <template v-if="info">
+            · {{ info.os }} · {{ info.cpu_model }} ({{ info.cpu_count }} 核) · Agent v{{ info.agent_version }}
+          </template>
         </div>
       </div>
       <span class="badge" :style="{ color: CONN_COLOR[st?.state || 'disconnected'] }">
@@ -136,14 +142,20 @@ function handleOpen(s: Service): void {
         <span class="mono">&gt;_</span> SSH 终端
       </button>
       <button v-if="online" @click="openTop">进程 Top</button>
-      <button v-if="vm.kind === 'ssh'" @click="installing = true">
-        {{ st?.state === 'no-agent' ? '⚡ 一键安装 Agent' : '重装 Agent' }}
+      <button v-if="vm.kind === 'ssh'" :class="{ primary: st?.state === 'no-agent' || agentOutdated }" @click="installing = true">
+        {{
+          st?.state === 'no-agent'
+            ? '⚡ 一键安装 Agent'
+            : agentOutdated
+              ? `⬆ 升级 Agent (v${EXPECTED_AGENT_VERSION})`
+              : '重装 Agent'
+        }}
       </button>
       <button @click="reconnect">⟳ 重连</button>
       <button @click="editing = true">✎ 编辑</button>
     </header>
 
-    <!-- No-agent / error banner -->
+    <!-- No-agent / error / outdated-agent banner -->
     <div v-if="st?.state === 'no-agent'" class="banner warn card">
       <div>
         <b>该虚拟机尚未运行 VMMon Agent</b>
@@ -153,6 +165,16 @@ function handleOpen(s: Service): void {
         </p>
       </div>
       <button class="primary" @click="installing = true">⚡ 一键安装 Agent</button>
+    </div>
+
+    <div v-else-if="agentOutdated" class="banner warn card">
+      <div>
+        <b>发现新版监控 Agent（当前 v{{ info?.agent_version }} → 最新 v{{ EXPECTED_AGENT_VERSION }}）</b>
+        <p class="muted">
+          新版 Agent 支持线程池并发容器统计与健康探测、<span class="mono">/proc/net/sockstat</span> 低开销采样、UDP 服务（如 WireGuard）自动发现以及 systemd 资源与权限加固，覆盖升级不会重置现有配置或中断业务。
+        </p>
+      </div>
+      <button class="primary" @click="installing = true">⬆ 一键升级 Agent</button>
     </div>
 
     <div v-else-if="st?.state === 'error'" class="banner err card">

@@ -5,9 +5,12 @@ import {
   buildDockerExecCommand,
   buildSafeKeyFilename,
   clampTerminalSize,
+  compareSemver,
   computeHostFingerprint,
+  EXPECTED_AGENT_VERSION,
   extractAllowedGcpConsoleUrl,
   formatValidatedBqTableRef,
+  isAgentOutdated,
   isAllowedGcpConsoleUrl,
   isLocalTunnelUrl,
   isSafeHttpUrl,
@@ -277,5 +280,21 @@ describe('Interactive SSH terminal validation and flow control', () => {
     assert.equal(fc.paused, true)
     assert.equal(fc.onAck(20_000), true) // 45_000 <= 50_000 -> resume
     assert.equal(fc.paused, false)
+  })
+})
+
+describe('Agent version negotiation & semver comparison', () => {
+  it('detects outdated remote agent versions and ignores demo or newer versions', () => {
+    assert.equal(compareSemver('0.1.0', '0.3.3'), -1)
+    assert.equal(compareSemver('0.3.3', '0.3.3'), 0)
+    assert.equal(compareSemver('0.4.0', '0.3.3'), 1)
+    assert.equal(compareSemver('v1.0.0', '0.3.3'), 1)
+
+    assert.equal(isAgentOutdated('0.1.0', EXPECTED_AGENT_VERSION), true)
+    assert.equal(isAgentOutdated('0.3.2', EXPECTED_AGENT_VERSION), true)
+    assert.equal(isAgentOutdated(EXPECTED_AGENT_VERSION, EXPECTED_AGENT_VERSION), false)
+    assert.equal(isAgentOutdated('0.3.3-demo', EXPECTED_AGENT_VERSION), false)
+    assert.equal(isAgentOutdated('1.0.0', EXPECTED_AGENT_VERSION), false)
+    assert.equal(isAgentOutdated(undefined, EXPECTED_AGENT_VERSION), false)
   })
 })

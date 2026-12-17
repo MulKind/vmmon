@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from 'crypto'
 import type { CreditGrant, GcpBillingConfig, VmConfig } from '../shared/types'
+import { compareSemver, EXPECTED_AGENT_VERSION, isAgentOutdated, parseSemverTuple } from '../shared/agentVersion.ts'
+
+export { compareSemver, EXPECTED_AGENT_VERSION, isAgentOutdated, parseSemverTuple }
 
 // ---------- Host & URL Sanitization ----------
 

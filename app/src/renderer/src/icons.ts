@@ -44,7 +44,8 @@ const MAP: Record<string, IconDef> = {
   xui: t('X', '#6366f1'), '3xui': t('3X', '#6366f1'), v2ray: t('V2', '#7c3aed'), xray: t('Xr', '#7c3aed'), v2rayxray: t('Xr', '#7c3aed'),
   singbox: t('SB', '#0ea5e9'), frp: t('frp', '#0ea5e9'), frps: t('frp', '#0ea5e9'), nps: t('nps', '#0ea5e9'),
   memcached: t('Mc', '#22c55e'), codeserver: t('</>', '#3b82f6'), filebrowser: t('FB', '#40c4ff'), aria2: t('A2', '#f59e0b'),
-  halo: t('H', '#3b82f6'), sshd: t('>_', '#94a3b8')
+  halo: t('H', '#3b82f6'), sshd: t('>_', '#94a3b8'),
+  snowluma: t('SL', '#38bdf8'), napcat: t('NC', '#f472b6'), astrbot: t('AB', '#818cf8'), aistudio2api: t('AI', '#34d399')
 }
 
 const CATEGORY: Record<string, IconDef> = {

@@ -14,11 +14,23 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-# 1. Ensure python3 is installed
+# 1. Ensure python3 is installed across mainstream Linux distributions
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "python3 not found, attempting to install via apt-get..." >&2
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y >&2 && apt-get install -y python3 >&2
+    echo "python3 not found, attempting to install via system package manager..." >&2
+    if command -v apt-get >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y >&2 && apt-get install -y python3 >&2
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y python3 >&2
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y python3 >&2
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache python3 >&2
+    elif command -v zypper >/dev/null 2>&1; then
+        zypper --non-interactive install python3 >&2
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm python >&2
+    fi
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -83,8 +95,18 @@ StandardError=journal
 SyslogIdentifier=vmmon-agent
 Environment="PYTHONUNBUFFERED=1"
 
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
 ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
 RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=150M
+CPUQuota=25%
 OOMScoreAdjust=-200
 
 [Install]
