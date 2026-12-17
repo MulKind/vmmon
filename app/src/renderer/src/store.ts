@@ -97,6 +97,7 @@ export function healthCounts(vmId: string): Record<string, number> {
 function pushSample(vmId: string, m: Metrics): void {
   // keep history arrays non-reactive-deep for perf; replace array ref to trigger updates
   const prev = state.history[vmId] || []
+  const maxPoints = Math.max(60, Math.min(3600, Number(state.settings?.historyPoints) || HISTORY))
   const s: Sample = {
     t: m.ts * 1000,
     cpu: m.cpu.percent,
@@ -107,7 +108,7 @@ function pushSample(vmId: string, m: Metrics): void {
     dw: m.disk_io.write_bps,
     load: m.load[0]
   }
-  const next = prev.length >= HISTORY ? prev.slice(prev.length - HISTORY + 1) : prev.slice()
+  const next = prev.length >= maxPoints ? prev.slice(prev.length - maxPoints + 1) : prev.slice()
   next.push(s)
   state.history[vmId] = markRaw(next)
 }
@@ -263,9 +264,6 @@ export async function initStore(): Promise<void> {
   state.services = snap.services
   state.billingConfig = snap.billingConfig
   state.billingSummary = snap.billingSummary
-  state.cloudBillingAccounts = snap.cloudBillingAccounts || []
-  state.cloudBillingSummaries = snap.cloudBillingSummaries || {}
-  state.budgetAlerts = snap.budgetAlerts || []
   if (snap.configWarnings?.length) {
     for (const w of snap.configWarnings) toast(w, 'error')
   }

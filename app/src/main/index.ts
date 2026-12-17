@@ -17,11 +17,26 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { deflateSync } from 'zlib'
 import { utils as sshUtils } from 'ssh2'
-import { redactBilling, redactCloudBillingAccount, redactVm, store } from './store'
-import { buildSafeKeyFilename, isSafeHttpUrl } from './coreLogic'
+import {
+  getStorageBackendName,
+  isEncryptionSecure,
+  redactBilling,
+  redactCloudBillingAccount,
+  redactVm,
+  store
+} from './store'
+import {
+  buildRedactedExportBundle,
+  buildSafeKeyFilename,
+  compareSemver,
+  DEFAULT_VM_ALERT_RULES,
+  EXPECTED_AGENT_VERSION,
+  isSafeHttpUrl,
+  parseImportBundle
+} from './coreLogic'
 import { aggregateMultiCloudByCurrency } from './cloudSigners'
 import { manager } from './manager'
-import { billingManager, parseServiceAccount } from './gcpBilling'
+import { billingManager, httpsWithFallback, parseServiceAccount } from './gcpBilling'
 import { cloudBillingManager } from './cloudBilling'
 import { notificationHub } from './notifier'
 import { terminalManager } from './terminal'
@@ -29,12 +44,15 @@ import type {
   AppSnapshot,
   CloudBillingAccount,
   CreditGrant,
+  ExportImportResult,
   GcpBillingConfig,
   GeneratedKey,
   PickedServiceAccountInfo,
+  SecurityStatusInfo,
   ServiceOverride,
   Settings,
   TermOpenOptions,
+  UpdateCheckResult,
   VmConfig
 } from '@shared/types'
 
@@ -231,13 +249,14 @@ function setupTray(icon: Electron.NativeImage): void {
   tray.on('balloon-click', () => showMainWindow())
 }
 
-function createWindow(): void {
+function createWindow(startHidden = false): void {
   const icon = createAppIcon()
   win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1100,
     minHeight: 700,
+    show: !startHidden,
     title: 'VMMon',
     icon,
     backgroundColor: '#0b1120',
@@ -528,6 +547,16 @@ function registerIpc(): void {
   ipcMain.handle('settings:save', async (_e, s: Settings) => {
     const old = store.settings
     store.setSettings(s)
+    if (old.launchAtLogin !== s.launchAtLogin || old.startMinimized !== s.startMinimized) {
+      try {
+        app.setLoginItemSettings({
+          openAtLogin: Boolean(s.launchAtLogin),
+          args: s.startMinimized ? ['--minimized'] : []
+        })
+      } catch (err) {
+        console.warn('[settings] setLoginItemSettings failed:', (err as Error).message)
+      }
+    }
     for (const p of knownPartitions) await applyProxy(session.fromPartition(p), true)
     const networkChanged =
       JSON.stringify(old.proxy) !== JSON.stringify(s.proxy) || old.allowDirectFallback !== s.allowDirectFallback
@@ -539,6 +568,134 @@ function registerIpc(): void {
       manager.rescheduleAllPolling()
     }
     return s
+  })
+
+  ipcMain.handle('settings:testNotify', () => {
+    return notificationHub.sendTestNotification()
+  })
+
+  ipcMain.handle('settings:securityInfo', (): SecurityStatusInfo => ({
+    encryptionSecure: isEncryptionSecure(),
+    storageBackend: getStorageBackendName(),
+    configDir: store.configDir,
+    configFile: store.configFile,
+    appVersion: app.getVersion(),
+    agentVersion: EXPECTED_AGENT_VERSION,
+    electronVersion: process.versions.electron || '',
+    nodeVersion: process.versions.node || ''
+  }))
+
+  ipcMain.handle('settings:openConfigDir', async () => {
+    await shell.openPath(store.configDir)
+  })
+
+  ipcMain.handle('settings:resetHostKey', (_e, vmId: string) => {
+    const updated = store.patchVm(vmId, { hostFingerprint: undefined })
+    if (!updated) throw new Error('VM 不存在')
+    try {
+      manager.rt(vmId).vm = updated
+    } catch {
+      /* runtime may not exist yet */
+    }
+    const redacted = redactVm(updated)
+    send('vm:config', redacted)
+    return redacted
+  })
+
+  ipcMain.handle('settings:exportConfig', async (): Promise<ExportImportResult> => {
+    const dateTag = new Date().toISOString().slice(0, 10)
+    const r = await dialog.showSaveDialog(win!, {
+      title: '导出脱敏配置（不含任何密码与密钥）',
+      defaultPath: `vmmon-config-redacted-${dateTag}.json`,
+      filters: [{ name: 'JSON 配置文件', extensions: ['json'] }]
+    })
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true }
+    const bundle = buildRedactedExportBundle(
+      store.settings,
+      store.vms,
+      store.cloudBillingAccounts,
+      app.getVersion()
+    )
+    writeFileSync(r.filePath, JSON.stringify(bundle, null, 2), 'utf8')
+    return {
+      ok: true,
+      path: r.filePath,
+      vmCount: bundle.vms.length,
+      billingCount: bundle.cloudBillingAccounts.length
+    }
+  })
+
+  ipcMain.handle('settings:importConfig', async (): Promise<ExportImportResult> => {
+    const r = await dialog.showOpenDialog(win!, {
+      title: '导入脱敏配置文件',
+      filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
+      properties: ['openFile']
+    })
+    if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true }
+    const raw = readFileSync(r.filePaths[0], 'utf8')
+    const bundle = parseImportBundle(raw)
+
+    if (bundle.settings) {
+      const mergedSettings: Settings = {
+        ...store.settings,
+        ...bundle.settings,
+        proxy: { ...store.settings.proxy, ...(bundle.settings.proxy || {}) },
+        vmAlertRules: {
+          ...DEFAULT_VM_ALERT_RULES,
+          ...(store.settings.vmAlertRules || {}),
+          ...(bundle.settings.vmAlertRules || {})
+        }
+      }
+      store.setSettings(mergedSettings)
+    }
+
+    for (const vm of bundle.vms) {
+      manager.saveVm(vm)
+    }
+    for (const acc of bundle.cloudBillingAccounts) {
+      store.upsertCloudBillingAccount(acc)
+    }
+    updateTrayMenu()
+    return {
+      ok: true,
+      path: r.filePaths[0],
+      vmCount: bundle.vms.length,
+      billingCount: bundle.cloudBillingAccounts.length
+    }
+  })
+
+  ipcMain.handle('app:checkUpdate', async (): Promise<UpdateCheckResult> => {
+    const currentVersion = app.getVersion()
+    const res = await httpsWithFallback('https://api.github.com/repos/MulKind/vmmon/releases/latest', {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `VMMon/${currentVersion}`
+      },
+      timeoutMs: 15000
+    })
+    if (res.status < 200 || res.status >= 300 || !res.json || typeof res.json !== 'object') {
+      throw new Error(`检查更新失败（GitHub API HTTP ${res.status}）`)
+    }
+    const rel = res.json as {
+      tag_name?: string
+      html_url?: string
+      published_at?: string
+      body?: string
+    }
+    const latestVersion = (rel.tag_name || '').replace(/^v/i, '').trim() || currentVersion
+    const hasUpdate = compareSemver(latestVersion, currentVersion) > 0
+    return {
+      currentVersion,
+      latestVersion,
+      hasUpdate,
+      releaseUrl:
+        rel.html_url && isSafeHttpUrl(rel.html_url)
+          ? rel.html_url
+          : 'https://github.com/MulKind/vmmon/releases',
+      publishedAt: rel.published_at,
+      notes: rel.body ? rel.body.slice(0, 600) : undefined
+    }
   })
 
   ipcMain.handle('dialog:pickKey', async () => {
@@ -641,8 +798,13 @@ if (!gotLock) {
     Menu.setApplicationMenu(null)
     hardenSessionPermissions(session.defaultSession)
     store.load()
+    notificationHub.setConfigProvider(() => ({
+      enabled: store.settings.notificationsEnabled !== false,
+      defaultCooldownMs: Math.max(1, store.settings.alertCooldownMinutes ?? 30) * 60_000
+    }))
     registerIpc()
-    createWindow()
+    const startHidden = process.argv.includes('--minimized') || Boolean(store.settings.startMinimized)
+    createWindow(startHidden)
     manager.init()
     cloudBillingManager.init()
     app.on('activate', () => {

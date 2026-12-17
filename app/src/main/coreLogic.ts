@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'crypto'
-import type { CreditGrant, GcpBillingConfig, VmConfig } from '../shared/types'
+import type {
+  CloudBillingAccount,
+  CreditGrant,
+  GcpBillingConfig,
+  Metrics,
+  Service,
+  Settings,
+  VmAlertRules,
+  VmConfig
+} from '../shared/types'
 import { compareSemver, EXPECTED_AGENT_VERSION, isAgentOutdated, parseSemverTuple } from '../shared/agentVersion.ts'
 
 export { compareSemver, EXPECTED_AGENT_VERSION, isAgentOutdated, parseSemverTuple }
@@ -415,4 +424,207 @@ export class TerminalFlowController {
     }
     return false
   }
+}
+
+// ---------- Host & Service Anomaly Alert Evaluation ----------
+
+export const DEFAULT_VM_ALERT_RULES: VmAlertRules = {
+  enabled: false,
+  cpuThreshold: 90,
+  memThreshold: 90,
+  diskThreshold: 85,
+  alertOnOffline: true,
+  alertOnServiceDown: true
+}
+
+export interface VmAlertPayload {
+  key: string
+  level: 'warn' | 'critical'
+  source: 'vm' | 'service'
+  title: string
+  body: string
+}
+
+export function evaluateVmMetricAlerts(
+  vmId: string,
+  vmName: string,
+  metrics: Metrics,
+  rules: VmAlertRules = DEFAULT_VM_ALERT_RULES
+): VmAlertPayload[] {
+  if (!rules.enabled) return []
+  const alerts: VmAlertPayload[] = []
+
+  const cpuPct = Number(metrics.cpu?.percent ?? 0)
+  if (rules.cpuThreshold > 0 && cpuPct >= rules.cpuThreshold) {
+    alerts.push({
+      key: `vm:${vmId}:cpu-high`,
+      level: cpuPct >= 95 ? 'critical' : 'warn',
+      source: 'vm',
+      title: `CPU 负载过高 · ${vmName}`,
+      body: `当前 CPU 使用率 ${cpuPct.toFixed(1)}%（阈值 ${rules.cpuThreshold}%）`
+    })
+  }
+
+  const memPct = Number(metrics.mem?.percent ?? 0)
+  if (rules.memThreshold > 0 && memPct >= rules.memThreshold) {
+    alerts.push({
+      key: `vm:${vmId}:mem-high`,
+      level: memPct >= 95 ? 'critical' : 'warn',
+      source: 'vm',
+      title: `内存使用率过高 · ${vmName}`,
+      body: `当前内存使用率 ${memPct.toFixed(1)}%（阈值 ${rules.memThreshold}%）`
+    })
+  }
+
+  if (rules.diskThreshold > 0 && Array.isArray(metrics.disks) && metrics.disks.length > 0) {
+    let worst = metrics.disks[0]
+    for (const d of metrics.disks) {
+      if ((d.percent ?? 0) > (worst.percent ?? 0)) worst = d
+    }
+    if ((worst.percent ?? 0) >= rules.diskThreshold) {
+      alerts.push({
+        key: `vm:${vmId}:disk-high:${worst.mount}`,
+        level: worst.percent >= 95 ? 'critical' : 'warn',
+        source: 'vm',
+        title: `磁盘空间告警 · ${vmName}`,
+        body: `挂载点 ${worst.mount} 已使用 ${worst.percent.toFixed(1)}%（阈值 ${rules.diskThreshold}%）`
+      })
+    }
+  }
+
+  return alerts
+}
+
+export function evaluateServiceAlerts(
+  vmId: string,
+  vmName: string,
+  services: Service[],
+  rules: VmAlertRules = DEFAULT_VM_ALERT_RULES
+): VmAlertPayload[] {
+  if (!rules.enabled || !rules.alertOnServiceDown) return []
+  const alerts: VmAlertPayload[] = []
+  for (const svc of services) {
+    if (svc.health === 'down') {
+      const label = svc.display_name || svc.name
+      alerts.push({
+        key: `svc:${vmId}:${svc.id}:down`,
+        level: 'critical',
+        source: 'service',
+        title: `服务异常宕机 · ${vmName}`,
+        body: `服务「${label}」当前状态为 ${svc.status}（health: down）`
+      })
+    }
+  }
+  return alerts
+}
+
+// ---------- Redacted Config Export / Import ----------
+
+export interface RedactedExportBundle {
+  schema: 'vmmon-export-v1'
+  exportedAt: string
+  appVersion: string
+  note: string
+  settings: Settings
+  vms: VmConfig[]
+  cloudBillingAccounts: CloudBillingAccount[]
+}
+
+const EXPORT_CLOUD_SECRET_KEYS = [
+  'gcpServiceAccountJson',
+  'awsSecretAccessKey',
+  'awsSessionToken',
+  'azureClientSecret',
+  'aliyunAccessKeySecret',
+  'tencentSecretKey',
+  'huaweiSecretKey'
+] as const
+
+export function buildRedactedExportBundle(
+  settings: Settings,
+  vms: VmConfig[],
+  cloudBillingAccounts: CloudBillingAccount[],
+  appVersion: string
+): RedactedExportBundle {
+  const safeVms = vms.map((vm) => {
+    const clean = redactVm(vm)
+    delete clean.hasPassword
+    delete clean.hasPassphrase
+    delete clean.hasAgentToken
+    return clean
+  })
+  const safeAccounts = cloudBillingAccounts.map((acc) => {
+    const clean: CloudBillingAccount = { ...acc }
+    for (const k of EXPORT_CLOUD_SECRET_KEYS) {
+      delete clean[k]
+    }
+    delete clean.hasGcpKey
+    delete clean.hasAwsSecret
+    delete clean.hasAzureSecret
+    delete clean.hasAliyunSecret
+    delete clean.hasTencentSecret
+    delete clean.hasHuaweiSecret
+    return clean
+  })
+  return {
+    schema: 'vmmon-export-v1',
+    exportedAt: new Date().toISOString(),
+    appVersion,
+    note: '本文件已自动脱敏，不包含任何 SSH 密码、私钥、Agent Token 或云厂商 API 密钥。导入后请在对应主机或账单账号中补充凭据。',
+    settings: JSON.parse(JSON.stringify(settings)) as Settings,
+    vms: safeVms,
+    cloudBillingAccounts: safeAccounts
+  }
+}
+
+export function parseImportBundle(rawJson: string): {
+  settings?: Partial<Settings>
+  vms: VmConfig[]
+  cloudBillingAccounts: CloudBillingAccount[]
+} {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    throw new Error('配置文件不是合法的 JSON 格式')
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('配置文件内容无效')
+  }
+  const obj = parsed as Record<string, unknown>
+  if (obj.schema !== 'vmmon-export-v1') {
+    throw new Error(`不支持的配置导出格式（schema=${String(obj.schema || 'unknown')}）`)
+  }
+  const vms: VmConfig[] = []
+  if (Array.isArray(obj.vms)) {
+    for (const item of obj.vms) {
+      if (!item || typeof item !== 'object') continue
+      const v = item as Record<string, unknown>
+      if (typeof v.id !== 'string' || typeof v.name !== 'string' || (v.kind !== 'ssh' && v.kind !== 'demo')) continue
+      const clean: VmConfig = sanitizeVmHost({
+        ...(v as unknown as VmConfig),
+        password: undefined,
+        passphrase: undefined,
+        agentToken: undefined
+      })
+      vms.push(clean)
+    }
+  }
+  const cloudBillingAccounts: CloudBillingAccount[] = []
+  const validProviders = new Set(['gcp', 'aws', 'azure', 'aliyun', 'tencent', 'huawei'])
+  if (Array.isArray(obj.cloudBillingAccounts)) {
+    for (const item of obj.cloudBillingAccounts) {
+      if (!item || typeof item !== 'object') continue
+      const a = item as Record<string, unknown>
+      if (typeof a.id !== 'string' || typeof a.name !== 'string' || !validProviders.has(String(a.provider))) continue
+      const clean: CloudBillingAccount = {
+        ...(a as unknown as CloudBillingAccount),
+        creditGrants: Array.isArray(a.creditGrants) ? (a.creditGrants as CreditGrant[]) : []
+      }
+      for (const k of EXPORT_CLOUD_SECRET_KEYS) delete clean[k]
+      cloudBillingAccounts.push(clean)
+    }
+  }
+  const settings = obj.settings && typeof obj.settings === 'object' ? (obj.settings as Partial<Settings>) : undefined
+  return { settings, vms, cloudBillingAccounts }
 }

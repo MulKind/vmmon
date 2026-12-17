@@ -6,6 +6,7 @@ import type {
   CloudBillingAccount,
   CloudBillingSummary,
   CreditGrant,
+  ExportImportResult,
   GcpBillingConfig,
   GcpBillingSummary,
   GeneratedKey,
@@ -13,6 +14,7 @@ import type {
   Metrics,
   OpenServiceResult,
   PickedServiceAccountInfo,
+  SecurityStatusInfo,
   Service,
   ServiceOverride,
   Settings,
@@ -20,6 +22,7 @@ import type {
   TermOpenOptions,
   TermOpenResult,
   TopProc,
+  UpdateCheckResult,
   VmConfig,
   VmStatus
 } from '../shared/types'
@@ -44,6 +47,13 @@ const api = {
   setOverride: (vmId: string, svcId: string, ov: ServiceOverride | null): Promise<VmConfig> =>
     ipcRenderer.invoke('svc:override', vmId, svcId, ov),
   saveSettings: (s: Settings): Promise<Settings> => ipcRenderer.invoke('settings:save', s),
+  testNotify: (): Promise<boolean> => ipcRenderer.invoke('settings:testNotify'),
+  securityInfo: (): Promise<SecurityStatusInfo> => ipcRenderer.invoke('settings:securityInfo'),
+  openConfigDir: (): Promise<void> => ipcRenderer.invoke('settings:openConfigDir'),
+  resetHostKey: (vmId: string): Promise<VmConfig> => ipcRenderer.invoke('settings:resetHostKey', vmId),
+  exportConfig: (): Promise<ExportImportResult> => ipcRenderer.invoke('settings:exportConfig'),
+  importConfig: (): Promise<ExportImportResult> => ipcRenderer.invoke('settings:importConfig'),
+  checkUpdate: (): Promise<UpdateCheckResult> => ipcRenderer.invoke('app:checkUpdate'),
   pickKey: (): Promise<string | null> => ipcRenderer.invoke('dialog:pickKey'),
   pickJson: (): Promise<PickedServiceAccountInfo | null> => ipcRenderer.invoke('dialog:pickJson'),
   generateKey: (username: string): Promise<GeneratedKey> => ipcRenderer.invoke('key:generate', username),

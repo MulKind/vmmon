@@ -3,10 +3,13 @@ import assert from 'node:assert/strict'
 import {
   allocateCreditsWaterfall,
   buildDockerExecCommand,
+  buildRedactedExportBundle,
   buildSafeKeyFilename,
   clampTerminalSize,
   compareSemver,
   computeHostFingerprint,
+  evaluateServiceAlerts,
+  evaluateVmMetricAlerts,
   EXPECTED_AGENT_VERSION,
   extractAllowedGcpConsoleUrl,
   formatValidatedBqTableRef,
@@ -17,6 +20,7 @@ import {
   isValidContainerId,
   mergeBillingSecrets,
   mergeVmSecrets,
+  parseImportBundle,
   redactBilling,
   redactVm,
   sanitizeVmHost,
@@ -27,7 +31,15 @@ import {
   validateAllowedTokenUri,
   verifyOrPinHostKey
 } from '../src/main/coreLogic.ts'
-import type { CloudBillingAccount, CloudBillingSummary, GcpBillingConfig, VmConfig } from '../src/shared/types.ts'
+import type {
+  CloudBillingAccount,
+  CloudBillingSummary,
+  GcpBillingConfig,
+  Metrics,
+  Service,
+  Settings,
+  VmConfig
+} from '../src/shared/types.ts'
 import {
   aggregateMultiCloudByCurrency,
   computeBudgetStatus,
@@ -487,5 +499,160 @@ describe('Multi-cloud request signers, redaction, budget alerts & currency aggre
     assert.equal(grouped[1].currency, 'USD')
     assert.equal(grouped[1].monthGrossCost, 24)
     assert.equal(grouped[1].overBudgetCount, 1)
+  })
+})
+
+describe('Settings Center: VM/Service anomaly alerts & redacted config export/import', () => {
+  it('evaluates CPU, memory, disk, and service down alerts according to rules', () => {
+    const metrics: Metrics = {
+      ts: 1700000000,
+      uptime: 3600,
+      cpu: { percent: 96.2, per_core: [96.2], iowait: 1, steal: 0 },
+      load: [2.1, 1.8, 1.5],
+      mem: {
+        total: 2048,
+        used: 1860,
+        available: 188,
+        percent: 90.8,
+        buffers: 0,
+        cached: 0,
+        swap_total: 0,
+        swap_used: 0
+      },
+      disks: [
+        { mount: '/', device: '/dev/sda1', fs: 'ext4', total: 100, used: 88, free: 12, percent: 88 },
+        { mount: '/boot', device: '/dev/sda2', fs: 'ext4', total: 10, used: 2, free: 8, percent: 20 }
+      ],
+      disk_io: { read_bps: 0, write_bps: 0, read_iops: 0, write_iops: 0 },
+      net: { rx_bps: 0, tx_bps: 0, rx_total: 0, tx_total: 0, interfaces: [] },
+      procs: 42,
+      tcp: { established: 5, listen: 3, time_wait: 0 }
+    }
+
+    // Disabled rules produce no alerts
+    assert.equal(
+      evaluateVmMetricAlerts('vm-1', 'Prod', metrics, {
+        enabled: false,
+        cpuThreshold: 90,
+        memThreshold: 90,
+        diskThreshold: 85,
+        alertOnOffline: true,
+        alertOnServiceDown: true
+      }).length,
+      0
+    )
+
+    const mAlerts = evaluateVmMetricAlerts('vm-1', 'Prod', metrics, {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 85,
+      alertOnOffline: true,
+      alertOnServiceDown: true
+    })
+    assert.equal(mAlerts.length, 3)
+    assert.ok(mAlerts.some((a) => a.key === 'vm:vm-1:cpu-high' && a.level === 'critical'))
+    assert.ok(mAlerts.some((a) => a.key === 'vm:vm-1:mem-high' && a.level === 'warn'))
+    assert.ok(mAlerts.some((a) => a.key === 'vm:vm-1:disk-high:/' && a.level === 'warn'))
+
+    const services: Service[] = [
+      {
+        id: 'svc-1',
+        name: 'nginx',
+        display_name: 'Nginx',
+        kind: 'nginx',
+        category: 'web',
+        source: 'docker',
+        status: 'failed',
+        health: 'down',
+        ports: [],
+        web: null,
+        check: null,
+        uptime: null
+      },
+      {
+        id: 'svc-2',
+        name: 'redis',
+        display_name: 'Redis',
+        kind: 'redis',
+        category: 'db',
+        source: 'docker',
+        status: 'stopped',
+        health: 'stopped',
+        ports: [],
+        web: null,
+        check: null,
+        uptime: null
+      }
+    ]
+    const sAlerts = evaluateServiceAlerts('vm-1', 'Prod', services, {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 85,
+      alertOnOffline: true,
+      alertOnServiceDown: true
+    })
+    assert.equal(sAlerts.length, 1)
+    assert.equal(sAlerts[0].key, 'svc:vm-1:svc-1:down')
+  })
+
+  it('exports redacted config with zero secrets and validates imports', () => {
+    const settings: Settings = {
+      proxy: { type: 'http', host: '127.0.0.1', port: 10808 },
+      allowDirectFallback: false,
+      browserUseProxy: true,
+      closeToTray: true,
+      launchAtLogin: true,
+      startMinimized: false,
+      metricsIntervalMs: 1000,
+      servicesIntervalMs: 5000,
+      historyPoints: 900,
+      notificationsEnabled: true,
+      alertCooldownMinutes: 15
+    }
+    const vms: VmConfig[] = [
+      {
+        id: 'vm-1',
+        name: 'GCP Prod',
+        kind: 'ssh',
+        host: '34.87.24.14',
+        port: 22,
+        username: 'Klind',
+        authType: 'password',
+        password: 'SUPER-SECRET-SSH-PASS',
+        passphrase: 'SUPER-SECRET-PASSPHRASE',
+        agentToken: 'SUPER-SECRET-AGENT-TOKEN',
+        hostFingerprint: 'SHA256:abc123',
+        agentPort: 9527
+      }
+    ]
+    const accounts: CloudBillingAccount[] = [
+      {
+        id: 'hw-1',
+        name: '华为云',
+        provider: 'huawei',
+        mode: 'api',
+        currency: 'CNY',
+        autoRefreshMinutes: 60,
+        creditGrants: [],
+        huaweiAccessKey: 'HUAWEI_AK',
+        huaweiSecretKey: 'SUPER-SECRET-HUAWEI-SK'
+      }
+    ]
+
+    const bundle = buildRedactedExportBundle(settings, vms, accounts, '0.4.2')
+    const serialized = JSON.stringify(bundle)
+    assert.equal(serialized.includes('SUPER-SECRET'), false)
+    assert.equal(bundle.schema, 'vmmon-export-v1')
+    assert.equal(bundle.vms[0].hostFingerprint, 'SHA256:abc123')
+    assert.equal(bundle.cloudBillingAccounts[0].huaweiAccessKey, 'HUAWEI_AK')
+
+    const imported = parseImportBundle(serialized)
+    assert.equal(imported.vms.length, 1)
+    assert.equal(imported.cloudBillingAccounts.length, 1)
+    assert.equal(imported.settings?.historyPoints, 900)
+
+    assert.throws(() => parseImportBundle('{"schema":"bad-v0"}'), /不支持的配置导出格式/)
   })
 })

@@ -5,6 +5,8 @@ import { join } from 'path'
 import { SshSession } from './ssh'
 import { AgentClient, AgentHttpError } from './agent'
 import { redactVm, store } from './store'
+import { evaluateServiceAlerts, evaluateVmMetricAlerts } from './coreLogic'
+import { notificationHub } from './notifier'
 import * as demo from './demo'
 import type {
   AgentInfo,
@@ -46,6 +48,7 @@ class VmRuntime {
   private backoff = 3000
   private metricFails = 0
   private busy = { m: false, s: false, attach: false }
+  private wasConnected = false
 
   constructor(
     public vm: VmConfig,
@@ -56,8 +59,27 @@ class VmRuntime {
 
   setStatus(state: ConnState, message?: string): void {
     if (this.status.state === state && this.status.message === message) return
+    const prevState = this.status.state
     this.status = { vmId: this.vm.id, state, message, since: Date.now() }
     this.mgr.emit('status', this.status)
+    if (state === 'connected') {
+      this.wasConnected = true
+    } else if (
+      state === 'error' &&
+      this.wasConnected &&
+      prevState !== 'error' &&
+      this.vm.kind !== 'demo' &&
+      store.settings.vmAlertRules?.enabled &&
+      store.settings.vmAlertRules?.alertOnOffline
+    ) {
+      notificationHub.notify({
+        key: `vm:${this.vm.id}:offline`,
+        level: 'critical',
+        source: 'vm',
+        title: `虚拟机连接断开 · ${this.vm.name}`,
+        body: message || 'SSH 连接意外断开，正在尝试自动重连'
+      })
+    }
   }
 
   start(): void {
@@ -241,6 +263,10 @@ class VmRuntime {
       this.metricFails = 0
       if (this.status.state !== 'connected') this.setStatus('connected')
       this.mgr.emit('metrics', this.vm.id, m)
+      if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
+        const alerts = evaluateVmMetricAlerts(this.vm.id, this.vm.name, m, store.settings.vmAlertRules)
+        for (const a of alerts) notificationHub.notify(a)
+      }
     } catch (e) {
       this.metricFails++
       if (this.metricFails === 3) this.setStatus('error', '获取指标失败: ' + (e as Error).message)
@@ -263,6 +289,10 @@ class VmRuntime {
       else return
       this.services = list
       this.mgr.emit('services', this.vm.id, list)
+      if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
+        const alerts = evaluateServiceAlerts(this.vm.id, this.vm.name, list, store.settings.vmAlertRules)
+        for (const a of alerts) notificationHub.notify(a)
+      }
     } catch (e) {
       console.warn(`[${this.vm.name}] services poll failed`, (e as Error).message)
     } finally {

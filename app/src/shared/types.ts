@@ -8,6 +8,15 @@ export interface ProxySettings {
   port: number
 }
 
+export interface VmAlertRules {
+  enabled: boolean
+  cpuThreshold: number
+  memThreshold: number
+  diskThreshold: number
+  alertOnOffline: boolean
+  alertOnServiceDown: boolean
+}
+
 export interface Settings {
   proxy: ProxySettings
   /** Allow falling back to direct connection when the configured proxy fails */
@@ -16,8 +25,49 @@ export interface Settings {
   browserUseProxy: boolean
   /** Minimize to system tray instead of quitting when clicking the window close button */
   closeToTray: boolean
+  /** Launch VMMon automatically on OS login */
+  launchAtLogin?: boolean
+  /** Start minimized to system tray on launch */
+  startMinimized?: boolean
   metricsIntervalMs: number
   servicesIntervalMs: number
+  /** Number of metric samples retained per VM in memory for charts (default 300) */
+  historyPoints?: number
+  /** Master switch for OS desktop notifications (default true) */
+  notificationsEnabled?: boolean
+  /** Cooldown in minutes before repeating the same desktop alert (default 30) */
+  alertCooldownMinutes?: number
+  /** Host & service anomaly desktop alert rules */
+  vmAlertRules?: VmAlertRules
+}
+
+export interface SecurityStatusInfo {
+  encryptionSecure: boolean
+  storageBackend: string
+  configDir: string
+  configFile: string
+  appVersion: string
+  agentVersion: string
+  electronVersion: string
+  nodeVersion: string
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  releaseUrl: string
+  publishedAt?: string
+  notes?: string
+}
+
+export interface ExportImportResult {
+  ok: boolean
+  canceled?: boolean
+  path?: string
+  vmCount?: number
+  billingCount?: number
+  message?: string
 }
 
 export type AuthType = 'key' | 'password' | 'agent'

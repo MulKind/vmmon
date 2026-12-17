@@ -9,7 +9,14 @@ import type {
   Settings,
   VmConfig
 } from '@shared/types'
-import { mergeBillingSecrets, mergeVmSecrets, redactBilling, redactVm, sanitizeVmHost } from './coreLogic'
+import {
+  DEFAULT_VM_ALERT_RULES,
+  mergeBillingSecrets,
+  mergeVmSecrets,
+  redactBilling,
+  redactVm,
+  sanitizeVmHost
+} from './coreLogic'
 import { CLOUD_SECRET_FIELDS, mergeCloudBillingSecrets, redactCloudBillingAccount } from './cloudSigners'
 
 export {
@@ -58,8 +65,14 @@ function defaults(): StoreData {
       allowDirectFallback: false,
       browserUseProxy: true,
       closeToTray: true,
+      launchAtLogin: false,
+      startMinimized: false,
       metricsIntervalMs: 1000,
-      servicesIntervalMs: 5000
+      servicesIntervalMs: 5000,
+      historyPoints: 300,
+      notificationsEnabled: true,
+      alertCooldownMinutes: 30,
+      vmAlertRules: { ...DEFAULT_VM_ALERT_RULES }
     },
     vms: [],
     tunnelPorts: {},
@@ -84,6 +97,18 @@ export function isEncryptionSecure(): boolean {
     return false
   }
   return true
+}
+
+export function getStorageBackendName(): string {
+  if (!safeStorage.isEncryptionAvailable()) return '不可用 (unavailable)'
+  const getBackend = (safeStorage as unknown as { getSelectedStorageBackend?: () => string }).getSelectedStorageBackend
+  if (typeof getBackend === 'function') {
+    const b = getBackend.call(safeStorage)
+    if (b) return b
+  }
+  if (process.platform === 'win32') return 'Windows DPAPI'
+  if (process.platform === 'darwin') return 'macOS Keychain'
+  return 'OS Keyring'
 }
 
 function encrypt(v: string): string {
@@ -123,7 +148,12 @@ class Store {
         this.data = {
           ...d,
           ...raw,
-          settings: { ...d.settings, ...raw.settings, proxy: { ...d.settings.proxy, ...raw.settings?.proxy } },
+          settings: {
+            ...d.settings,
+            ...raw.settings,
+            proxy: { ...d.settings.proxy, ...raw.settings?.proxy },
+            vmAlertRules: { ...DEFAULT_VM_ALERT_RULES, ...raw.settings?.vmAlertRules }
+          },
           vms: (raw.vms || []).map((vm) => {
             const out: VmConfig = sanitizeVmHost({ ...vm })
             for (const f of SECRET_FIELDS) {
@@ -245,6 +275,14 @@ class Store {
     } catch {
       /* ignore on platforms without POSIX chmod */
     }
+  }
+
+  get configDir(): string {
+    return app.getPath('userData')
+  }
+
+  get configFile(): string {
+    return this.file || join(app.getPath('userData'), 'vmmon-config.json')
   }
 
   get settings(): Settings {

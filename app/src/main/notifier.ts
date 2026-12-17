@@ -12,23 +12,40 @@ export interface NotifyEvent {
   cooldownMs?: number
 }
 
+export interface NotifierConfig {
+  enabled: boolean
+  defaultCooldownMs: number
+}
+
 /**
- * Shared notification hub for budget alerts and future VM/service monitoring alerts.
- * Currently dispatches Electron OS desktop notifications and broadcasts events to renderer banners.
+ * Shared notification hub for budget alerts and VM/service monitoring alerts.
+ * Dispatches Electron OS desktop notifications with cooldown deduplication.
  */
 export class NotificationHub extends EventEmitter {
   private lastSent = new Map<string, number>()
   private onClickHandler: ((ev: NotifyEvent) => void) | null = null
+  private configProvider: () => NotifierConfig = () => ({
+    enabled: true,
+    defaultCooldownMs: 30 * 60_000
+  })
+
+  setConfigProvider(fn: () => NotifierConfig): void {
+    this.configProvider = fn
+  }
 
   setClickHandler(cb: (ev: NotifyEvent) => void): void {
     this.onClickHandler = cb
   }
 
-  notify(ev: NotifyEvent): boolean {
+  notify(ev: NotifyEvent, opts?: { force?: boolean }): boolean {
+    const cfg = this.configProvider()
+    if (!opts?.force && !cfg.enabled) {
+      return false
+    }
     const now = Date.now()
-    const cooldown = ev.cooldownMs ?? 6 * 3600_000
+    const cooldown = ev.cooldownMs ?? cfg.defaultCooldownMs ?? 30 * 60_000
     const prev = this.lastSent.get(ev.key)
-    if (prev && now - prev < cooldown) {
+    if (!opts?.force && prev && now - prev < cooldown) {
       return false
     }
     this.lastSent.set(ev.key, now)
@@ -50,6 +67,19 @@ export class NotificationHub extends EventEmitter {
       console.warn('[notifier] desktop notification failed:', (e as Error).message)
     }
     return true
+  }
+
+  sendTestNotification(): boolean {
+    return this.notify(
+      {
+        key: 'vmmon:test',
+        level: 'info',
+        source: 'vm',
+        title: 'VMMon 测试通知',
+        body: '系统桌面通知正常！主机异常与多云账单告警将通过此通道送达。'
+      },
+      { force: true }
+    )
   }
 
   clearCooldown(keyPrefix?: string): void {
