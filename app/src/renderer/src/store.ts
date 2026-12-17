@@ -1,6 +1,9 @@
 import { reactive, computed, markRaw } from 'vue'
 import type {
   AgentInfo,
+  BudgetAlertItem,
+  CloudBillingAccount,
+  CloudBillingSummary,
   GcpBillingConfig,
   GcpBillingSummary,
   Metrics,
@@ -51,6 +54,9 @@ export const state = reactive({
   services: {} as Record<string, Service[]>,
   billingConfig: null as GcpBillingConfig | null,
   billingSummary: null as GcpBillingSummary | null,
+  cloudBillingAccounts: [] as CloudBillingAccount[],
+  cloudBillingSummaries: {} as Record<string, CloudBillingSummary>,
+  budgetAlerts: [] as BudgetAlertItem[],
   view: 'overview' as 'overview' | 'vm' | 'billing',
   selectedVm: null as string | null,
   tabs: [] as Tab[],
@@ -249,11 +255,17 @@ export async function initStore(): Promise<void> {
   const snap = await api.snapshot()
   state.vms = snap.vms
   state.settings = snap.settings
+  state.cloudBillingAccounts = snap.cloudBillingAccounts || []
+  state.cloudBillingSummaries = snap.cloudBillingSummaries || {}
+  state.budgetAlerts = snap.budgetAlerts || []
   for (const s of snap.statuses) state.statuses[s.vmId] = s
   state.infos = snap.infos
   state.services = snap.services
   state.billingConfig = snap.billingConfig
   state.billingSummary = snap.billingSummary
+  state.cloudBillingAccounts = snap.cloudBillingAccounts || []
+  state.cloudBillingSummaries = snap.cloudBillingSummaries || {}
+  state.budgetAlerts = snap.budgetAlerts || []
   if (snap.configWarnings?.length) {
     for (const w of snap.configWarnings) toast(w, 'error')
   }
@@ -271,6 +283,17 @@ export async function initStore(): Promise<void> {
   api.onBillingSummary((s) => {
     state.billingSummary = s
   })
+  api.onCloudBillingUpdated((accountId, s) => {
+    if (s) state.cloudBillingSummaries[accountId] = s
+    else delete state.cloudBillingSummaries[accountId]
+  })
+  api.onCloudBillingDeleted((accountId) => {
+    state.cloudBillingAccounts = state.cloudBillingAccounts.filter((a) => a.id !== accountId)
+    delete state.cloudBillingSummaries[accountId]
+  })
+  api.onBudgetAlerts((alerts) => {
+    state.budgetAlerts = alerts
+  })
   api.onNavBilling(() => {
     openBilling()
   })
@@ -287,6 +310,9 @@ export async function refreshVms(): Promise<void> {
   const validIds = new Set(snap.vms.map((v) => v.id))
   state.vms = snap.vms
   state.settings = snap.settings
+  state.cloudBillingAccounts = snap.cloudBillingAccounts || []
+  state.cloudBillingSummaries = snap.cloudBillingSummaries || {}
+  state.budgetAlerts = snap.budgetAlerts || []
 
   // Purge stale runtime metrics/history/tabs belonging to deleted VMs
   for (const dict of [state.statuses, state.infos, state.metrics, state.history, state.services] as Record<

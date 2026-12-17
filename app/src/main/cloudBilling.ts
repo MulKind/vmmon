@@ -1,0 +1,1190 @@
+import { EventEmitter } from 'events'
+import { randomUUID } from 'crypto'
+import { store } from './store'
+import {
+  buildDemoBillingSummary,
+  fetchBigQueryBillingSummary,
+  httpsWithFallback,
+  parseServiceAccount
+} from './gcpBilling'
+import {
+  allocateCreditsWaterfall,
+  summarizeCreditGrants,
+  validateBqIdentifier,
+  validateBqProjectId
+} from './coreLogic'
+import {
+  computeBudgetStatus,
+  evaluateBillingAlerts,
+  mergeCloudBillingSecrets,
+  signAliyunAcs3,
+  signAwsV4,
+  signTencentTc3
+} from './cloudSigners'
+import { notificationHub } from './notifier'
+import type {
+  BudgetAlertItem,
+  CloudBillingAccount,
+  CloudBillingSummary,
+  CloudProvider,
+  CreditGrant,
+  GcpBillingConfig
+} from '@shared/types'
+
+function num(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
+function isoDate(d: Date): string {
+  return d.toISOString().slice(0, 10)
+}
+
+function currentYearMonth(d = new Date()): string {
+  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
+function currentDashMonth(d = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
+function prevDashMonth(d = new Date()): string {
+  const p = new Date(d.getFullYear(), d.getMonth() - 1, 1)
+  return `${p.getFullYear()}-${String(p.getMonth() + 1).padStart(2, '0')}`
+}
+
+function toGcpConfig(acc: CloudBillingAccount): GcpBillingConfig {
+  return {
+    mode: acc.mode === 'api' ? 'bigquery' : acc.mode,
+    serviceAccountJson: acc.gcpServiceAccountJson,
+    serviceAccountEmail: acc.gcpServiceAccountEmail,
+    projectId: acc.gcpProjectId || '',
+    datasetId: acc.gcpDatasetId || 'billing_export',
+    tableId: acc.gcpTableId,
+    billingAccountId: acc.gcpBillingAccountId,
+    currency: acc.currency || 'USD',
+    creditGrants: acc.creditGrants || [],
+    consoleSyncedAt: acc.consoleSyncedAt,
+    monthlyBudget: acc.monthlyBudget,
+    autoRefreshMinutes: acc.autoRefreshMinutes
+  }
+}
+
+function finalizeSummary(acc: CloudBillingAccount, base: Omit<CloudBillingSummary, 'accountId' | 'accountName' | 'provider' | 'budgetStatus'>): CloudBillingSummary {
+  const budgetStatus = computeBudgetStatus(acc, base.monthGrossCost)
+  return {
+    ...base,
+    accountId: acc.id,
+    accountName: acc.name,
+    provider: acc.provider,
+    budgetStatus
+  }
+}
+
+function computeManualGrants(acc: CloudBillingAccount, appliedTotal: number): {
+  grantsBreakdown: CloudBillingSummary['grantsBreakdown']
+  totalCreditGranted: number
+  totalCreditUsed: number
+  totalCreditRemaining: number
+  earliestExpiry: string | null
+} {
+  const todayIso = isoDate(new Date())
+  const slices =
+    appliedTotal > 0 ? [{ creditName: 'Promo Credit', usageDate: todayIso, appliedAmount: appliedTotal }] : []
+  const grantsBreakdown = allocateCreditsWaterfall(acc.creditGrants || [], slices, todayIso)
+  const { totalCreditGranted, totalCreditUsed, totalCreditRemaining } = summarizeCreditGrants(grantsBreakdown, slices)
+  const expiries = grantsBreakdown
+    .map((g) => g.expiresAt)
+    .filter((d): d is string => Boolean(d))
+    .sort()
+  return {
+    grantsBreakdown,
+    totalCreditGranted,
+    totalCreditUsed,
+    totalCreditRemaining,
+    earliestExpiry: expiries[0] || null
+  }
+}
+
+// ---------- 1. GCP Provider ----------
+
+async function fetchGcpAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const gcpSummary = await fetchBigQueryBillingSummary(toGcpConfig(acc))
+  return finalizeSummary(acc, { ...gcpSummary, cashBalance: null })
+}
+
+// ---------- 2. AWS Cost Explorer Provider (SigV4) ----------
+
+async function awsCeRequest(
+  acc: CloudBillingAccount,
+  target: string,
+  payloadObj: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const accessKeyId = (acc.awsAccessKeyId || '').trim()
+  const secretAccessKey = (acc.awsSecretAccessKey || '').trim()
+  if (!accessKeyId || !secretAccessKey) {
+    throw new Error('请填写 AWS Access Key ID 与 Secret Access Key')
+  }
+  const host = 'ce.us-east-1.amazonaws.com'
+  const body = JSON.stringify(payloadObj)
+  const headers = signAwsV4({
+    method: 'POST',
+    host,
+    path: '/',
+    service: 'ce',
+    region: 'us-east-1',
+    accessKeyId,
+    secretAccessKey,
+    sessionToken: acc.awsSessionToken?.trim() || undefined,
+    body,
+    extraHeaders: {
+      'Content-Type': 'application/x-amz-json-1.1',
+      'X-Amz-Target': `AWSInsightsIndexService.${target}`
+    }
+  })
+
+  const res = await httpsWithFallback(`https://${host}/`, {
+    method: 'POST',
+    headers,
+    body,
+    timeoutMs: 25000
+  })
+  const json = (res.json || {}) as Record<string, unknown>
+  if (res.status >= 400) {
+    const msg = String(json.message || json.Message || json.__type || res.text.slice(0, 220) || `HTTP ${res.status}`)
+    throw new Error(`AWS Cost Explorer 请求失败 (${res.status}): ${msg}`)
+  }
+  return json
+}
+
+async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const now = new Date()
+  const tomorrow = new Date(now.getTime() + 86400_000)
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
+  const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+  const thirtyDaysAgo = new Date(now.getTime() - 29 * 86400_000)
+  const queryStart = thirtyDaysAgo < prevMonthStart ? thirtyDaysAgo : prevMonthStart
+
+  // Minimize Cost Explorer API calls ($0.01/request): 2 calls total (daily trend + current-month service breakdown)
+  const [dailyRes, svcRes] = await Promise.all([
+    awsCeRequest(acc, 'GetCostAndUsage', {
+      TimePeriod: { Start: isoDate(queryStart), End: isoDate(tomorrow) },
+      Granularity: 'DAILY',
+      Metrics: ['UnblendedCost', 'NetUnblendedCost']
+    }),
+    awsCeRequest(acc, 'GetCostAndUsage', {
+      TimePeriod: { Start: isoDate(monthStart), End: isoDate(tomorrow) },
+      Granularity: 'MONTHLY',
+      Metrics: ['UnblendedCost', 'NetUnblendedCost'],
+      GroupBy: [{ Type: 'DIMENSION', Key: 'SERVICE' }]
+    })
+  ])
+
+  type CeResultItem = {
+    TimePeriod?: { Start?: string }
+    Total?: Record<string, { Amount?: string; Unit?: string }>
+    Groups?: { Keys?: string[]; Metrics?: Record<string, { Amount?: string; Unit?: string }> }[]
+  }
+
+  const dailyList = (dailyRes.ResultsByTime as CeResultItem[]) || []
+  const curMonthPrefix = currentDashMonth(now)
+  const prevMonthPrefix = prevDashMonth(now)
+
+  let currency = (acc.currency || 'USD').toUpperCase()
+  let monthGross = 0
+  let monthNet = 0
+  let prevMonthGross = 0
+  let prevMonthNet = 0
+  const dailyTrend: CloudBillingSummary['dailyTrend'] = []
+  const trendStartIso = isoDate(thirtyDaysAgo)
+
+  for (const item of dailyList) {
+    const dt = item.TimePeriod?.Start || ''
+    const u = item.Total?.UnblendedCost
+    const n = item.Total?.NetUnblendedCost
+    if (u?.Unit) currency = u.Unit.toUpperCase()
+    const gross = Math.max(0, num(u?.Amount))
+    const net = num(n?.Amount ?? u?.Amount)
+    const promo = Math.max(0, gross - net)
+
+    if (dt.startsWith(curMonthPrefix)) {
+      monthGross += gross
+      monthNet += net
+    } else if (dt.startsWith(prevMonthPrefix)) {
+      prevMonthGross += gross
+      prevMonthNet += net
+    }
+    if (dt >= trendStartIso) {
+      dailyTrend.push({
+        date: dt,
+        gross: Number(gross.toFixed(4)),
+        promo: Number(promo.toFixed(4)),
+        net: Number(net.toFixed(4))
+      })
+    }
+  }
+
+  const svcGroups = ((svcRes.ResultsByTime as CeResultItem[]) || [])[0]?.Groups || []
+  const byService = svcGroups
+    .map((g) => {
+      const gross = Math.max(0, num(g.Metrics?.UnblendedCost?.Amount))
+      const net = num(g.Metrics?.NetUnblendedCost?.Amount ?? g.Metrics?.UnblendedCost?.Amount)
+      return {
+        service: g.Keys?.[0] || 'Other',
+        gross: Number(gross.toFixed(4)),
+        credits: Number(Math.max(0, gross - net).toFixed(4)),
+        net: Number(net.toFixed(4))
+      }
+    })
+    .filter((s) => s.gross > 0 || Math.abs(s.net) > 0)
+    .sort((a, b) => b.gross - a.gross)
+
+  const monthPromo = Math.max(0, monthGross - monthNet)
+  const last7 = dailyTrend.slice(-7)
+  const dailyBurnRate7d = last7.length > 0 ? last7.reduce((s, d) => s + d.gross, 0) / last7.length : 0
+  const cred = computeManualGrants(acc, monthPromo)
+  const estimatedRunwayDays =
+    dailyBurnRate7d > 0.005 && cred.totalCreditRemaining > 0
+      ? Math.floor(cred.totalCreditRemaining / dailyBurnRate7d)
+      : null
+
+  return finalizeSummary(acc, {
+    fetchedAt: Date.now(),
+    mode: 'bigquery',
+    currency,
+    invoiceMonth: currentYearMonth(now),
+    account: {
+      name: `aws/${acc.name}`,
+      displayName: `AWS Cost Explorer (${acc.awsRegion || 'us-east-1'})`,
+      open: true,
+      billingAccountId: acc.awsAccessKeyId ? `${acc.awsAccessKeyId.slice(0, 6)}***` : 'AWS'
+    },
+    accounts: [],
+    cashBalance: null,
+    monthGrossCost: Number(monthGross.toFixed(2)),
+    monthPromoDeduction: Number(monthPromo.toFixed(2)),
+    monthOtherDiscounts: 0,
+    monthNetCost: Number(monthNet.toFixed(2)),
+    prevMonthGrossCost: Number(prevMonthGross.toFixed(2)),
+    prevMonthNetCost: Number(prevMonthNet.toFixed(2)),
+    ...cred,
+    dailyBurnRate7d,
+    estimatedRunwayDays,
+    discoveredCredits: monthPromo > 0 ? [{ name: 'AWS Credits / Discounts', type: 'PROMOTION', allTimeApplied: monthPromo, monthApplied: monthPromo }] : [],
+    dailyTrend,
+    byService,
+    byProject: [],
+    topSkus: [],
+    warnings: ['AWS Cost Explorer API 每次调用约收费 $0.01，建议将自动刷新间隔保持在 720 分钟（12 小时）以上或手动按需刷新。']
+  })
+}
+
+// ---------- 3. Azure Cost Management Provider (OAuth2 Client Credentials) ----------
+
+const azureTokenCache = new Map<string, { token: string; expiresAt: number }>()
+
+async function getAzureAccessToken(acc: CloudBillingAccount): Promise<string> {
+  const tenantId = (acc.azureTenantId || '').trim()
+  const clientId = (acc.azureClientId || '').trim()
+  const clientSecret = (acc.azureClientSecret || '').trim()
+  if (!tenantId || !clientId || !clientSecret) {
+    throw new Error('请填写 Azure Tenant ID、Client ID 与 Client Secret')
+  }
+  const cacheKey = `${tenantId}:${clientId}`
+  const cached = azureTokenCache.get(cacheKey)
+  if (cached && Date.now() < cached.expiresAt - 120_000) return cached.token
+
+  const body =
+    `grant_type=client_credentials` +
+    `&client_id=${encodeURIComponent(clientId)}` +
+    `&client_secret=${encodeURIComponent(clientSecret)}` +
+    `&scope=${encodeURIComponent('https://management.azure.com/.default')}`
+
+  const res = await httpsWithFallback(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+    timeoutMs: 20000
+  })
+  const json = (res.json || {}) as { access_token?: string; expires_in?: number; error_description?: string }
+  if (res.status >= 400 || !json.access_token) {
+    throw new Error(`Azure OAuth2 鉴权失败 (${res.status}): ${json.error_description || res.text.slice(0, 220)}`)
+  }
+  azureTokenCache.set(cacheKey, {
+    token: json.access_token,
+    expiresAt: Date.now() + (json.expires_in || 3600) * 1000
+  })
+  return json.access_token
+}
+
+async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const subId = (acc.azureSubscriptionId || '').trim()
+  if (!subId) throw new Error('请填写 Azure Subscription ID')
+  const token = await getAzureAccessToken(acc)
+
+  const now = new Date()
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
+  const thirtyDaysAgo = new Date(now.getTime() - 29 * 86400_000)
+  const queryUrl = `https://management.azure.com/subscriptions/${encodeURIComponent(subId)}/providers/Microsoft.CostManagement/query?api-version=2023-11-01`
+
+  const runQuery = async (payload: Record<string, unknown>): Promise<{ columns: { name: string }[]; rows: unknown[][] }> => {
+    const res = await httpsWithFallback(queryUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs: 25000
+    })
+    const json = (res.json || {}) as { properties?: { columns?: { name: string }[]; rows?: unknown[][] }; error?: { message?: string } }
+    if (res.status >= 400 || !json.properties) {
+      throw new Error(`Azure Cost Management 查询失败 (${res.status}): ${json.error?.message || res.text.slice(0, 220)}`)
+    }
+    return { columns: json.properties.columns || [], rows: json.properties.rows || [] }
+  }
+
+  const [dailyData, svcData] = await Promise.all([
+    runQuery({
+      type: 'ActualCost',
+      timeframe: 'Custom',
+      timePeriod: { from: `${isoDate(thirtyDaysAgo)}T00:00:00Z`, to: `${isoDate(now)}T23:59:59Z` },
+      dataset: {
+        granularity: 'Daily',
+        aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } }
+      }
+    }),
+    runQuery({
+      type: 'ActualCost',
+      timeframe: 'Custom',
+      timePeriod: { from: `${isoDate(monthStart)}T00:00:00Z`, to: `${isoDate(now)}T23:59:59Z` },
+      dataset: {
+        granularity: 'None',
+        aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
+        grouping: [{ type: 'Dimension', name: 'ServiceName' }]
+      }
+    })
+  ])
+
+  let currency = (acc.currency || 'USD').toUpperCase()
+  const curMonthPrefix = currentDashMonth(now)
+  let monthGross = 0
+  const dailyTrend: CloudBillingSummary['dailyTrend'] = []
+
+  const dCostIdx = dailyData.columns.findIndex((c) => /cost/i.test(c.name))
+  const dDateIdx = dailyData.columns.findIndex((c) => /date/i.test(c.name))
+  const dCurIdx = dailyData.columns.findIndex((c) => /currency/i.test(c.name))
+
+  for (const row of dailyData.rows) {
+    const cost = Math.max(0, num(row[dCostIdx >= 0 ? dCostIdx : 0]))
+    const rawDate = String(row[dDateIdx >= 0 ? dDateIdx : 1] || '')
+    const date = /^\d{8}$/.test(rawDate) ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}` : rawDate.slice(0, 10)
+    if (dCurIdx >= 0 && row[dCurIdx]) currency = String(row[dCurIdx]).toUpperCase()
+    if (date.startsWith(curMonthPrefix)) monthGross += cost
+    if (date) dailyTrend.push({ date, gross: Number(cost.toFixed(4)), promo: 0, net: Number(cost.toFixed(4)) })
+  }
+  dailyTrend.sort((a, b) => a.date.localeCompare(b.date))
+
+  const sCostIdx = svcData.columns.findIndex((c) => /cost/i.test(c.name))
+  const sNameIdx = svcData.columns.findIndex((c) => /service/i.test(c.name))
+  const byService = svcData.rows
+    .map((r) => {
+      const cost = Math.max(0, num(r[sCostIdx >= 0 ? sCostIdx : 0]))
+      return {
+        service: String(r[sNameIdx >= 0 ? sNameIdx : 1] || 'Other'),
+        gross: Number(cost.toFixed(4)),
+        credits: 0,
+        net: Number(cost.toFixed(4))
+      }
+    })
+    .filter((s) => s.gross > 0)
+    .sort((a, b) => b.gross - a.gross)
+
+  const last7 = dailyTrend.slice(-7)
+  const dailyBurnRate7d = last7.length > 0 ? last7.reduce((s, d) => s + d.gross, 0) / last7.length : 0
+  const cred = computeManualGrants(acc, 0)
+  const estimatedRunwayDays =
+    dailyBurnRate7d > 0.005 && cred.totalCreditRemaining > 0
+      ? Math.floor(cred.totalCreditRemaining / dailyBurnRate7d)
+      : null
+
+  return finalizeSummary(acc, {
+    fetchedAt: Date.now(),
+    mode: 'bigquery',
+    currency,
+    invoiceMonth: currentYearMonth(now),
+    account: {
+      name: `subscriptions/${subId}`,
+      displayName: `Azure 订阅 (${subId.slice(0, 8)}…)`,
+      open: true,
+      billingAccountId: subId
+    },
+    accounts: [],
+    cashBalance: null,
+    monthGrossCost: Number(monthGross.toFixed(2)),
+    monthPromoDeduction: 0,
+    monthOtherDiscounts: 0,
+    monthNetCost: Number(monthGross.toFixed(2)),
+    prevMonthGrossCost: 0,
+    prevMonthNetCost: 0,
+    ...cred,
+    dailyBurnRate7d,
+    estimatedRunwayDays,
+    discoveredCredits: [],
+    dailyTrend,
+    byService,
+    byProject: [],
+    topSkus: [],
+    warnings: []
+  })
+}
+
+// ---------- 4. Aliyun BSSOpenApi Provider (ACS3-HMAC-SHA256) ----------
+
+async function aliyunBssCall(
+  acc: CloudBillingAccount,
+  action: string,
+  query: Record<string, string> = {}
+): Promise<Record<string, unknown>> {
+  const accessKeyId = (acc.aliyunAccessKeyId || '').trim()
+  const accessKeySecret = (acc.aliyunAccessKeySecret || '').trim()
+  if (!accessKeyId || !accessKeySecret) {
+    throw new Error('请填写阿里云 AccessKey ID 与 AccessKey Secret')
+  }
+  const host = 'business.aliyuncs.com'
+  const signed = signAliyunAcs3({
+    method: 'POST',
+    host,
+    action,
+    version: '2017-12-14',
+    accessKeyId,
+    accessKeySecret,
+    query
+  })
+  const url = `https://${host}/${signed.queryString ? '?' + signed.queryString : ''}`
+  const res = await httpsWithFallback(url, {
+    method: 'POST',
+    headers: signed.headers,
+    timeoutMs: 20000
+  })
+  const json = (res.json || {}) as Record<string, unknown>
+  if (res.status >= 400 || json.Success === false) {
+    const msg = String(json.Message || json.Code || res.text.slice(0, 220) || `HTTP ${res.status}`)
+    throw new Error(`阿里云 ${action} 调用失败: ${msg}`)
+  }
+  return json
+}
+
+async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const now = new Date()
+  const curCycle = currentDashMonth(now)
+  const prevCycle = prevDashMonth(now)
+  const warnings: string[] = []
+
+  const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
+    aliyunBssCall(acc, 'QueryAccountBalance'),
+    aliyunBssCall(acc, 'QueryBillOverview', { BillingCycle: curCycle }),
+    aliyunBssCall(acc, 'QueryBillOverview', { BillingCycle: prevCycle }).catch(() => null),
+    aliyunBssCall(acc, 'QueryCashCoupons', { EffectiveOrNot: 'true' }).catch((e) => {
+      warnings.push(`未能拉取代金券明细（${(e as Error).message}），可检查 RAM 是否授予 AliyunBSSReadOnlyAccess 权限。`)
+      return null
+    })
+  ])
+
+  const balData = (balRes.Data || {}) as { AvailableCashAmount?: string; AvailableAmount?: string; Currency?: string }
+  const parseMoneyStr = (v?: string): number => num(String(v || '0').replace(/,/g, ''))
+  const cashBalance = parseMoneyStr(balData.AvailableCashAmount || balData.AvailableAmount)
+  const currency = (balData.Currency || acc.currency || 'CNY').toUpperCase()
+
+  type AliItem = {
+    ProductName?: string
+    ProductCode?: string
+    PretaxGrossAmount?: number
+    DeductedByCashCoupons?: number
+    InvoiceDiscount?: number
+    PretaxAmount?: number
+  }
+  const curItems = (((curBillRes.Data as { Items?: { Item?: AliItem[] } })?.Items?.Item) || []) as AliItem[]
+  const prevItems = (((prevBillRes?.Data as { Items?: { Item?: AliItem[] } })?.Items?.Item) || []) as AliItem[]
+
+  let monthGross = 0
+  let monthCoupon = 0
+  let monthDiscount = 0
+  let monthNet = 0
+  const svcMap = new Map<string, { gross: number; credits: number; net: number }>()
+
+  for (const it of curItems) {
+    const gross = Math.max(0, num(it.PretaxGrossAmount))
+    const coupon = Math.max(0, num(it.DeductedByCashCoupons))
+    const disc = Math.max(0, num(it.InvoiceDiscount))
+    const net = num(it.PretaxAmount)
+    monthGross += gross
+    monthCoupon += coupon
+    monthDiscount += disc
+    monthNet += net
+    const name = it.ProductName || it.ProductCode || '其他产品'
+    const entry = svcMap.get(name) || { gross: 0, credits: 0, net: 0 }
+    entry.gross += gross
+    entry.credits += coupon + disc
+    entry.net += net
+    svcMap.set(name, entry)
+  }
+
+  let prevMonthGross = 0
+  let prevMonthNet = 0
+  for (const it of prevItems) {
+    prevMonthGross += Math.max(0, num(it.PretaxGrossAmount))
+    prevMonthNet += num(it.PretaxAmount)
+  }
+
+  type AliCoupon = {
+    CashCouponId?: number
+    ApplicableProducts?: string
+    NominalValue?: string
+    Balance?: string
+    ExpiryTime?: string
+  }
+  const rawCoupons = (((couponRes?.Data as { CashCoupon?: AliCoupon[] })?.CashCoupon) || []) as AliCoupon[]
+  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
+    const total = parseMoneyStr(c.NominalValue)
+    const remaining = parseMoneyStr(c.Balance)
+    const used = Math.max(0, total - remaining)
+    const expiresAt = c.ExpiryTime ? c.ExpiryTime.slice(0, 10) : undefined
+    return {
+      id: String(c.CashCouponId || `ali-coupon-${idx}`),
+      name: c.ApplicableProducts ? `代金券 (${c.ApplicableProducts.slice(0, 24)})` : `阿里云代金券 #${idx + 1}`,
+      total,
+      used,
+      remaining,
+      expiresAt,
+      expired: false
+    }
+  })
+
+  const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
+  const totalCreditUsed = grantsBreakdown.reduce((s, g) => s + g.used, 0)
+  const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+  const expiries = grantsBreakdown
+    .map((g) => g.expiresAt)
+    .filter((d): d is string => Boolean(d))
+    .sort()
+
+  const dayOfMonth = Math.max(1, now.getDate())
+  const dailyBurnRate7d = monthGross / dayOfMonth
+  const availablePool = totalCreditRemaining + cashBalance
+  const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
+
+  const byService = [...svcMap.entries()]
+    .map(([service, v]) => ({
+      service,
+      gross: Number(v.gross.toFixed(2)),
+      credits: Number(v.credits.toFixed(2)),
+      net: Number(v.net.toFixed(2))
+    }))
+    .sort((a, b) => b.gross - a.gross)
+
+  return finalizeSummary(acc, {
+    fetchedAt: Date.now(),
+    mode: 'bigquery',
+    currency,
+    invoiceMonth: currentYearMonth(now),
+    account: {
+      name: `aliyun/${acc.name}`,
+      displayName: `阿里云账户 (${acc.aliyunAccessKeyId?.slice(0, 8)}***)`,
+      open: true,
+      billingAccountId: acc.aliyunAccessKeyId ? `${acc.aliyunAccessKeyId.slice(0, 8)}***` : 'Aliyun'
+    },
+    accounts: [],
+    cashBalance: Number(cashBalance.toFixed(2)),
+    monthGrossCost: Number(monthGross.toFixed(2)),
+    monthPromoDeduction: Number(monthCoupon.toFixed(2)),
+    monthOtherDiscounts: Number(monthDiscount.toFixed(2)),
+    monthNetCost: Number(monthNet.toFixed(2)),
+    prevMonthGrossCost: Number(prevMonthGross.toFixed(2)),
+    prevMonthNetCost: Number(prevMonthNet.toFixed(2)),
+    totalCreditGranted: Number(totalCreditGranted.toFixed(2)),
+    totalCreditUsed: Number(totalCreditUsed.toFixed(2)),
+    totalCreditRemaining: Number(totalCreditRemaining.toFixed(2)),
+    earliestExpiry: expiries[0] || null,
+    dailyBurnRate7d,
+    estimatedRunwayDays,
+    grantsBreakdown,
+    discoveredCredits: monthCoupon > 0 ? [{ name: '阿里云代金券抵扣', type: 'PROMOTION', allTimeApplied: monthCoupon, monthApplied: monthCoupon }] : [],
+    dailyTrend: [],
+    byService,
+    byProject: [],
+    topSkus: [],
+    warnings
+  })
+}
+
+// ---------- 5. Tencent Cloud Billing v3 Provider (TC3-HMAC-SHA256) ----------
+
+async function tencentBillingCall(
+  acc: CloudBillingAccount,
+  action: string,
+  payloadObj: Record<string, unknown> = {}
+): Promise<Record<string, unknown>> {
+  const secretId = (acc.tencentSecretId || '').trim()
+  const secretKey = (acc.tencentSecretKey || '').trim()
+  if (!secretId || !secretKey) {
+    throw new Error('请填写腾讯云 SecretId 与 SecretKey')
+  }
+  const host = 'billing.tencentcloudapi.com'
+  const payload = JSON.stringify(payloadObj)
+  const headers = signTencentTc3({
+    host,
+    service: 'billing',
+    action,
+    version: '2018-07-09',
+    secretId,
+    secretKey,
+    payload
+  })
+  const res = await httpsWithFallback(`https://${host}/`, {
+    method: 'POST',
+    headers,
+    body: payload,
+    timeoutMs: 20000
+  })
+  const json = (res.json || {}) as { Response?: Record<string, unknown> & { Error?: { Code?: string; Message?: string } } }
+  if (res.status >= 400 || !json.Response || json.Response.Error) {
+    const msg = json.Response?.Error?.Message || json.Response?.Error?.Code || res.text.slice(0, 220) || `HTTP ${res.status}`
+    throw new Error(`腾讯云 ${action} 调用失败: ${msg}`)
+  }
+  return json.Response
+}
+
+async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const now = new Date()
+  const curMonth = currentDashMonth(now)
+  const prevMonth = prevDashMonth(now)
+  const monthStart = `${curMonth}-01 00:00:00`
+  const monthEnd = `${isoDate(now)} 23:59:59`
+  const prevEndDate = new Date(now.getFullYear(), now.getMonth(), 0)
+  const prevStart = `${prevMonth}-01 00:00:00`
+  const prevEnd = `${isoDate(prevEndDate)} 23:59:59`
+  const warnings: string[] = []
+
+  const [balRes, curBillRes, prevBillRes, voucherRes] = await Promise.all([
+    tencentBillingCall(acc, 'DescribeAccountBalance', {}),
+    tencentBillingCall(acc, 'DescribeBillSummaryByProduct', { BeginTime: monthStart, EndTime: monthEnd }),
+    tencentBillingCall(acc, 'DescribeBillSummaryByProduct', { BeginTime: prevStart, EndTime: prevEnd }).catch(() => null),
+    tencentBillingCall(acc, 'DescribeVoucherInfo', { Limit: 100, Offset: 0, Status: 'unUsed' }).catch((e) => {
+      warnings.push(`未能拉取代金券明细（${(e as Error).message}）。`)
+      return null
+    })
+  ])
+
+  // Tencent DescribeAccountBalance returns amounts in fen (cents)
+  const cashBalance = num(balRes.CashAccountBalance ?? balRes.RealBalance ?? balRes.Balance) / 100
+  const presentBalance = num(balRes.PresentAccountBalance) / 100
+  const currency = (acc.currency || 'CNY').toUpperCase()
+
+  const curOverview = (curBillRes.SummaryOverview || []) as {
+    BusinessCodeName?: string
+    TotalCost?: string
+    RealTotalCost?: string
+    VoucherPayAmount?: string
+    IncentivePayAmount?: string
+    CashPayAmount?: string
+  }[]
+  const prevTotal = (prevBillRes?.SummaryTotal as { RealTotalCost?: string } | undefined) || {}
+
+  let monthGross = 0
+  let monthPromo = 0
+  let monthNet = 0
+  const byService: CloudBillingSummary['byService'] = []
+
+  for (const row of curOverview) {
+    const gross = Math.max(0, num(row.TotalCost ?? row.RealTotalCost))
+    const promo = Math.max(0, num(row.VoucherPayAmount) + num(row.IncentivePayAmount))
+    const net = num(row.CashPayAmount ?? row.RealTotalCost)
+    monthGross += gross
+    monthPromo += promo
+    monthNet += net
+    if (gross > 0 || net > 0) {
+      byService.push({
+        service: row.BusinessCodeName || '其他产品',
+        gross: Number(gross.toFixed(2)),
+        credits: Number(promo.toFixed(2)),
+        net: Number(net.toFixed(2))
+      })
+    }
+  }
+  byService.sort((a, b) => b.gross - a.gross)
+
+  const rawVouchers = ((voucherRes?.VoucherInfos || []) as {
+    VoucherId?: string
+    VoucherName?: string
+    VoucherValue?: number
+    VoucherBalance?: number
+    EndTime?: string
+  }[])
+
+  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawVouchers.map((v, idx) => {
+    const total = num(v.VoucherValue) / 100
+    const remaining = num(v.VoucherBalance) / 100
+    return {
+      id: v.VoucherId || `tc-v-${idx}`,
+      name: v.VoucherName || `腾讯云代金券 #${idx + 1}`,
+      total,
+      used: Math.max(0, total - remaining),
+      remaining,
+      expiresAt: v.EndTime ? v.EndTime.slice(0, 10) : undefined,
+      expired: false
+    }
+  })
+  if (presentBalance > 0) {
+    grantsBreakdown.unshift({
+      id: 'tc-present',
+      name: '腾讯云赠送金余额',
+      total: presentBalance,
+      used: 0,
+      remaining: presentBalance,
+      expired: false
+    })
+  }
+
+  const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
+  const totalCreditUsed = grantsBreakdown.reduce((s, g) => s + g.used, 0)
+  const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+  const expiries = grantsBreakdown
+    .map((g) => g.expiresAt)
+    .filter((d): d is string => Boolean(d))
+    .sort()
+
+  const dayOfMonth = Math.max(1, now.getDate())
+  const dailyBurnRate7d = monthGross / dayOfMonth
+  const availablePool = totalCreditRemaining + cashBalance
+  const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
+
+  return finalizeSummary(acc, {
+    fetchedAt: Date.now(),
+    mode: 'bigquery',
+    currency,
+    invoiceMonth: currentYearMonth(now),
+    account: {
+      name: `tencent/${acc.name}`,
+      displayName: `腾讯云账户 (${acc.tencentSecretId?.slice(0, 8)}***)`,
+      open: true,
+      billingAccountId: acc.tencentSecretId ? `${acc.tencentSecretId.slice(0, 8)}***` : 'Tencent'
+    },
+    accounts: [],
+    cashBalance: Number(cashBalance.toFixed(2)),
+    monthGrossCost: Number(monthGross.toFixed(2)),
+    monthPromoDeduction: Number(monthPromo.toFixed(2)),
+    monthOtherDiscounts: 0,
+    monthNetCost: Number(monthNet.toFixed(2)),
+    prevMonthGrossCost: Number(num(prevTotal.RealTotalCost).toFixed(2)),
+    prevMonthNetCost: Number(num(prevTotal.RealTotalCost).toFixed(2)),
+    totalCreditGranted: Number(totalCreditGranted.toFixed(2)),
+    totalCreditUsed: Number(totalCreditUsed.toFixed(2)),
+    totalCreditRemaining: Number(totalCreditRemaining.toFixed(2)),
+    earliestExpiry: expiries[0] || null,
+    dailyBurnRate7d,
+    estimatedRunwayDays,
+    grantsBreakdown,
+    discoveredCredits: monthPromo > 0 ? [{ name: '腾讯云代金券/赠送金抵扣', type: 'PROMOTION', allTimeApplied: monthPromo, monthApplied: monthPromo }] : [],
+    dailyTrend: [],
+    byService,
+    byProject: [],
+    topSkus: [],
+    warnings
+  })
+}
+
+// ---------- Multi-Cloud Demo Summary Generator ----------
+
+export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSummary {
+  if (acc.provider === 'gcp') {
+    const gcp = buildDemoBillingSummary(toGcpConfig(acc))
+    return finalizeSummary(acc, { ...gcp, cashBalance: null })
+  }
+
+  const now = new Date()
+  const ym = currentYearMonth(now)
+  const isCny = acc.provider === 'aliyun' || acc.provider === 'tencent'
+  const currency = (acc.currency || (isCny ? 'CNY' : 'USD')).toUpperCase()
+  const scale = isCny ? 7.2 : 1
+
+  const presets: Record<Exclude<CloudProvider, 'gcp'>, { title: string; services: [string, number][]; grantName: string; grantTotal: number; cash: number | null }> = {
+    aws: {
+      title: 'AWS 演示账户 (us-east-1)',
+      services: [['Amazon Elastic Compute Cloud', 0.54], ['Amazon Lightsail', 0.24], ['AWS Data Transfer', 0.16], ['Amazon S3', 0.06]],
+      grantName: 'AWS Activate Credits',
+      grantTotal: 100,
+      cash: null
+    },
+    azure: {
+      title: 'Azure 演示订阅',
+      services: [['Virtual Machines', 0.58], ['Bandwidth', 0.25], ['Storage', 0.12], ['Azure Monitor', 0.05]],
+      grantName: 'Azure Free Credit',
+      grantTotal: 200,
+      cash: null
+    },
+    aliyun: {
+      title: '阿里云演示账户',
+      services: [['云服务器 ECS', 0.52], ['轻量应用服务器', 0.26], ['公网流量/带宽', 0.15], ['对象存储 OSS', 0.07]],
+      grantName: '阿里云无门槛代金券',
+      grantTotal: 300,
+      cash: 256.8
+    },
+    tencent: {
+      title: '腾讯云演示账户',
+      services: [['轻量应用服务器 Lighthouse', 0.55], ['云服务器 CVM', 0.25], ['对象存储 COS', 0.12], ['云监控/流量包', 0.08]],
+      grantName: '腾讯云赠送金与代金券',
+      grantTotal: 200,
+      cash: 188.5
+    }
+  }
+
+  const p = presets[acc.provider]
+  const dailyTrend: CloudBillingSummary['dailyTrend'] = []
+  let monthGross = 0
+  for (let i = 29; i >= 0; i--) {
+    const d = new Date(now.getTime() - i * 86400_000)
+    const gross = Number(((0.85 + Math.sin(i * 0.45) * 0.25 + (i % 4 === 0 ? 0.2 : 0)) * scale).toFixed(2))
+    const promo = Number((gross * 0.6).toFixed(2))
+    dailyTrend.push({ date: isoDate(d), gross, promo, net: Number((gross - promo).toFixed(2)) })
+    if (d.getMonth() === now.getMonth()) monthGross += gross
+  }
+  const monthPromo = Number((monthGross * 0.6).toFixed(2))
+  const monthNet = Number((monthGross - monthPromo).toFixed(2))
+  const byService = p.services.map(([service, ratio]) => {
+    const g = Number((monthGross * ratio).toFixed(2))
+    const c = Number((monthPromo * ratio).toFixed(2))
+    return { service, gross: g, credits: c, net: Number((g - c).toFixed(2)) }
+  })
+
+  const grants = acc.creditGrants?.length
+    ? acc.creditGrants
+    : [{ id: `demo-${acc.provider}`, name: p.grantName, totalAmount: p.grantTotal, expiresAt: '2027-06-30' }]
+  const grantsBreakdown = grants.map((g, idx) => {
+    const total = Math.max(0, Number(g.totalAmount) || p.grantTotal)
+    const used = idx === 0 ? Math.min(total, Number((monthPromo * 1.4).toFixed(2))) : 0
+    return {
+      id: g.id,
+      name: g.name || p.grantName,
+      total,
+      used,
+      remaining: Number(Math.max(0, total - used).toFixed(2)),
+      expiresAt: g.expiresAt || '2027-06-30',
+      expired: false
+    }
+  })
+
+  const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
+  const totalCreditUsed = grantsBreakdown.reduce((s, g) => s + g.used, 0)
+  const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+  const last7 = dailyTrend.slice(-7)
+  const dailyBurnRate7d = last7.reduce((s, d) => s + d.gross, 0) / last7.length
+  const pool = totalCreditRemaining + (p.cash || 0)
+
+  return finalizeSummary(acc, {
+    fetchedAt: Date.now(),
+    mode: 'demo',
+    currency,
+    invoiceMonth: ym,
+    account: { name: `${acc.provider}/demo`, displayName: p.title, open: true, billingAccountId: `${acc.provider.toUpperCase()}-DEMO` },
+    accounts: [],
+    cashBalance: p.cash,
+    monthGrossCost: Number(monthGross.toFixed(2)),
+    monthPromoDeduction: monthPromo,
+    monthOtherDiscounts: 0,
+    monthNetCost: monthNet,
+    prevMonthGrossCost: Number((monthGross * 0.92).toFixed(2)),
+    prevMonthNetCost: Number((monthNet * 0.9).toFixed(2)),
+    totalCreditGranted,
+    totalCreditUsed,
+    totalCreditRemaining,
+    earliestExpiry: grantsBreakdown[0]?.expiresAt || null,
+    dailyBurnRate7d,
+    estimatedRunwayDays: dailyBurnRate7d > 0.01 ? Math.floor(pool / dailyBurnRate7d) : null,
+    grantsBreakdown,
+    discoveredCredits: [{ name: p.grantName, type: 'PROMOTION', allTimeApplied: totalCreditUsed, monthApplied: monthPromo }],
+    dailyTrend,
+    byService,
+    byProject: [],
+    topSkus: [],
+    warnings: ['当前为多云演示数据模式。配置对应云厂商只读 API 凭据后即可自动拉取真实账单与余额。']
+  })
+}
+
+// ---------- Unified Multi-Cloud Billing Manager ----------
+
+export class CloudBillingManager extends EventEmitter {
+  private timers = new Map<string, NodeJS.Timeout>()
+  private inflight = new Map<string, Promise<CloudBillingSummary>>()
+  private versions = new Map<string, number>()
+  private alertsByAccount = new Map<string, BudgetAlertItem[]>()
+
+  init(): void {
+    for (const acc of store.cloudBillingAccounts) {
+      this.scheduleAccountTimer(acc)
+      const cached = store.cloudBillingSummaries[acc.id]
+      if (cached) {
+        this.updateAccountAlerts(acc, cached, false)
+      }
+      if (acc.mode === 'demo') {
+        const s = buildDemoCloudSummary(acc)
+        store.setCloudBillingSummary(acc.id, s)
+        this.updateAccountAlerts(acc, s, false)
+      } else if (acc.mode === 'api' && this.hasCredentials(acc)) {
+        void this.refreshAccount(acc.id).catch((e) =>
+          console.warn(`[cloud-billing:${acc.provider}:${acc.name}] background refresh failed:`, (e as Error).message)
+        )
+      }
+    }
+  }
+
+  getAlerts(): BudgetAlertItem[] {
+    const out: BudgetAlertItem[] = []
+    for (const list of this.alertsByAccount.values()) out.push(...list)
+    return out.sort((a, b) => (a.level === b.level ? b.ts - a.ts : a.level === 'critical' ? -1 : 1))
+  }
+
+  private hasCredentials(acc: CloudBillingAccount): boolean {
+    if (acc.provider === 'gcp') return Boolean(acc.gcpServiceAccountJson)
+    if (acc.provider === 'aws') return Boolean(acc.awsAccessKeyId && acc.awsSecretAccessKey)
+    if (acc.provider === 'azure') return Boolean(acc.azureTenantId && acc.azureClientId && acc.azureClientSecret && acc.azureSubscriptionId)
+    if (acc.provider === 'aliyun') return Boolean(acc.aliyunAccessKeyId && acc.aliyunAccessKeySecret)
+    if (acc.provider === 'tencent') return Boolean(acc.tencentSecretId && acc.tencentSecretKey)
+    return false
+  }
+
+  private scheduleAccountTimer(acc: CloudBillingAccount): void {
+    const old = this.timers.get(acc.id)
+    if (old) {
+      clearInterval(old)
+      this.timers.delete(acc.id)
+    }
+    if (acc.mode === 'api' && acc.autoRefreshMinutes > 0 && this.hasCredentials(acc)) {
+      const minMinutes = acc.provider === 'aws' ? 60 : 5
+      const ms = Math.max(minMinutes, acc.autoRefreshMinutes) * 60_000
+      const t = setInterval(() => {
+        void this.refreshAccount(acc.id).catch((e) =>
+          console.warn(`[cloud-billing:${acc.name}] auto refresh failed:`, (e as Error).message)
+        )
+      }, ms)
+      this.timers.set(acc.id, t)
+    }
+  }
+
+  private updateAccountAlerts(acc: CloudBillingAccount, summary: CloudBillingSummary, dispatchOsNotification: boolean): void {
+    const alerts = evaluateBillingAlerts(acc, summary)
+    this.alertsByAccount.set(acc.id, alerts)
+    if (dispatchOsNotification) {
+      for (const a of alerts) {
+        notificationHub.notify({
+          key: a.id,
+          level: a.level,
+          source: 'billing',
+          title: a.title,
+          body: a.message
+        })
+      }
+    }
+    this.emit('alerts', this.getAlerts())
+  }
+
+  async saveAccount(incoming: CloudBillingAccount): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> {
+    const id = incoming.id || randomUUID()
+    const existing = store.getCloudBillingAccount(id)
+    const candidate = mergeCloudBillingSecrets({ ...incoming, id }, existing)
+    candidate.name = (candidate.name || `${candidate.provider.toUpperCase()} 账户`).trim()
+    candidate.currency = (candidate.currency || (candidate.provider === 'aliyun' || candidate.provider === 'tencent' ? 'CNY' : 'USD')).toUpperCase()
+    if (!Array.isArray(candidate.creditGrants)) candidate.creditGrants = []
+
+    // Strict in-memory validation BEFORE writing to disk
+    if (candidate.provider === 'gcp' && candidate.gcpServiceAccountJson) {
+      const sa = parseServiceAccount(candidate.gcpServiceAccountJson)
+      candidate.gcpServiceAccountEmail = sa.client_email
+      if (!candidate.gcpProjectId && sa.project_id) candidate.gcpProjectId = sa.project_id
+    } else if (candidate.provider === 'gcp') {
+      candidate.gcpServiceAccountEmail = undefined
+    }
+
+    if (candidate.mode === 'api') {
+      if (candidate.provider === 'gcp') {
+        if (!candidate.gcpServiceAccountJson) throw new Error('请先选择或粘贴 GCP 服务账号密钥 JSON')
+        candidate.gcpProjectId = validateBqProjectId(candidate.gcpProjectId || '')
+        candidate.gcpDatasetId = validateBqIdentifier(candidate.gcpDatasetId || '', 'BigQuery Dataset 名称')
+        if (candidate.gcpTableId?.trim()) {
+          candidate.gcpTableId = validateBqIdentifier(candidate.gcpTableId, 'BigQuery 表名')
+        }
+      } else if (!this.hasCredentials(candidate)) {
+        throw new Error('请完整填写该云厂商的只读 API 访问密钥')
+      }
+    }
+
+    const nextVer = (this.versions.get(id) || 0) + 1
+    this.versions.set(id, nextVer)
+    this.inflight.delete(id)
+    store.upsertCloudBillingAccount(candidate)
+    this.scheduleAccountTimer(candidate)
+    notificationHub.clearCooldown(`billing:${id}:`)
+
+    if (candidate.mode === 'unconfigured') {
+      store.deleteCloudBillingSummary(id)
+      this.alertsByAccount.delete(id)
+      this.emit('alerts', this.getAlerts())
+      this.emit('updated', id, null)
+      return { account: store.getCloudBillingAccount(id)!, summary: null }
+    }
+
+    const summary = await this.refreshAccount(id)
+    return { account: store.getCloudBillingAccount(id)!, summary }
+  }
+
+  deleteAccount(id: string): void {
+    const t = this.timers.get(id)
+    if (t) clearInterval(t)
+    this.timers.delete(id)
+    this.inflight.delete(id)
+    this.versions.set(id, (this.versions.get(id) || 0) + 1)
+    this.alertsByAccount.delete(id)
+    store.deleteCloudBillingAccount(id)
+    notificationHub.clearCooldown(`billing:${id}:`)
+    this.emit('alerts', this.getAlerts())
+    this.emit('deleted', id)
+  }
+
+  async refreshAccount(id: string): Promise<CloudBillingSummary> {
+    const existing = this.inflight.get(id)
+    if (existing) return existing
+    const p = this.doRefreshAccount(id).finally(() => {
+      if (this.inflight.get(id) === p) this.inflight.delete(id)
+    })
+    this.inflight.set(id, p)
+    return p
+  }
+
+  async refreshAll(): Promise<Record<string, CloudBillingSummary>> {
+    const targets = store.cloudBillingAccounts.filter((a) => a.mode === 'demo' || (a.mode === 'api' && this.hasCredentials(a)))
+    await Promise.allSettled(targets.map((a) => this.refreshAccount(a.id)))
+    return store.cloudBillingSummaries
+  }
+
+  private async doRefreshAccount(id: string): Promise<CloudBillingSummary> {
+    const snapVer = this.versions.get(id) || 0
+    const acc = store.getCloudBillingAccount(id)
+    if (!acc) throw new Error('云账单账户不存在')
+
+    let summary: CloudBillingSummary
+    if (acc.mode === 'demo') {
+      summary = buildDemoCloudSummary(acc)
+    } else if (acc.mode === 'api') {
+      if (acc.provider === 'gcp') summary = await fetchGcpAccountSummary(acc)
+      else if (acc.provider === 'aws') summary = await fetchAwsAccountSummary(acc)
+      else if (acc.provider === 'azure') summary = await fetchAzureAccountSummary(acc)
+      else if (acc.provider === 'aliyun') summary = await fetchAliyunAccountSummary(acc)
+      else if (acc.provider === 'tencent') summary = await fetchTencentAccountSummary(acc)
+      else throw new Error(`不支持的云厂商: ${acc.provider}`)
+    } else {
+      throw new Error('该云账户尚未配置数据源')
+    }
+
+    if ((this.versions.get(id) || 0) !== snapVer) {
+      return store.cloudBillingSummaries[id] || summary
+    }
+
+    const latest = store.getCloudBillingAccount(id)
+    if (latest && summary.currency && summary.currency !== latest.currency) {
+      store.upsertCloudBillingAccount({ ...latest, currency: summary.currency })
+    }
+    store.setCloudBillingSummary(id, summary)
+    this.updateAccountAlerts(latest || acc, summary, true)
+    this.emit('updated', id, summary)
+    return summary
+  }
+
+  /** Sync GCP Console credits into the target (or first) GCP cloud account. */
+  async syncGcpConsoleCredits(payload: {
+    accountId?: string
+    grants: CreditGrant[]
+    currency?: string
+  }): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> {
+    const now = Date.now()
+    let target =
+      (payload.accountId ? store.getCloudBillingAccount(payload.accountId) : undefined) ||
+      store.cloudBillingAccounts.find((a) => a.provider === 'gcp')
+
+    if (!target) {
+      target = {
+        id: randomUUID(),
+        name: 'Google Cloud',
+        provider: 'gcp',
+        mode: 'unconfigured',
+        currency: (payload.currency || 'USD').toUpperCase(),
+        creditGrants: [],
+        autoRefreshMinutes: 30,
+        gcpDatasetId: 'billing_export'
+      }
+    }
+
+    const updated: CloudBillingAccount = {
+      ...target,
+      currency: (payload.currency || target.currency || 'USD').toUpperCase(),
+      creditGrants: payload.grants,
+      consoleSyncedAt: now
+    }
+    this.versions.set(updated.id, (this.versions.get(updated.id) || 0) + 1)
+    this.inflight.delete(updated.id)
+    store.upsertCloudBillingAccount(updated)
+
+    if (updated.mode === 'api' && updated.gcpServiceAccountJson) {
+      const summary = await this.refreshAccount(updated.id)
+      return { account: store.getCloudBillingAccount(updated.id)!, summary }
+    }
+
+    const todayIso = isoDate(new Date())
+    const grantsBreakdown = payload.grants.map((g) => {
+      const total = Math.max(0, Number(g.totalAmount) || 0)
+      const expired = Boolean(g.expiresAt && g.expiresAt < todayIso)
+      return { id: g.id, name: g.name, total, used: 0, remaining: expired ? 0 : total, expiresAt: g.expiresAt, expired }
+    })
+    const totalGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
+    const totalRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+    const summary = finalizeSummary(updated, {
+      fetchedAt: now,
+      mode: updated.mode === 'demo' ? 'demo' : 'console',
+      currency: updated.currency,
+      invoiceMonth: currentYearMonth(),
+      account: updated.gcpBillingAccountId
+        ? {
+            name: `billingAccounts/${updated.gcpBillingAccountId}`,
+            displayName: `结算账户 (${updated.gcpBillingAccountId})`,
+            open: true,
+            billingAccountId: updated.gcpBillingAccountId
+          }
+        : null,
+      accounts: [],
+      tableEmpty: true,
+      consoleSyncedAt: now,
+      cashBalance: null,
+      monthGrossCost: 0,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 0,
+      prevMonthGrossCost: 0,
+      prevMonthNetCost: 0,
+      totalCreditGranted: totalGranted,
+      totalCreditUsed: 0,
+      totalCreditRemaining: totalRemaining,
+      earliestExpiry: grantsBreakdown[0]?.expiresAt || null,
+      dailyBurnRate7d: 0,
+      estimatedRunwayDays: null,
+      grantsBreakdown,
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: ['赠金余额已从 GCP 控制台页面同步。配置 BigQuery 导出后可进一步查看每日账单与 SKU 明细。']
+    })
+    store.setCloudBillingSummary(updated.id, summary)
+    this.updateAccountAlerts(updated, summary, true)
+    this.emit('updated', updated.id, summary)
+    return { account: store.getCloudBillingAccount(updated.id)!, summary }
+  }
+}
+
+export const cloudBillingManager = new CloudBillingManager()

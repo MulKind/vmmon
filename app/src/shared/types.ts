@@ -184,6 +184,9 @@ export interface AppSnapshot {
   services: Record<string, Service[]>
   billingConfig: GcpBillingConfig
   billingSummary: GcpBillingSummary | null
+  cloudBillingAccounts: CloudBillingAccount[]
+  cloudBillingSummaries: Record<string, CloudBillingSummary>
+  budgetAlerts: BudgetAlertItem[]
   configWarnings?: string[]
 }
 
@@ -319,6 +322,96 @@ export interface GcpBillingSummary {
     net: number
   }[]
   warnings: string[]
+}
+
+// ---------- Multi-Cloud Billing Center & Budget Alerts ----------
+
+export type CloudProvider = 'gcp' | 'aws' | 'azure' | 'aliyun' | 'tencent'
+
+export interface CloudBillingAccount {
+  id: string
+  name: string
+  provider: CloudProvider
+  mode: 'api' | 'demo' | 'unconfigured'
+  currency: string
+  /** Optional monthly gross/net budget threshold (in account currency) */
+  monthlyBudget?: number
+  /** Warning threshold percentage of monthlyBudget (default 80) */
+  budgetAlertPct?: number
+  /** Optional low remaining credit/balance alert threshold */
+  creditLowThreshold?: number
+  /** Auto-refresh interval in minutes (0 = manual only; AWS defaults to 720 due to $0.01/call) */
+  autoRefreshMinutes: number
+  /** Configured manual/synced promotional credits */
+  creditGrants: CreditGrant[]
+  consoleSyncedAt?: number
+
+  // GCP (BigQuery Export + Service Account)
+  gcpProjectId?: string
+  gcpDatasetId?: string
+  gcpTableId?: string
+  gcpBillingAccountId?: string
+  gcpServiceAccountJson?: string
+  gcpServiceAccountEmail?: string
+  hasGcpKey?: boolean
+  clearGcpKey?: boolean
+
+  // AWS (Cost Explorer SigV4)
+  awsAccessKeyId?: string
+  awsSecretAccessKey?: string
+  awsSessionToken?: string
+  awsRegion?: string
+  hasAwsSecret?: boolean
+  clearAwsSecret?: boolean
+
+  // Azure (Cost Management OAuth2 Client Credentials)
+  azureTenantId?: string
+  azureClientId?: string
+  azureClientSecret?: string
+  azureSubscriptionId?: string
+  hasAzureSecret?: boolean
+  clearAzureSecret?: boolean
+
+  // Aliyun (BSSOpenApi ACS3)
+  aliyunAccessKeyId?: string
+  aliyunAccessKeySecret?: string
+  hasAliyunSecret?: boolean
+  clearAliyunSecret?: boolean
+
+  // Tencent Cloud (Billing v3 TC3)
+  tencentSecretId?: string
+  tencentSecretKey?: string
+  hasTencentSecret?: boolean
+  clearTencentSecret?: boolean
+}
+
+export interface BudgetStatus {
+  budget: number
+  used: number
+  pct: number
+  level: 'ok' | 'warn' | 'over'
+}
+
+export interface CloudBillingSummary extends GcpBillingSummary {
+  accountId: string
+  accountName: string
+  provider: CloudProvider
+  /** Available cash / prepaid account balance (natively reported by Aliyun & Tencent) */
+  cashBalance?: number | null
+  /** Budget progress status when monthlyBudget is configured */
+  budgetStatus?: BudgetStatus | null
+}
+
+export interface BudgetAlertItem {
+  id: string
+  accountId: string
+  accountName: string
+  provider: CloudProvider
+  level: 'warn' | 'critical'
+  kind: 'budget-warn' | 'budget-over' | 'credit-low' | 'credit-expiring'
+  title: string
+  message: string
+  ts: number
 }
 
 // ---------- Interactive SSH Terminal ----------

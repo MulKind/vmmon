@@ -173,19 +173,21 @@ async function syncGcpCredits(): Promise<void> {
       baselineDate: todayIso
     }))
 
-    const res = await window.api.syncConsoleCredits({
+    const res = await window.api.syncGcpConsoleCredits({
       grants,
       currency: parsed.currency || undefined
     })
-    state.billingConfig = res.config
-    state.billingSummary = res.summary
+    const idx = state.cloudBillingAccounts.findIndex((a) => a.id === res.account.id)
+    if (idx >= 0) state.cloudBillingAccounts[idx] = res.account
+    else state.cloudBillingAccounts.push(res.account)
+    if (res.summary) state.cloudBillingSummaries[res.account.id] = res.summary
 
     if (grants.length === 0) {
       const detail = parsed.expiredCount > 0 ? `（识别到 ${parsed.expiredCount} 项已过期/已用完赠金）` : ''
       toast(`已同步：当前账户可用赠金为 $0.00${detail}`, 'ok')
     } else {
       const sum = grants.reduce((s, g) => s + g.totalAmount, 0)
-      toast(`已同步 ${grants.length} 项有效赠金，可用余额共 ${res.config.currency} ${sum.toFixed(2)}`, 'ok')
+      toast(`已同步 ${grants.length} 项有效赠金，可用余额共 ${res.account.currency} ${sum.toFixed(2)}`, 'ok')
     }
   } catch (e) {
     toast('同步失败: ' + errMsg(e), 'error')

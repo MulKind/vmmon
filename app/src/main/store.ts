@@ -1,10 +1,26 @@
 import { app, safeStorage } from 'electron'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
 import { join } from 'path'
-import type { GcpBillingConfig, GcpBillingSummary, Settings, VmConfig } from '@shared/types'
+import type {
+  CloudBillingAccount,
+  CloudBillingSummary,
+  GcpBillingConfig,
+  GcpBillingSummary,
+  Settings,
+  VmConfig
+} from '@shared/types'
 import { mergeBillingSecrets, mergeVmSecrets, redactBilling, redactVm, sanitizeVmHost } from './coreLogic'
+import { CLOUD_SECRET_FIELDS, mergeCloudBillingSecrets, redactCloudBillingAccount } from './cloudSigners'
 
-export { mergeBillingSecrets, mergeVmSecrets, redactBilling, redactVm, sanitizeVmHost }
+export {
+  mergeBillingSecrets,
+  mergeCloudBillingSecrets,
+  mergeVmSecrets,
+  redactBilling,
+  redactCloudBillingAccount,
+  redactVm,
+  sanitizeVmHost
+}
 
 interface StoreData {
   version: 1
@@ -14,6 +30,8 @@ interface StoreData {
   tunnelPorts: Record<string, number>
   billing: GcpBillingConfig
   billingSummary?: GcpBillingSummary | null
+  cloudBillingAccounts?: CloudBillingAccount[]
+  cloudBillingSummaries?: Record<string, CloudBillingSummary>
 }
 
 const SECRET_FIELDS = ['password', 'passphrase', 'agentToken'] as const
@@ -53,7 +71,9 @@ function defaults(): StoreData {
       creditGrants: [],
       autoRefreshMinutes: 30
     },
-    billingSummary: null
+    billingSummary: null,
+    cloudBillingAccounts: [],
+    cloudBillingSummaries: {}
   }
 }
 
@@ -122,7 +142,63 @@ class Store {
             }),
             creditGrants: (raw.billing?.creditGrants || []).filter((g) => g.id !== 'default-trial')
           },
-          billingSummary: raw.billingSummary || null
+          billingSummary: raw.billingSummary || null,
+          cloudBillingAccounts: Array.isArray(raw.cloudBillingAccounts)
+            ? raw.cloudBillingAccounts.map((acc) => {
+                const out: CloudBillingAccount = { ...acc, creditGrants: acc.creditGrants || [] }
+                for (const f of CLOUD_SECRET_FIELDS) {
+                  out[f] = decrypt(acc[f], () => {
+                    failedBillingSecret = true
+                  })
+                }
+                return out
+              })
+            : [],
+          cloudBillingSummaries: raw.cloudBillingSummaries || {}
+        }
+
+        // Seamless one-time migration from legacy single-GCP config to multi-cloud account list
+        if (!Array.isArray(raw.cloudBillingAccounts)) {
+          const b = this.data.billing
+          const hasLegacyGcp =
+            b.mode !== 'unconfigured' ||
+            Boolean(b.serviceAccountJson) ||
+            Boolean(b.projectId) ||
+            (b.creditGrants && b.creditGrants.length > 0)
+          if (hasLegacyGcp) {
+            const migratedId = 'gcp-primary'
+            const migratedAcc: CloudBillingAccount = {
+              id: migratedId,
+              name: b.projectId ? `GCP (${b.projectId})` : 'Google Cloud',
+              provider: 'gcp',
+              mode: b.mode === 'bigquery' ? 'api' : b.mode,
+              currency: b.currency || 'USD',
+              monthlyBudget: b.monthlyBudget,
+              budgetAlertPct: 80,
+              autoRefreshMinutes: b.autoRefreshMinutes ?? 30,
+              creditGrants: b.creditGrants || [],
+              consoleSyncedAt: b.consoleSyncedAt,
+              gcpProjectId: b.projectId,
+              gcpDatasetId: b.datasetId || 'billing_export',
+              gcpTableId: b.tableId,
+              gcpBillingAccountId: b.billingAccountId,
+              gcpServiceAccountJson: b.serviceAccountJson,
+              gcpServiceAccountEmail: b.serviceAccountEmail
+            }
+            this.data.cloudBillingAccounts = [migratedAcc]
+            if (this.data.billingSummary) {
+              this.data.cloudBillingSummaries = {
+                [migratedId]: {
+                  ...this.data.billingSummary,
+                  accountId: migratedId,
+                  accountName: migratedAcc.name,
+                  provider: 'gcp',
+                  cashBalance: null,
+                  budgetStatus: null
+                }
+              }
+            }
+          }
         }
         if (failedVmSecrets > 0) {
           const msg = `有 ${failedVmSecrets} 项已保存的虚拟机加密凭据无法被当前系统密钥链解密，对应虚拟机可能需要重新填写密码或重连 Agent。`
@@ -154,7 +230,12 @@ class Store {
         serviceAccountJson: this.data.billing.serviceAccountJson
           ? encrypt(this.data.billing.serviceAccountJson)
           : undefined
-      }
+      },
+      cloudBillingAccounts: (this.data.cloudBillingAccounts || []).map((acc) => {
+        const c: CloudBillingAccount = { ...acc }
+        for (const f of CLOUD_SECRET_FIELDS) if (c[f]) c[f] = encrypt(c[f] as string)
+        return c
+      })
     }
     const tmp = this.file + '.tmp'
     writeFileSync(tmp, JSON.stringify(out, null, 2), { encoding: 'utf8', mode: 0o600 })
@@ -254,6 +335,52 @@ class Store {
   setBillingSummary(summary: GcpBillingSummary | null): void {
     this.data.billingSummary = summary
     this.save()
+  }
+
+  get cloudBillingAccounts(): CloudBillingAccount[] {
+    return this.data.cloudBillingAccounts || []
+  }
+
+  get redactedCloudBillingAccounts(): CloudBillingAccount[] {
+    return this.cloudBillingAccounts.map(redactCloudBillingAccount)
+  }
+
+  getCloudBillingAccount(id: string): CloudBillingAccount | undefined {
+    return this.cloudBillingAccounts.find((a) => a.id === id)
+  }
+
+  upsertCloudBillingAccount(acc: CloudBillingAccount): CloudBillingAccount {
+    if (!this.data.cloudBillingAccounts) this.data.cloudBillingAccounts = []
+    const existing = this.getCloudBillingAccount(acc.id)
+    const merged = mergeCloudBillingSecrets(acc, existing)
+    const idx = this.data.cloudBillingAccounts.findIndex((a) => a.id === merged.id)
+    if (idx >= 0) this.data.cloudBillingAccounts[idx] = merged
+    else this.data.cloudBillingAccounts.push(merged)
+    this.save()
+    return merged
+  }
+
+  deleteCloudBillingAccount(id: string): void {
+    this.data.cloudBillingAccounts = this.cloudBillingAccounts.filter((a) => a.id !== id)
+    if (this.data.cloudBillingSummaries) delete this.data.cloudBillingSummaries[id]
+    this.save()
+  }
+
+  get cloudBillingSummaries(): Record<string, CloudBillingSummary> {
+    return this.data.cloudBillingSummaries || {}
+  }
+
+  setCloudBillingSummary(id: string, summary: CloudBillingSummary): void {
+    if (!this.data.cloudBillingSummaries) this.data.cloudBillingSummaries = {}
+    this.data.cloudBillingSummaries[id] = summary
+    this.save()
+  }
+
+  deleteCloudBillingSummary(id: string): void {
+    if (this.data.cloudBillingSummaries) {
+      delete this.data.cloudBillingSummaries[id]
+      this.save()
+    }
   }
 }
 

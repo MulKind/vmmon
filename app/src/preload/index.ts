@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
   AgentInfo,
   AppSnapshot,
+  BudgetAlertItem,
+  CloudBillingAccount,
+  CloudBillingSummary,
   CreditGrant,
   GcpBillingConfig,
   GcpBillingSummary,
@@ -69,6 +72,23 @@ const api = {
   }): Promise<{ config: GcpBillingConfig; summary: GcpBillingSummary | null }> =>
     ipcRenderer.invoke('billing:syncConsole', payload),
 
+  // Multi-Cloud Billing Center
+  saveCloudBillingAccount: (
+    acc: CloudBillingAccount
+  ): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> =>
+    ipcRenderer.invoke('cloudBilling:save', acc),
+  deleteCloudBillingAccount: (id: string): Promise<void> => ipcRenderer.invoke('cloudBilling:delete', id),
+  refreshCloudBillingAccount: (id: string): Promise<CloudBillingSummary> =>
+    ipcRenderer.invoke('cloudBilling:refresh', id),
+  refreshAllCloudBilling: (): Promise<Record<string, CloudBillingSummary>> =>
+    ipcRenderer.invoke('cloudBilling:refreshAll'),
+  syncGcpConsoleCredits: (payload: {
+    accountId?: string
+    grants: CreditGrant[]
+    currency?: string
+  }): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> =>
+    ipcRenderer.invoke('cloudBilling:syncGcpConsole', payload),
+
   onStatus: (cb: (s: VmStatus) => void) => on<[VmStatus]>('vm:status', cb),
   onInfo: (cb: (id: string, info: AgentInfo) => void) => on<[string, AgentInfo]>('vm:info', cb),
   onMetrics: (cb: (id: string, m: Metrics) => void) => on<[string, Metrics]>('vm:metrics', cb),
@@ -76,6 +96,10 @@ const api = {
   onVmConfig: (cb: (vm: VmConfig) => void) => on<[VmConfig]>('vm:config', cb),
   onInstallLog: (cb: (l: InstallLog) => void) => on<[InstallLog]>('install:log', cb),
   onBillingSummary: (cb: (s: GcpBillingSummary | null) => void) => on<[GcpBillingSummary | null]>('billing:summary', cb),
+  onCloudBillingUpdated: (cb: (accountId: string, s: CloudBillingSummary | null) => void) =>
+    on<[string, CloudBillingSummary | null]>('cloudBilling:updated', cb),
+  onCloudBillingDeleted: (cb: (accountId: string) => void) => on<[string]>('cloudBilling:deleted', cb),
+  onBudgetAlerts: (cb: (alerts: BudgetAlertItem[]) => void) => on<[BudgetAlertItem[]]>('billing:alerts', cb),
   onNavBilling: (cb: () => void) => on<[]>('nav:billing', cb),
   onWebviewNewWindow: (cb: (p: { webContentsId: number; url: string }) => void) =>
     on<[{ webContentsId: number; url: string }]>('webview:new-window', cb)

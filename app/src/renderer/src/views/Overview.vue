@@ -27,6 +27,22 @@ const summary = computed(() => {
   return { total: state.vms.length, online, svc, bad }
 })
 
+const multiCloudByCurrency = computed(() => {
+  const map = new Map<string, { currency: string; gross: number; net: number; credit: number; cash: number }>()
+  for (const acc of state.cloudBillingAccounts) {
+    const s = state.cloudBillingSummaries[acc.id]
+    if (!s) continue
+    const cur = (s.currency || acc.currency || 'USD').toUpperCase()
+    const g = map.get(cur) || { currency: cur, gross: 0, net: 0, credit: 0, cash: 0 }
+    g.gross += Math.max(0, s.monthGrossCost || 0)
+    g.net += s.monthNetCost || 0
+    g.credit += Math.max(0, s.totalCreditRemaining || 0)
+    g.cash += Math.max(0, s.cashBalance || 0)
+    map.set(cur, g)
+  }
+  return [...map.values()].sort((a, b) => a.currency.localeCompare(b.currency))
+})
+
 async function remove(vm: VmConfig): Promise<void> {
   if (!confirm(`确定删除「${vm.name}」吗？（不会影响 VM 本身和上面的 Agent）`)) return
   try {
@@ -74,54 +90,45 @@ async function addDemo(): Promise<void> {
       </div>
     </header>
 
-    <!-- GCP Billing & Credits Quick Strip -->
+    <!-- Multi-Cloud Billing & Budget Quick Strip -->
     <div class="billing-strip card" @click="openBilling">
-      <template v-if="state.billingSummary">
+      <template v-if="multiCloudByCurrency.length">
         <div class="bs-left">
-          <span class="bs-icon">💳</span>
+          <span class="bs-icon">{{ state.budgetAlerts.some((a) => a.level === 'critical') ? '🚨' : state.budgetAlerts.length ? '⚠️' : '💳' }}</span>
           <div>
-            <b>GCP 账单与赠金</b>
-            <span v-if="state.billingSummary.mode === 'demo'" class="badge demo" style="margin-left: 6px">演示</span>
+            <b>多云账单与预算中心</b>
+            <span class="badge" style="margin-left: 6px">{{ state.cloudBillingAccounts.length }} 个云账户</span>
             <div class="muted" style="font-size: 12px">
-              {{ state.billingSummary.account?.displayName || 'GCP 结算账户' }}
+              <template v-if="state.budgetAlerts.length">
+                <span :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--red)' : 'var(--yellow)' }">
+                  {{ state.budgetAlerts[0].title }}
+                </span>
+              </template>
+              <template v-else>按币种汇总 GCP / AWS / Azure / 阿里云 / 腾讯云</template>
             </div>
           </div>
         </div>
         <div class="bs-metrics">
-          <div>
-            <span class="muted">剩余可用赠金</span>
-            <b style="color: var(--green)">
-              {{ state.billingSummary.currency }} {{ state.billingSummary.totalCreditRemaining.toFixed(2) }}
-            </b>
-          </div>
-          <div>
-            <span class="muted">本月原始消耗</span>
-            <b style="color: #60a5fa">
-              {{ state.billingSummary.currency }} {{ state.billingSummary.monthGrossCost.toFixed(2) }}
-            </b>
-          </div>
-          <div>
-            <span class="muted">本月赠金抵扣</span>
-            <b style="color: var(--cyan)">
-              -{{ state.billingSummary.currency }} {{ state.billingSummary.monthPromoDeduction.toFixed(2) }}
-            </b>
-          </div>
-          <div>
-            <span class="muted">本月实际应付</span>
-            <b :style="{ color: state.billingSummary.monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--text)' }">
-              {{ state.billingSummary.currency }} {{ state.billingSummary.monthNetCost.toFixed(2) }}
-            </b>
-          </div>
+          <template v-for="g in multiCloudByCurrency" :key="g.currency">
+            <div>
+              <span class="muted">{{ g.currency }} 本月消费</span>
+              <b style="color: #60a5fa">{{ g.currency }} {{ g.gross.toFixed(2) }}</b>
+            </div>
+            <div>
+              <span class="muted">{{ g.currency }} 可用赠金/余额</span>
+              <b style="color: var(--green)">{{ g.currency }} {{ (g.credit + g.cash).toFixed(2) }}</b>
+            </div>
+          </template>
         </div>
-        <button class="sm" @click.stop="openBilling">查看账单明细 →</button>
+        <button class="sm" @click.stop="openBilling">打开账单中心 →</button>
       </template>
       <template v-else>
         <div class="bs-left">
           <span class="bs-icon">💳</span>
           <div>
-            <b>GCP 账单与赠金监控</b>
+            <b>多云账单与预算告警中心</b>
             <div class="muted" style="font-size: 12px">
-              查看 GCP 账户试用赠金余额、本月出站流量费与每日账单消耗趋势
+              统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 消费、赠金/代金券余额与月度预算超支告警
             </div>
           </div>
         </div>

@@ -27,7 +27,17 @@ import {
   validateAllowedTokenUri,
   verifyOrPinHostKey
 } from '../src/main/coreLogic.ts'
-import type { GcpBillingConfig, VmConfig } from '../src/shared/types.ts'
+import type { CloudBillingAccount, CloudBillingSummary, GcpBillingConfig, VmConfig } from '../src/shared/types.ts'
+import {
+  aggregateMultiCloudByCurrency,
+  computeBudgetStatus,
+  evaluateBillingAlerts,
+  mergeCloudBillingSecrets,
+  redactCloudBillingAccount,
+  signAliyunAcs3,
+  signAwsV4,
+  signTencentTc3
+} from '../src/main/cloudSigners.ts'
 
 describe('SSH host key TOFU verification', () => {
   it('pins fingerprint on first connection and rejects mismatched key', () => {
@@ -296,5 +306,163 @@ describe('Agent version negotiation & semver comparison', () => {
     assert.equal(isAgentOutdated('0.3.3-demo', EXPECTED_AGENT_VERSION), false)
     assert.equal(isAgentOutdated('1.0.0', EXPECTED_AGENT_VERSION), false)
     assert.equal(isAgentOutdated(undefined, EXPECTED_AGENT_VERSION), false)
+  })
+})
+
+describe('Multi-cloud request signers, redaction, budget alerts & currency aggregation', () => {
+  it('produces valid deterministic AWS SigV4, Aliyun ACS3, and Tencent TC3 signatures', () => {
+    const fixedDate = new Date('2026-12-17T10:00:00.000Z')
+
+    const awsHeaders = signAwsV4({
+      method: 'POST',
+      host: 'ce.us-east-1.amazonaws.com',
+      service: 'ce',
+      region: 'us-east-1',
+      accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+      secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      body: '{"Granularity":"DAILY"}',
+      extraHeaders: {
+        'Content-Type': 'application/x-amz-json-1.1',
+        'X-Amz-Target': 'AWSInsightsIndexService.GetCostAndUsage'
+      },
+      now: fixedDate
+    })
+    assert.equal(awsHeaders['X-Amz-Date'], '20261217T100000Z')
+    assert.match(
+      awsHeaders.Authorization,
+      /^AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE\/20261217\/us-east-1\/ce\/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target, Signature=[0-9a-f]{64}$/
+    )
+
+    const ali = signAliyunAcs3({
+      host: 'business.aliyuncs.com',
+      action: 'QueryBillOverview',
+      version: '2017-12-14',
+      accessKeyId: 'LTAI5tExampleKeyId',
+      accessKeySecret: 'ExampleAliyunSecret',
+      query: { BillingCycle: '2026-12', ZParam: 'a b' },
+      now: fixedDate,
+      nonce: 'nonce-1234'
+    })
+    assert.equal(ali.queryString, 'BillingCycle=2026-12&ZParam=a%20b')
+    assert.equal(ali.headers['x-acs-date'], '2026-12-17T10:00:00Z')
+    assert.match(
+      ali.headers.Authorization,
+      /^ACS3-HMAC-SHA256 Credential=LTAI5tExampleKeyId,SignedHeaders=host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version,Signature=[0-9a-f]{64}$/
+    )
+
+    const tc = signTencentTc3({
+      host: 'billing.tencentcloudapi.com',
+      service: 'billing',
+      action: 'DescribeAccountBalance',
+      version: '2018-07-09',
+      secretId: 'AKIDExample',
+      secretKey: 'ExampleTencentSecret',
+      payload: '{}',
+      timestampSec: 1797501600
+    })
+    assert.equal(tc['X-TC-Action'], 'DescribeAccountBalance')
+    assert.match(
+      tc.Authorization,
+      /^TC3-HMAC-SHA256 Credential=AKIDExample\/2026-12-17\/billing\/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=[0-9a-f]{64}$/
+    )
+  })
+
+  it('redacts all 5 cloud provider secrets over IPC and preserves them on partial edit', () => {
+    const stored: CloudBillingAccount = {
+      id: 'aws-1',
+      name: 'AWS Prod',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      autoRefreshMinutes: 720,
+      creditGrants: [],
+      awsAccessKeyId: 'AKIA123',
+      awsSecretAccessKey: 'SUPER_SECRET_AWS_KEY'
+    }
+    const dto = redactCloudBillingAccount(stored)
+    assert.equal(dto.awsSecretAccessKey, undefined)
+    assert.equal(dto.hasAwsSecret, true)
+
+    const merged = mergeCloudBillingSecrets({ ...dto, monthlyBudget: 50 }, stored)
+    assert.equal(merged.awsSecretAccessKey, 'SUPER_SECRET_AWS_KEY')
+    assert.equal(merged.monthlyBudget, 50)
+    assert.equal('hasAwsSecret' in merged, false)
+  })
+
+  it('evaluates budget over/warn/low-credit/expiring alerts and groups totals strictly by currency', () => {
+    const accAws: CloudBillingAccount = {
+      id: 'aws-1',
+      name: 'AWS Prod',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      monthlyBudget: 20,
+      budgetAlertPct: 80,
+      creditLowThreshold: 10,
+      autoRefreshMinutes: 720,
+      creditGrants: []
+    }
+    const baseSummary = (overrides: Partial<CloudBillingSummary>): CloudBillingSummary => ({
+      accountId: 'aws-1',
+      accountName: 'AWS Prod',
+      provider: 'aws',
+      fetchedAt: Date.now(),
+      mode: 'bigquery',
+      currency: 'USD',
+      invoiceMonth: '202612',
+      account: null,
+      accounts: [],
+      monthGrossCost: 24,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 24,
+      prevMonthGrossCost: 15,
+      prevMonthNetCost: 15,
+      totalCreditGranted: 10,
+      totalCreditUsed: 5,
+      totalCreditRemaining: 5,
+      cashBalance: null,
+      earliestExpiry: '2026-12-20',
+      dailyBurnRate7d: 1,
+      estimatedRunwayDays: 5,
+      grantsBreakdown: [],
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: [],
+      ...overrides
+    })
+
+    const sAws = baseSummary({ budgetStatus: computeBudgetStatus(accAws, 24) })
+    assert.equal(sAws.budgetStatus?.level, 'over')
+    assert.equal(sAws.budgetStatus?.pct, 120)
+
+    const alerts = evaluateBillingAlerts(accAws, sAws, Date.parse('2026-12-17T10:00:00Z'))
+    assert.ok(alerts.some((a) => a.kind === 'budget-over' && a.level === 'critical'))
+    assert.ok(alerts.some((a) => a.kind === 'credit-low'))
+    assert.ok(alerts.some((a) => a.kind === 'credit-expiring'))
+
+    const sAli = baseSummary({
+      accountId: 'ali-1',
+      accountName: '阿里云',
+      provider: 'aliyun',
+      currency: 'CNY',
+      monthGrossCost: 120,
+      monthNetCost: 80,
+      totalCreditRemaining: 50,
+      cashBalance: 200,
+      budgetStatus: { budget: 300, used: 120, pct: 40, level: 'ok' }
+    })
+
+    const grouped = aggregateMultiCloudByCurrency([sAws, sAli])
+    assert.equal(grouped.length, 2)
+    assert.equal(grouped[0].currency, 'CNY')
+    assert.equal(grouped[0].monthGrossCost, 120)
+    assert.equal(grouped[0].totalCashBalance, 200)
+    assert.equal(grouped[1].currency, 'USD')
+    assert.equal(grouped[1].monthGrossCost, 24)
+    assert.equal(grouped[1].overBudgetCount, 1)
   })
 })

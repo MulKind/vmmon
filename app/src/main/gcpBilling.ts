@@ -132,7 +132,7 @@ function rawHttpsRequest(
   })
 }
 
-async function httpsWithFallback(
+export async function httpsWithFallback(
   urlStr: string,
   opts: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string; timeoutMs?: number }
 ): Promise<HttpResponse> {
@@ -455,7 +455,7 @@ function prevYearMonth(ym: string): string {
   return `${y}${String(m - 1).padStart(2, '0')}`
 }
 
-async function fetchBigQueryBillingSummary(cfg: GcpBillingConfig): Promise<GcpBillingSummary> {
+export async function fetchBigQueryBillingSummary(cfg: GcpBillingConfig): Promise<GcpBillingSummary> {
   if (!cfg.serviceAccountJson) throw new Error('尚未配置 GCP 服务账号密钥 JSON')
   const sa = parseServiceAccount(cfg.serviceAccountJson)
   const projectId = validateBqProjectId(cfg.projectId || sa.project_id || '')

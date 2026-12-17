@@ -17,13 +17,17 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { deflateSync } from 'zlib'
 import { utils as sshUtils } from 'ssh2'
-import { redactBilling, redactVm, store } from './store'
+import { redactBilling, redactCloudBillingAccount, redactVm, store } from './store'
 import { buildSafeKeyFilename, isSafeHttpUrl } from './coreLogic'
+import { aggregateMultiCloudByCurrency } from './cloudSigners'
 import { manager } from './manager'
 import { billingManager, parseServiceAccount } from './gcpBilling'
+import { cloudBillingManager } from './cloudBilling'
+import { notificationHub } from './notifier'
 import { terminalManager } from './terminal'
 import type {
   AppSnapshot,
+  CloudBillingAccount,
   CreditGrant,
   GcpBillingConfig,
   GeneratedKey,
@@ -162,13 +166,24 @@ function updateTrayMenu(): void {
   }))
 
   const onlineCount = manager.statuses().filter((s) => s.state === 'connected').length
-  const bs = store.billingSummary
-  const billingLine = bs
-    ? `💳 剩余赠金: ${bs.currency} ${bs.totalCreditRemaining.toFixed(2)} · 本月净应付: ${bs.currency} ${bs.monthNetCost.toFixed(2)}`
-    : null
+  const summaries = Object.values(store.cloudBillingSummaries)
+  const currencyGroups = aggregateMultiCloudByCurrency(summaries)
+  const alerts = cloudBillingManager.getAlerts()
+  const alertPrefix = alerts.some((a) => a.level === 'critical')
+    ? '🚨 '
+    : alerts.length > 0
+      ? '⚠️ '
+      : '💳 '
+  const billingLine =
+    currencyGroups.length > 0
+      ? alertPrefix +
+        currencyGroups
+          .map((g) => `${g.currency} 本月 ${g.monthGrossCost.toFixed(2)} / 余 ${g.totalCreditRemaining.toFixed(2)}`)
+          .join(' | ')
+      : null
   tray.setToolTip(
     `VMMon · 云服务器监控 (${onlineCount}/${store.vms.length} 在线)` +
-      (bs ? `\n剩余赠金: ${bs.currency} ${bs.totalCreditRemaining.toFixed(2)}` : '')
+      (billingLine ? `\n${billingLine}` : '')
   )
 
   const menu = Menu.buildFromTemplate([
@@ -364,8 +379,54 @@ function registerIpc(): void {
     services: manager.servicesAll(),
     billingConfig: store.redactedBilling,
     billingSummary: store.billingSummary,
+    cloudBillingAccounts: store.redactedCloudBillingAccounts,
+    cloudBillingSummaries: store.cloudBillingSummaries,
+    budgetAlerts: cloudBillingManager.getAlerts(),
     configWarnings: [...store.configWarnings]
   }))
+
+  ipcMain.handle('cloudBilling:save', async (_e, acc: CloudBillingAccount) => {
+    const incoming: CloudBillingAccount = { ...acc }
+    let consumedToken: string | null = null
+    if (incoming.gcpServiceAccountJson?.startsWith(STAGED_SA_PREFIX)) {
+      consumedToken = incoming.gcpServiceAccountJson
+      const realJson = stagedServiceAccounts.get(consumedToken)
+      if (!realJson) {
+        throw new Error('已选择的服务账号临时句柄已过期，请重新点击「选择 JSON 文件…」')
+      }
+      incoming.gcpServiceAccountJson = realJson
+    }
+    const res = await cloudBillingManager.saveAccount(incoming)
+    if (consumedToken) stagedServiceAccounts.delete(consumedToken)
+    updateTrayMenu()
+    return { account: redactCloudBillingAccount(res.account), summary: res.summary }
+  })
+
+  ipcMain.handle('cloudBilling:delete', (_e, id: string) => {
+    cloudBillingManager.deleteAccount(id)
+    updateTrayMenu()
+  })
+
+  ipcMain.handle('cloudBilling:refresh', async (_e, id: string) => {
+    const summary = await cloudBillingManager.refreshAccount(id)
+    updateTrayMenu()
+    return summary
+  })
+
+  ipcMain.handle('cloudBilling:refreshAll', async () => {
+    const all = await cloudBillingManager.refreshAll()
+    updateTrayMenu()
+    return all
+  })
+
+  ipcMain.handle(
+    'cloudBilling:syncGcpConsole',
+    async (_e, payload: { accountId?: string; grants: CreditGrant[]; currency?: string }) => {
+      const res = await cloudBillingManager.syncGcpConsoleCredits(payload)
+      updateTrayMenu()
+      return { account: redactCloudBillingAccount(res.account), summary: res.summary }
+    }
+  )
 
   ipcMain.handle('billing:save', async (_e, cfg: GcpBillingConfig) => {
     const incoming: GcpBillingConfig = { ...cfg }
@@ -391,9 +452,12 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('billing:syncConsole', async (_e, payload: { grants: CreditGrant[]; currency?: string }) => {
-    const res = await billingManager.syncConsoleCredits(payload)
+    const res = await cloudBillingManager.syncGcpConsoleCredits(payload)
     updateTrayMenu()
-    return { config: redactBilling(res.config), summary: res.summary }
+    return {
+      config: redactBilling(store.billing),
+      summary: res.summary
+    }
   })
 
   ipcMain.handle('dialog:pickJson', async (): Promise<PickedServiceAccountInfo | null> => {
@@ -542,6 +606,22 @@ function registerIpc(): void {
     send('billing:summary', s)
     updateTrayMenu()
   })
+  cloudBillingManager.on('updated', (accountId, summary) => {
+    send('cloudBilling:updated', accountId, summary)
+    updateTrayMenu()
+  })
+  cloudBillingManager.on('deleted', (accountId) => {
+    send('cloudBilling:deleted', accountId)
+    updateTrayMenu()
+  })
+  cloudBillingManager.on('alerts', (alerts) => {
+    send('billing:alerts', alerts)
+    updateTrayMenu()
+  })
+  notificationHub.setClickHandler((ev) => {
+    showMainWindow()
+    if (ev.source === 'billing') send('nav:billing')
+  })
 }
 
 const gotLock = app.requestSingleInstanceLock()
@@ -564,7 +644,7 @@ if (!gotLock) {
     registerIpc()
     createWindow()
     manager.init()
-    billingManager.init()
+    cloudBillingManager.init()
     app.on('activate', () => {
       showMainWindow()
     })

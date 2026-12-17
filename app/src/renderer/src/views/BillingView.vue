@@ -4,19 +4,19 @@ import * as echarts from 'echarts/core'
 import { BarChart, LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
+import type { CloudBillingAccount, CloudBillingSummary, CloudProvider } from '@shared/types'
 import { state, goHome, openGcpConsoleTab, errMsg, toast } from '../store'
-import BillingConfigDialog from '../components/BillingConfigDialog.vue'
+import CloudBillingDialog from '../components/CloudBillingDialog.vue'
 
 echarts.use([BarChart, LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 
-const showConfig = ref(false)
-const refreshing = ref(false)
-const chartEl = ref<HTMLDivElement>()
-const chart = shallowRef<echarts.ECharts>()
-let ro: ResizeObserver | null = null
-
-const bs = computed(() => state.billingSummary)
-const cfg = computed(() => state.billingConfig)
+const PROVIDER_META: Record<CloudProvider, { name: string; short: string; color: string; consoleUrl: string }> = {
+  gcp: { name: 'Google Cloud', short: 'GCP', color: '#4285F4', consoleUrl: 'https://console.cloud.google.com/billing' },
+  aws: { name: 'AWS', short: 'AWS', color: '#FF9900', consoleUrl: 'https://us-east-1.console.aws.amazon.com/costmanagement/home' },
+  azure: { name: 'Azure', short: 'Azure', color: '#0078D4', consoleUrl: 'https://portal.azure.com/#view/Microsoft_Azure_CostManagement/Menu/~/costanalysis' },
+  aliyun: { name: '阿里云', short: '阿里云', color: '#FF6A00', consoleUrl: 'https://billing-cost.console.aliyun.com/home' },
+  tencent: { name: '腾讯云', short: '腾讯云', color: '#00A4FF', consoleUrl: 'https://console.cloud.tencent.com/expense/rmc/accountinfo' }
+}
 
 const CURRENCY_SYM: Record<string, string> = {
   USD: '$',
@@ -28,9 +28,66 @@ const CURRENCY_SYM: Record<string, string> = {
   GBP: '£'
 }
 
+const activeView = ref<'all' | string>('all')
+const editingAccount = ref<CloudBillingAccount | null>(null)
+const showDialog = ref(false)
+const refreshing = ref(false)
+const chartEl = ref<HTMLDivElement>()
+const chart = shallowRef<echarts.ECharts>()
+let ro: ResizeObserver | null = null
+
+const accounts = computed(() => state.cloudBillingAccounts)
+const summariesMap = computed(() => state.cloudBillingSummaries)
+const allSummaries = computed(() =>
+  accounts.value
+    .map((a) => summariesMap.value[a.id])
+    .filter((s): s is CloudBillingSummary => Boolean(s))
+)
+
+const selectedAccount = computed(() =>
+  activeView.value === 'all' ? null : accounts.value.find((a) => a.id === activeView.value) || null
+)
+const bs = computed(() => (selectedAccount.value ? summariesMap.value[selectedAccount.value.id] || null : null))
+
+/** Strictly grouped per currency (no cross-currency FX conversion). */
+const currencyGroups = computed(() => {
+  const map = new Map<
+    string,
+    {
+      currency: string
+      accountCount: number
+      monthGross: number
+      monthNet: number
+      creditRemaining: number
+      cashBalance: number
+      overBudgetCount: number
+    }
+  >()
+  for (const s of allSummaries.value) {
+    const cur = (s.currency || 'USD').toUpperCase()
+    const g = map.get(cur) || {
+      currency: cur,
+      accountCount: 0,
+      monthGross: 0,
+      monthNet: 0,
+      creditRemaining: 0,
+      cashBalance: 0,
+      overBudgetCount: 0
+    }
+    g.accountCount++
+    g.monthGross += Math.max(0, s.monthGrossCost || 0)
+    g.monthNet += s.monthNetCost || 0
+    g.creditRemaining += Math.max(0, s.totalCreditRemaining || 0)
+    g.cashBalance += Math.max(0, s.cashBalance || 0)
+    if (s.budgetStatus?.level === 'over') g.overBudgetCount++
+    map.set(cur, g)
+  }
+  return [...map.values()].sort((a, b) => a.currency.localeCompare(b.currency))
+})
+
 function money(val: number | null | undefined, cur?: string): string {
   if (val == null || isNaN(val)) return '—'
-  const c = (cur || bs.value?.currency || cfg.value?.currency || 'USD').toUpperCase()
+  const c = (cur || bs.value?.currency || 'USD').toUpperCase()
   const sym = CURRENCY_SYM[c] || c + ' '
   const sign = val < -0.004 ? '-' : ''
   return `${sign}${sym}${Math.abs(val).toFixed(2)}`
@@ -41,54 +98,18 @@ function fmtYm(ym: string | undefined): string {
   return `${ym.slice(0, 4)}年${ym.slice(4, 6)}月`
 }
 
-const creditPctRemaining = computed(() => {
-  if (!bs.value || bs.value.totalCreditGranted <= 0) return 0
-  return Math.min(100, Math.max(0, (bs.value.totalCreditRemaining / bs.value.totalCreditGranted) * 100))
-})
-
-const daysUntilExpiry = computed(() => {
-  const exp = bs.value?.earliestExpiry
-  if (!exp) return null
-  const ms = new Date(exp + 'T23:59:59').getTime() - Date.now()
-  return Math.ceil(ms / 86400_000)
-})
-
-const updatedTimeStr = computed(() => {
-  if (!bs.value?.fetchedAt) return ''
-  return new Date(bs.value.fetchedAt).toLocaleTimeString('zh-CN', { hour12: false })
-})
-
-async function refresh(): Promise<void> {
-  refreshing.value = true
-  try {
-    state.billingSummary = await window.api.refreshBilling()
-    toast('GCP 账单与赠金已刷新', 'ok')
-  } catch (e) {
-    toast('刷新失败: ' + errMsg(e), 'error')
-  } finally {
-    refreshing.value = false
-  }
+function accountAlerts(accountId: string) {
+  return state.budgetAlerts.filter((a) => a.accountId === accountId)
 }
 
-async function enableDemo(): Promise<void> {
-  refreshing.value = true
-  try {
-    const base = state.billingConfig || {
-      mode: 'demo' as const,
-      projectId: '',
-      datasetId: 'billing_export',
-      currency: 'USD',
-      creditGrants: [{ id: 'trial-1', name: 'GCP Free Trial 试用赠金', totalAmount: 300, expiresAt: '2027-02-15' }],
-      autoRefreshMinutes: 30
-    }
-    const res = await window.api.saveBilling({ ...base, mode: 'demo' })
-    state.billingConfig = res.config
-    state.billingSummary = res.summary
-  } catch (e) {
-    toast(errMsg(e), 'error')
-  } finally {
-    refreshing.value = false
-  }
+function openAddDialog(): void {
+  editingAccount.value = null
+  showDialog.value = true
+}
+
+function openEditDialog(acc: CloudBillingAccount): void {
+  editingAccount.value = acc
+  showDialog.value = true
 }
 
 function extractUrl(text: string): string | null {
@@ -105,112 +126,182 @@ function extractUrl(text: string): string | null {
         return u.toString()
       }
     } catch {
-      /* ignore invalid url */
+      /* ignore */
     }
   }
   return null
 }
 
-function openConsoleBilling(): void {
-  const acctId = bs.value?.account?.billingAccountId || cfg.value?.billingAccountId
-  const url =
-    acctId && !acctId.includes('DEMO')
-      ? `https://console.cloud.google.com/billing/${acctId}`
-      : 'https://console.cloud.google.com/billing'
-  openGcpConsoleTab(url, 'GCP 结算总览')
+function openProviderConsole(acc: CloudBillingAccount, creditsOnly = false): void {
+  if (acc.provider === 'gcp') {
+    const sum = summariesMap.value[acc.id]
+    const acctId = sum?.account?.billingAccountId || acc.gcpBillingAccountId
+    const base = acctId && !acctId.includes('DEMO') ? `https://console.cloud.google.com/billing/${acctId}` : 'https://console.cloud.google.com/billing'
+    const url = creditsOnly && acctId && !acctId.includes('DEMO') ? `${base}/credits` : base
+    openGcpConsoleTab(url, creditsOnly ? 'GCP 赠金明细 (Credits)' : 'GCP 结算总览')
+    return
+  }
+  void window.api.openExternal(PROVIDER_META[acc.provider].consoleUrl)
 }
 
-function openConsoleCredits(): void {
-  const acctId = bs.value?.account?.billingAccountId || cfg.value?.billingAccountId
-  const url =
-    acctId && !acctId.includes('DEMO')
-      ? `https://console.cloud.google.com/billing/${acctId}/credits`
-      : 'https://console.cloud.google.com/billing'
-  openGcpConsoleTab(url, 'GCP 赠金明细 (Credits)')
+async function refreshAll(): Promise<void> {
+  refreshing.value = true
+  try {
+    const res = await window.api.refreshAllCloudBilling()
+    state.cloudBillingSummaries = res
+    toast('多云账单已刷新', 'ok')
+  } catch (e) {
+    toast('刷新失败: ' + errMsg(e), 'error')
+  } finally {
+    refreshing.value = false
+  }
+}
+
+async function refreshOne(acc: CloudBillingAccount): Promise<void> {
+  refreshing.value = true
+  try {
+    const s = await window.api.refreshCloudBillingAccount(acc.id)
+    state.cloudBillingSummaries[acc.id] = s
+    toast(`${acc.name} 账单已刷新`, 'ok')
+  } catch (e) {
+    toast(`${acc.name} 刷新失败: ` + errMsg(e), 'error')
+  } finally {
+    refreshing.value = false
+  }
+}
+
+async function addDemoSuite(): Promise<void> {
+  refreshing.value = true
+  try {
+    const demos: CloudBillingAccount[] = [
+      {
+        id: '',
+        name: 'GCP 演示账号',
+        provider: 'gcp',
+        mode: 'demo',
+        currency: 'USD',
+        monthlyBudget: 35,
+        budgetAlertPct: 80,
+        autoRefreshMinutes: 30,
+        creditGrants: [{ id: 'demo-gcp-1', name: 'GCP Free Trial 赠金', totalAmount: 300, expiresAt: '2027-02-15' }],
+        gcpDatasetId: 'billing_export'
+      },
+      {
+        id: '',
+        name: 'AWS 演示账号',
+        provider: 'aws',
+        mode: 'demo',
+        currency: 'USD',
+        monthlyBudget: 15,
+        budgetAlertPct: 80,
+        autoRefreshMinutes: 720,
+        creditGrants: [],
+        awsRegion: 'us-east-1'
+      },
+      {
+        id: '',
+        name: '阿里云演示账号',
+        provider: 'aliyun',
+        mode: 'demo',
+        currency: 'CNY',
+        monthlyBudget: 200,
+        budgetAlertPct: 80,
+        autoRefreshMinutes: 60,
+        creditGrants: []
+      },
+      {
+        id: '',
+        name: '腾讯云演示账号',
+        provider: 'tencent',
+        mode: 'demo',
+        currency: 'CNY',
+        monthlyBudget: 180,
+        budgetAlertPct: 80,
+        autoRefreshMinutes: 60,
+        creditGrants: []
+      }
+    ]
+    for (const d of demos) {
+      const res = await window.api.saveCloudBillingAccount(d)
+      state.cloudBillingAccounts.push(res.account)
+      if (res.summary) state.cloudBillingSummaries[res.account.id] = res.summary
+    }
+    activeView.value = 'all'
+    toast('已生成多云演示账单（GCP / AWS / 阿里云 / 腾讯云）', 'ok')
+  } catch (e) {
+    toast(errMsg(e), 'error')
+  } finally {
+    refreshing.value = false
+  }
 }
 
 function renderChart(): void {
-  if (!chartEl.value) return
+  if (!chartEl.value || !bs.value || !bs.value.dailyTrend.length) return
   if (!chart.value) {
     chart.value = echarts.init(chartEl.value, undefined, { renderer: 'canvas' })
     ro = new ResizeObserver(() => chart.value?.resize())
     ro.observe(chartEl.value)
   }
-  const trend = bs.value?.dailyTrend || []
-  const cur = bs.value?.currency || 'USD'
+  const trend = bs.value.dailyTrend
+  const cur = bs.value.currency || 'USD'
   chart.value.setOption(
     {
-      animation: false,
-      grid: { left: 10, right: 14, top: 32, bottom: 8, containLabel: true },
-      legend: {
-        top: 0,
-        right: 0,
-        itemWidth: 12,
-        itemHeight: 8,
-        textStyle: { color: '#7d8aa5', fontSize: 11.5 }
-      },
+      backgroundColor: 'transparent',
       tooltip: {
         trigger: 'axis',
         backgroundColor: '#0f172aee',
-        borderColor: '#2a3a5c',
+        borderColor: '#334155',
         textStyle: { color: '#e2e8f0', fontSize: 12 },
         valueFormatter: (v: unknown) => money(Number(v), cur)
       },
+      legend: {
+        top: 0,
+        right: 8,
+        textStyle: { color: '#94a3b8', fontSize: 11.5 },
+        itemWidth: 12,
+        itemHeight: 8
+      },
+      grid: { top: 32, left: 56, right: 16, bottom: 26 },
       xAxis: {
         type: 'category',
         data: trend.map((d) => d.date.slice(5)),
-        axisLine: { lineStyle: { color: '#1f2c47' } },
-        axisLabel: { color: '#55627e', fontSize: 10.5 }
+        axisLine: { lineStyle: { color: '#334155' } },
+        axisLabel: { color: '#94a3b8', fontSize: 11 }
       },
       yAxis: {
         type: 'value',
-        splitNumber: 4,
-        axisLabel: { color: '#55627e', fontSize: 10.5, formatter: (v: number) => money(v, cur) },
-        splitLine: { lineStyle: { color: '#16213a' } }
+        splitLine: { lineStyle: { color: '#1e293b' } },
+        axisLabel: { color: '#94a3b8', fontSize: 11, formatter: (v: number) => `${CURRENCY_SYM[cur] || ''}${v}` }
       },
       series: [
-        {
-          name: '原始消费',
-          type: 'bar',
-          barMaxWidth: 16,
-          itemStyle: { color: '#3b82f6', borderRadius: [3, 3, 0, 0] },
-          data: trend.map((d) => d.gross)
-        },
-        {
-          name: '赠金抵扣',
-          type: 'bar',
-          barMaxWidth: 16,
-          itemStyle: { color: '#22c55e', borderRadius: [3, 3, 0, 0] },
-          data: trend.map((d) => d.promo)
-        },
-        {
-          name: '实际应付净额',
-          type: 'line',
-          smooth: 0.25,
-          symbolSize: 5,
-          lineStyle: { width: 2, color: '#f59e0b' },
-          itemStyle: { color: '#f59e0b' },
-          data: trend.map((d) => d.net)
-        }
+        { name: '原始消费', type: 'bar', barMaxWidth: 16, itemStyle: { color: '#3b82f6aa', borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
+        { name: '赠金/优惠抵扣', type: 'bar', barMaxWidth: 16, itemStyle: { color: '#22c55eaa', borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
+        { name: '实际净应付', type: 'line', smooth: true, symbolSize: 5, lineStyle: { width: 2, color: '#f59e0b' }, itemStyle: { color: '#f59e0b' }, data: trend.map((d) => Number(d.net.toFixed(2))) }
       ]
     },
-    { replaceMerge: ['series'] }
+    true
   )
 }
 
-onMounted(() => {
-  if (bs.value) void nextTick(renderChart)
-})
-
 watch(
-  () => bs.value,
-  async (val) => {
-    if (val) {
-      await nextTick()
-      renderChart()
+  [activeView, () => bs.value?.fetchedAt],
+  async () => {
+    if (chart.value && (!bs.value || !bs.value.dailyTrend.length)) {
+      chart.value.dispose()
+      chart.value = undefined
+      ro?.disconnect()
+      ro = null
     }
-  }
+    await nextTick()
+    renderChart()
+  },
+  { flush: 'post' }
 )
+
+onMounted(async () => {
+  await nextTick()
+  renderChart()
+})
 
 onBeforeUnmount(() => {
   ro?.disconnect()
@@ -219,352 +310,409 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="billing-page">
-    <header class="top-bar">
-      <button class="ghost" @click="goHome">← 返回虚拟机总览</button>
-      <div>
-        <h1>
-          GCP 账单与账户赠金
-          <span v-if="bs?.mode === 'demo'" class="badge demo">演示模式</span>
-        </h1>
-        <div v-if="bs" class="sub muted">
-          <template v-if="bs.account">
-            <span>{{ bs.account.displayName }}</span>
-            <span class="mono">({{ bs.account.billingAccountId }})</span>
-            <span :style="{ color: bs.account.open ? 'var(--green)' : 'var(--red)' }">
-              · {{ bs.account.open ? '● 账户有效' : '● 已关闭' }}
-            </span>
-          </template>
-          <span v-if="updatedTimeStr"> · 更新于 {{ updatedTimeStr }}</span>
+  <div class="billing">
+    <header class="bar-top">
+      <button class="ghost" @click="goHome">← 返回虚拟机</button>
+      <div class="title">
+        <h2>
+          💳 多云账单与预算中心
+          <span v-if="accounts.length" class="badge">{{ accounts.length }} 个云账户</span>
+        </h2>
+        <div class="sub muted">
+          统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 消费、赠金/代金券余额与月度预算告警（按币种精确分列）
         </div>
       </div>
-
       <div class="grow" />
-
-      <div class="row" style="flex-wrap: wrap">
-        <button title="使用内置浏览器直接查看 Google Cloud 官方赠金余额页（走 V2RayN 代理）" @click="openConsoleCredits">
-          🎁 内置浏览器查赠金页
+      <div class="row">
+        <button v-if="accounts.length" :disabled="refreshing" @click="refreshAll">
+          <span :class="{ spin: refreshing }">⟳</span> 刷新全部
         </button>
-        <button title="使用内置浏览器打开 Google Cloud 结算控制台" @click="openConsoleBilling">
-          🌐 打开 GCP 账单控制台
-        </button>
-        <button v-if="bs" :disabled="refreshing" @click="refresh">
-          <span :class="{ spin: refreshing }">⟳</span> 刷新
-        </button>
-        <button class="primary" @click="showConfig = true">⚙ 账单与赠金设置</button>
+        <button class="primary" @click="openAddDialog">＋ 添加云账户</button>
       </div>
     </header>
 
-    <!-- Onboarding when unconfigured -->
-    <div v-if="!bs" class="empty card">
-      <div class="big">💳</div>
-      <h2>监控你的 GCP 账单、流量费与试用赠金余额</h2>
-      <p class="muted">
-        支持通过 <b>BigQuery 结算导出 + 只读服务账号</b> 自动统计本月原始消费、赠金抵扣（如 $300 Free Trial）、剩余赠金可用天数以及出站流量明细；
-        也可以无需任何配置，直接在软件<b>内置浏览器</b>中打开 Google Cloud 官方结算与赠金页面。
-      </p>
-      <div class="row" style="justify-content: center; flex-wrap: wrap; gap: 10px">
-        <button class="primary" @click="showConfig = true">⚙ 配置 BigQuery 自动账单</button>
-        <button @click="openConsoleCredits">🎁 内置浏览器查看官方赠金余额</button>
-        <button @click="enableDemo">👀 先看演示效果</button>
+    <!-- Active Budget / Low-Balance Alerts Banner -->
+    <div v-if="state.budgetAlerts.length" class="alerts-stack">
+      <div
+        v-for="a in state.budgetAlerts"
+        :key="a.id"
+        class="alert-banner card"
+        :class="a.level"
+      >
+        <span class="alert-ico">{{ a.level === 'critical' ? '🚨' : '⚠️' }}</span>
+        <div class="grow">
+          <b>{{ a.title }}</b>
+          <div class="muted" style="font-size: 12.5px">{{ a.message }}</div>
+        </div>
+        <button class="sm" @click="activeView = a.accountId">查看明细</button>
       </div>
     </div>
 
-    <!-- Main Dashboard -->
+    <!-- Empty Onboarding -->
+    <div v-if="!accounts.length" class="empty card">
+      <div class="big">☁️</div>
+      <h2>统一管理你的多云账单、赠金余额与月度预算告警</h2>
+      <p class="muted">
+        原生支持 <b>GCP (BigQuery)</b>、<b>AWS (Cost Explorer)</b>、<b>Azure (Cost Management)</b>、<b>阿里云 (BSSOpenApi)</b> 与 <b>腾讯云 (Billing v3)</b>，全部采用只读 API 与系统级加密存储，支持月度预算超支桌面通知告警。
+      </p>
+      <div class="row" style="justify-content: center; flex-wrap: wrap; gap: 10px">
+        <button class="primary" @click="openAddDialog">＋ 添加第一个云账户</button>
+        <button @click="addDemoSuite">👀 一键生成多云演示效果</button>
+      </div>
+    </div>
+
     <template v-else>
-      <div v-for="(w, i) in bs.warnings" :key="i" class="warn-strip card">
-        <span>ℹ️ {{ w }}</span>
-        <button v-if="bs.mode === 'demo'" class="sm primary" @click="showConfig = true">配置真实 GCP 账户</button>
+      <!-- Account Switcher Bar -->
+      <div class="acct-tabs">
+        <button class="atab" :class="{ on: activeView === 'all' }" @click="activeView = 'all'">
+          🌐 全部云总览 ({{ accounts.length }})
+        </button>
         <button
-          v-else-if="extractUrl(w)"
-          class="sm"
-          @click="openGcpConsoleTab(extractUrl(w)!, '启用 GCP Cloud Billing API')"
+          v-for="acc in accounts"
+          :key="acc.id"
+          class="atab"
+          :class="{ on: activeView === acc.id }"
+          @click="activeView = acc.id"
         >
-          🌐 内置浏览器打开并启用 API
+          <span class="pdot" :style="{ background: PROVIDER_META[acc.provider].color }" />
+          <span>{{ acc.name }}</span>
+          <span class="dim mono" style="font-size: 11px">{{ summariesMap[acc.id]?.currency || acc.currency }}</span>
+          <span
+            v-if="accountAlerts(acc.id).some((x) => x.level === 'critical')"
+            class="alert-dot red"
+            title="预算超支"
+          />
+          <span
+            v-else-if="accountAlerts(acc.id).length"
+            class="alert-dot yellow"
+            title="预算预警 / 余量偏低"
+          />
         </button>
       </div>
 
-      <!-- 4 Top KPI Cards -->
-      <div class="kpi-grid">
-        <!-- Card 1: Remaining Promo / Trial Credit -->
-        <div class="kpi card" :class="{ highlight: bs.totalCreditRemaining > 0 }">
-          <div class="kl">
-            <span>🎁 剩余可用赠金（含试用金）</span>
-            <span v-if="daysUntilExpiry != null" class="badge" :style="{ color: daysUntilExpiry <= 14 ? 'var(--red)' : 'var(--cyan)' }">
-              {{ daysUntilExpiry > 0 ? `剩余 ${daysUntilExpiry} 天到期` : '已到期' }}
-            </span>
-            <span v-else-if="bs.consoleSyncedAt" class="badge" style="color: var(--green)">✓ 已从控制台同步</span>
-          </div>
-          <div
-            class="kv-big"
-            :style="{
-              color: bs.totalCreditGranted <= 0 ? 'var(--muted)' : creditPctRemaining < 15 ? 'var(--red)' : 'var(--green)'
-            }"
-          >
-            {{ money(bs.totalCreditRemaining) }}
-          </div>
-          <template v-if="bs.totalCreditGranted > 0">
-            <div class="bar" style="height: 7px">
-              <i
-                :style="{
-                  width: creditPctRemaining + '%',
-                  background: creditPctRemaining < 15 ? 'var(--red)' : creditPctRemaining < 35 ? 'var(--yellow)' : 'var(--green)'
-                }"
-              />
+      <!-- VIEW A: Multi-Cloud Overview (Grouped strictly by currency) -->
+      <template v-if="activeView === 'all'">
+        <!-- Per-Currency Summary Cards -->
+        <div v-if="currencyGroups.length" class="cur-grid">
+          <div v-for="g in currencyGroups" :key="g.currency" class="cur-card card">
+            <div class="row" style="margin-bottom: 10px">
+              <span class="cur-badge mono">{{ g.currency }}</span>
+              <b>{{ g.currency }} 币种汇总</b>
+              <span class="muted" style="font-size: 12px">{{ g.accountCount }} 个账户</span>
+              <span class="grow" />
+              <span v-if="g.overBudgetCount" class="badge over">{{ g.overBudgetCount }} 个超支</span>
             </div>
-            <div class="ks muted">
-              已用 {{ money(bs.totalCreditUsed) }} / 总额 {{ money(bs.totalCreditGranted) }}
-              <template v-if="bs.estimatedRunwayDays != null">
-                · 按近7日消耗可撑 <b style="color: var(--text)">~{{ bs.estimatedRunwayDays }} 天</b>
+            <div class="cur-kpis">
+              <div>
+                <span class="dim">本月总消费</span>
+                <b style="color: #60a5fa">{{ money(g.monthGross, g.currency) }}</b>
+              </div>
+              <div>
+                <span class="dim">本月净应付</span>
+                <b :style="{ color: g.monthNet > 0.01 ? 'var(--yellow)' : 'var(--text)' }">{{ money(g.monthNet, g.currency) }}</b>
+              </div>
+              <div>
+                <span class="dim">可用赠金/券</span>
+                <b style="color: var(--green)">{{ money(g.creditRemaining, g.currency) }}</b>
+              </div>
+              <div>
+                <span class="dim">账户现金余额</span>
+                <b style="color: var(--cyan)">{{ g.cashBalance > 0 ? money(g.cashBalance, g.currency) : '—' }}</b>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Per-Account Cards -->
+        <div class="acct-grid">
+          <div v-for="acc in accounts" :key="acc.id" class="acct-card card">
+            <div class="row" style="margin-bottom: 10px">
+              <span class="ptag" :style="{ borderColor: PROVIDER_META[acc.provider].color, color: PROVIDER_META[acc.provider].color }">
+                {{ PROVIDER_META[acc.provider].short }}
+              </span>
+              <b class="ellipsis" style="font-size: 14.5px">{{ acc.name }}</b>
+              <span v-if="acc.mode === 'demo'" class="badge demo">演示</span>
+              <span class="grow" />
+              <button class="ghost sm" title="刷新" @click="refreshOne(acc)">⟳</button>
+              <button class="ghost sm" title="配置" @click="openEditDialog(acc)">⚙</button>
+            </div>
+
+            <template v-if="summariesMap[acc.id]">
+              <div class="acct-nums">
+                <div>
+                  <span class="dim">本月消费</span>
+                  <b class="mono">{{ money(summariesMap[acc.id].monthGrossCost, summariesMap[acc.id].currency) }}</b>
+                </div>
+                <div>
+                  <span class="dim">本月净应付</span>
+                  <b class="mono" :style="{ color: summariesMap[acc.id].monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--green)' }">
+                    {{ money(summariesMap[acc.id].monthNetCost, summariesMap[acc.id].currency) }}
+                  </b>
+                </div>
+                <div>
+                  <span class="dim">赠金/券余额</span>
+                  <b class="mono" style="color: var(--green)">
+                    {{ money(summariesMap[acc.id].totalCreditRemaining, summariesMap[acc.id].currency) }}
+                  </b>
+                </div>
+                <div v-if="summariesMap[acc.id].cashBalance != null">
+                  <span class="dim">现金余额</span>
+                  <b class="mono" style="color: var(--cyan)">
+                    {{ money(summariesMap[acc.id].cashBalance, summariesMap[acc.id].currency) }}
+                  </b>
+                </div>
+              </div>
+
+              <!-- Budget Progress Bar -->
+              <div v-if="summariesMap[acc.id].budgetStatus" class="budget-box">
+                <div class="row" style="font-size: 12px; margin-bottom: 4px">
+                  <span class="muted">月度预算 {{ money(summariesMap[acc.id].budgetStatus!.budget, summariesMap[acc.id].currency) }}</span>
+                  <span class="grow" />
+                  <b
+                    :style="{
+                      color:
+                        summariesMap[acc.id].budgetStatus!.level === 'over'
+                          ? 'var(--red)'
+                          : summariesMap[acc.id].budgetStatus!.level === 'warn'
+                            ? 'var(--yellow)'
+                            : 'var(--green)'
+                    }"
+                  >
+                    {{ summariesMap[acc.id].budgetStatus!.pct }}%
+                  </b>
+                </div>
+                <div class="bar-track">
+                  <div
+                    class="bar-fill"
+                    :class="summariesMap[acc.id].budgetStatus!.level"
+                    :style="{ width: Math.min(100, summariesMap[acc.id].budgetStatus!.pct) + '%' }"
+                  />
+                </div>
+              </div>
+              <div v-else class="dim" style="font-size: 11.5px; margin-top: 8px">未设置月度预算（点击 ⚙ 可配置告警线）</div>
+            </template>
+            <div v-else class="dim" style="padding: 16px 0; font-size: 12.5px">尚未拉取账单数据，点击 ⟳ 立即刷新或 ⚙ 配置密钥。</div>
+
+            <div class="row" style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border)">
+              <button class="sm" @click="activeView = acc.id">查看详情 →</button>
+              <span class="grow" />
+              <button class="ghost sm" @click="openProviderConsole(acc)">🌐 官方控制台</button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- VIEW B: Single Cloud Account Detail -->
+      <template v-else-if="selectedAccount">
+        <div class="detail-head card row">
+          <span class="ptag" :style="{ borderColor: PROVIDER_META[selectedAccount.provider].color, color: PROVIDER_META[selectedAccount.provider].color }">
+            {{ PROVIDER_META[selectedAccount.provider].name }}
+          </span>
+          <b>{{ selectedAccount.name }}</b>
+          <span v-if="bs" class="muted mono" style="font-size: 12px">
+            账期 {{ fmtYm(bs.invoiceMonth) }} · 币种 {{ bs.currency }}
+          </span>
+          <span class="grow" />
+          <button v-if="selectedAccount.provider === 'gcp'" class="sm" @click="openProviderConsole(selectedAccount, true)">
+            🎁 内置浏览器查赠金页
+          </button>
+          <button class="sm" @click="openProviderConsole(selectedAccount)">🌐 官方账单控制台</button>
+          <button class="sm" :disabled="refreshing" @click="refreshOne(selectedAccount)">⟳ 刷新</button>
+          <button class="sm primary" @click="openEditDialog(selectedAccount)">⚙ 账户与预算设置</button>
+        </div>
+
+        <template v-if="bs">
+          <div v-for="(w, i) in bs.warnings" :key="i" class="warn-strip card">
+            <span>ℹ️ {{ w }}</span>
+            <button
+              v-if="selectedAccount.provider === 'gcp' && extractUrl(w)"
+              class="sm"
+              @click="openGcpConsoleTab(extractUrl(w)!, '启用 GCP API')"
+            >
+              🌐 内置浏览器打开
+            </button>
+          </div>
+
+          <!-- 4 KPI Cards -->
+          <div class="kpi-grid">
+            <div class="kpi card highlight">
+              <div class="kl">🎁 剩余可用赠金 / 代金券</div>
+              <div class="kv mono" style="color: var(--green)">{{ money(bs.totalCreditRemaining, bs.currency) }}</div>
+              <div class="ks muted">
+                <template v-if="bs.cashBalance != null">账户现金余额: <b style="color: var(--cyan)">{{ money(bs.cashBalance, bs.currency) }}</b></template>
+                <template v-else-if="bs.estimatedRunwayDays != null">按近 7 天日均预计可用 <b>{{ bs.estimatedRunwayDays }} 天</b></template>
+                <template v-else>总登记 {{ money(bs.totalCreditGranted, bs.currency) }} · 已用 {{ money(bs.totalCreditUsed, bs.currency) }}</template>
+              </div>
+            </div>
+
+            <div class="kpi card">
+              <div class="kl">📊 {{ fmtYm(bs.invoiceMonth) }} 原始消费</div>
+              <div class="kv mono" style="color: #60a5fa">{{ money(bs.monthGrossCost, bs.currency) }}</div>
+              <div class="ks muted">上月消费 {{ money(bs.prevMonthGrossCost, bs.currency) }}</div>
+            </div>
+
+            <div class="kpi card">
+              <div class="kl">💸 本月实际净应付</div>
+              <div class="kv mono" :style="{ color: bs.monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--text)' }">
+                {{ money(bs.monthNetCost, bs.currency) }}
+              </div>
+              <div class="ks muted">本月赠金/优惠抵扣 -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts, bs.currency) }}</div>
+            </div>
+
+            <div class="kpi card">
+              <div class="kl">🎯 月度预算状态</div>
+              <template v-if="bs.budgetStatus">
+                <div
+                  class="kv mono"
+                  :style="{
+                    color:
+                      bs.budgetStatus.level === 'over'
+                        ? 'var(--red)'
+                        : bs.budgetStatus.level === 'warn'
+                          ? 'var(--yellow)'
+                          : 'var(--green)'
+                  }"
+                >
+                  {{ bs.budgetStatus.pct }}%
+                </div>
+                <div class="bar-track" style="margin: 6px 0">
+                  <div class="bar-fill" :class="bs.budgetStatus.level" :style="{ width: Math.min(100, bs.budgetStatus.pct) + '%' }" />
+                </div>
+                <div class="ks muted">预算 {{ money(bs.budgetStatus.budget, bs.currency) }}</div>
+              </template>
+              <template v-else>
+                <div class="kv muted">—</div>
+                <div class="ks muted">未设置预算阈值</div>
               </template>
             </div>
-          </template>
-          <div v-else class="ks muted">
-            当前账户无可用赠金 ·
-            <a style="color: var(--blue); cursor: pointer" @click="openConsoleCredits">打开 GCP 赠金页核实/同步 →</a>
-          </div>
-        </div>
-
-        <!-- Card 2: Current Month Net Payable -->
-        <div class="kpi card">
-          <div class="kl">
-            <span>🧾 {{ fmtYm(bs.invoiceMonth) }} 实际应付净额</span>
-            <span v-if="bs.tableEmpty" class="badge" style="color: var(--yellow)">⏳ 等待首批导出数据</span>
-            <span
-              v-else
-              class="badge"
-              :style="{ color: bs.monthNetCost <= 0.01 ? 'var(--green)' : 'var(--yellow)' }"
-            >
-              {{
-                bs.monthNetCost <= 0.01
-                  ? bs.monthPromoDeduction > 0
-                    ? '已被赠金全额抵扣'
-                    : '暂无应付费用'
-                  : '产生自付账单'
-              }}
-            </span>
-          </div>
-          <div class="kv-big" :style="{ color: bs.monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--text)' }">
-            {{ money(bs.monthNetCost) }}
-          </div>
-          <div class="ks muted">
-            原始消费 {{ money(bs.monthGrossCost) }} − 抵扣 {{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts) }}
-          </div>
-          <div class="ks dim">上月实际净额：{{ money(bs.prevMonthNetCost) }}（上月原始：{{ money(bs.prevMonthGrossCost) }}）</div>
-        </div>
-
-        <!-- Card 3: Current Month Gross Spend & Burn Rate -->
-        <div class="kpi card">
-          <div class="kl">
-            <span>📊 {{ fmtYm(bs.invoiceMonth) }} 原始云资源消耗</span>
-          </div>
-          <div class="kv-big" style="color: #60a5fa">{{ money(bs.monthGrossCost) }}</div>
-          <div class="ks muted">
-            近 7 天日均消耗：<b style="color: var(--text)">{{ money(bs.dailyBurnRate7d) }} / 天</b>
-          </div>
-          <div class="ks dim">
-            按当前速率折算月度消耗：约 {{ money(bs.dailyBurnRate7d * 30) }} / 月
-          </div>
-        </div>
-
-        <!-- Card 4: Credits Applied This Month -->
-        <div class="kpi card">
-          <div class="kl">
-            <span>🛡️ 本月赠金与折扣抵扣</span>
-          </div>
-          <div class="kv-big" style="color: var(--cyan)">
-            -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts) }}
-          </div>
-          <div class="ks muted">
-            赠金抵扣 (<span class="mono">PROMOTION</span>)：<b style="color: var(--green)">-{{ money(bs.monthPromoDeduction) }}</b>
-          </div>
-          <div class="ks dim">免费层级 / 持续使用折扣：-{{ money(bs.monthOtherDiscounts) }}</div>
-        </div>
-      </div>
-
-      <!-- Row 2: 30-day Trend Chart + Credit Grants Breakdown -->
-      <div class="mid-grid">
-        <div class="card panel-box">
-          <div class="section-title">📈 近 30 天每日消费与赠金抵扣趋势</div>
-          <div ref="chartEl" class="trend-chart" />
-        </div>
-
-        <div class="card panel-box">
-          <div class="section-title">
-            <span>🎁 赠金池明细 & 自动识别抵扣</span>
-            <span class="grow" />
-            <button class="ghost sm" @click="showConfig = true">校准额度</button>
           </div>
 
-          <div v-if="bs.grantsBreakdown.length" class="grants-list">
-            <div v-for="g in bs.grantsBreakdown" :key="g.id" class="grant-item">
-              <div class="row">
-                <b class="grow ellipsis">{{ g.name }}</b>
-                <span style="color: var(--green); font-weight: 600">{{ money(g.remaining) }}</span>
+          <!-- Daily Trend Chart (when provider supplies daily granularity) -->
+          <div v-if="bs.dailyTrend.length" class="card panel">
+            <div class="ph">
+              <b>近 30 天每日消费趋势</b>
+              <span class="dim">单位: {{ bs.currency }}</span>
+            </div>
+            <div ref="chartEl" style="height: 240px; width: 100%" />
+          </div>
+
+          <div class="grid2">
+            <!-- Service Breakdown -->
+            <div class="card panel">
+              <div class="ph">
+                <b>按云服务 / 产品拆分</b>
+                <span class="dim">{{ bs.byService.length }} 项</span>
               </div>
-              <div class="bar" style="margin: 6px 0">
-                <i
-                  :style="{
-                    width: (g.total > 0 ? Math.min(100, (g.remaining / g.total) * 100) : 0) + '%',
-                    background: 'var(--green)'
-                  }"
-                />
+              <table v-if="bs.byService.length" class="tbl">
+                <thead>
+                  <tr><th>服务/产品</th><th class="r">原始消费</th><th class="r">抵扣/优惠</th><th class="r">净应付</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="s in bs.byService" :key="s.service">
+                    <td class="ellipsis">{{ s.service }}</td>
+                    <td class="r mono">{{ money(s.gross, bs.currency) }}</td>
+                    <td class="r mono" style="color: var(--green)">-{{ money(s.credits, bs.currency) }}</td>
+                    <td class="r mono">{{ money(s.net, bs.currency) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div v-else class="dim" style="padding: 16px 0">本月暂无服务消费明细。</div>
+            </div>
+
+            <!-- Grants / Coupons Breakdown -->
+            <div class="card panel">
+              <div class="ph">
+                <b>赠金 / 代金券明细</b>
+                <span class="dim">{{ bs.grantsBreakdown.length }} 项</span>
               </div>
-              <div class="row muted" style="font-size: 11.5px">
-                <span class="grow">已抵扣 {{ money(g.used) }} / 总额 {{ money(g.total) }}</span>
-                <span v-if="g.expiresAt">到期 {{ g.expiresAt }}</span>
-              </div>
+              <table v-if="bs.grantsBreakdown.length" class="tbl">
+                <thead>
+                  <tr><th>名称</th><th class="r">总额</th><th class="r">已用</th><th class="r">剩余</th><th>到期日</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="g in bs.grantsBreakdown" :key="g.id">
+                    <td class="ellipsis">{{ g.name }}</td>
+                    <td class="r mono">{{ money(g.total, bs.currency) }}</td>
+                    <td class="r mono">{{ money(g.used, bs.currency) }}</td>
+                    <td class="r mono" :style="{ color: g.remaining > 0 ? 'var(--green)' : 'var(--dim)' }">{{ money(g.remaining, bs.currency) }}</td>
+                    <td class="mono muted">{{ g.expiresAt || '—' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div v-else class="dim" style="padding: 16px 0">当前无有效赠金或代金券记录。</div>
             </div>
           </div>
-          <div v-else class="dim" style="padding: 14px; background: #0b1222; border-radius: 10px; font-size: 12.5px; line-height: 1.6">
-            当前账户没有配置有效赠金（余额 {{ money(0) }}）。<br />
-            想从 Google 官方页面核实？点击右上角 <b>「🎁 内置浏览器查赠金页」</b>，打开页面后点顶部工具栏 <b>「📥 同步此页赠金余额」</b> 即可自动读取。
-          </div>
-
-          <div v-if="bs.discoveredCredits.length" style="margin-top: 14px">
-            <div class="dim" style="font-size: 11.5px; margin-bottom: 6px">BigQuery 账单表中识别到的抵扣项：</div>
-            <table class="tbl">
-              <thead>
-                <tr>
-                  <th>抵扣名称</th>
-                  <th>本月</th>
-                  <th>累计</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="c in bs.discoveredCredits" :key="c.type + c.name">
-                  <td>
-                    <div>{{ c.name }}</div>
-                    <div class="dim mono" style="font-size: 10.5px">{{ c.type }}</div>
-                  </td>
-                  <td style="color: var(--green)">-{{ money(c.monthApplied) }}</td>
-                  <td class="muted">-{{ money(c.allTimeApplied) }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+        </template>
+        <div v-else class="empty card">
+          <p class="muted">该账户暂无账单数据，请点击右上角「⟳ 刷新」或「⚙ 账户与预算设置」。</p>
         </div>
-      </div>
-
-      <!-- Row 3: Services / Projects + Top SKUs (Egress & Compute visibility) -->
-      <div class="bot-grid">
-        <div class="card panel-box">
-          <div class="section-title">🧩 本月按云服务与项目构成</div>
-          <div v-if="bs.byService.length" class="svc-bars">
-            <div v-for="s in bs.byService" :key="s.service" class="svc-bar-item">
-              <div class="row" style="font-size: 12.5px; margin-bottom: 4px">
-                <b class="grow ellipsis">{{ s.service }}</b>
-                <span>{{ money(s.gross) }}</span>
-                <span class="dim" style="font-size: 11.5px">（净 {{ money(s.net) }}）</span>
-              </div>
-              <div class="bar">
-                <i
-                  :style="{
-                    width: (bs.monthGrossCost > 0 ? Math.min(100, (s.gross / bs.monthGrossCost) * 100) : 0) + '%',
-                    background: '#3b82f6'
-                  }"
-                />
-              </div>
-            </div>
-          </div>
-          <div v-else class="dim" style="font-size: 12.5px">本月暂无服务消费记录</div>
-
-          <template v-if="bs.byProject.length">
-            <div class="section-title" style="margin-top: 18px">📁 按 GCP 项目汇总</div>
-            <table class="tbl">
-              <thead>
-                <tr>
-                  <th>项目</th>
-                  <th>原始消费</th>
-                  <th>抵扣</th>
-                  <th>实际净额</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="p in bs.byProject" :key="p.project">
-                  <td class="mono">{{ p.project }}</td>
-                  <td>{{ money(p.gross) }}</td>
-                  <td style="color: var(--green)">-{{ money(p.credits) }}</td>
-                  <td><b>{{ money(p.net) }}</b></td>
-                </tr>
-              </tbody>
-            </table>
-          </template>
-        </div>
-
-        <div class="card panel-box">
-          <div class="section-title">🔍 本月高消费计费项 Top 15（实例 / 磁盘 / 出站流量 SKU）</div>
-          <div style="overflow: auto">
-            <table class="tbl">
-              <thead>
-                <tr>
-                  <th>计费项 (SKU)</th>
-                  <th>服务</th>
-                  <th>用量</th>
-                  <th>原始费用</th>
-                  <th>净额</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="(k, idx) in bs.topSkus" :key="idx">
-                  <td>
-                    <span :style="{ color: /egress|network/i.test(k.sku) ? '#38bdf8' : 'var(--text)' }">
-                      {{ k.sku }}
-                    </span>
-                  </td>
-                  <td class="muted">{{ k.service }}</td>
-                  <td class="mono muted">
-                    {{ k.usageAmount ? k.usageAmount.toFixed(1) + ' ' + k.usageUnit : '—' }}
-                  </td>
-                  <td><b>{{ money(k.gross) }}</b></td>
-                  <td :style="{ color: k.net > 0.01 ? 'var(--yellow)' : 'var(--muted)' }">{{ money(k.net) }}</td>
-                </tr>
-                <tr v-if="!bs.topSkus.length">
-                  <td colspan="5" class="dim" style="text-align: center; padding: 20px">本月暂无计费明细</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
+      </template>
     </template>
 
-    <BillingConfigDialog v-if="showConfig" @close="showConfig = false" />
+    <CloudBillingDialog
+      v-if="showDialog"
+      :account="editingAccount"
+      @close="showDialog = false"
+      @saved="(id) => (activeView = id)"
+      @deleted="() => (activeView = 'all')"
+    />
   </div>
 </template>
 
 <style scoped>
-.billing-page { padding: 18px 24px 40px; max-width: 1800px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-.top-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.top-bar h1 { margin: 0; font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-.top-bar .sub { font-size: 12px; margin-top: 3px; }
-.badge.demo { font-size: 11px; color: var(--purple); border-color: #4c2a7a; }
-
-.warn-strip { padding: 10px 14px; border-color: #1e3a5f; background: #0c172c; font-size: 12.5px; color: #93c5fd; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-
-.empty { padding: 54px 28px; text-align: center; max-width: 680px; margin: 48px auto; }
-.empty .big { font-size: 46px; }
-.empty h2 { margin: 12px 0 8px; font-weight: 600; }
-.empty p { line-height: 1.7; margin: 0 0 22px; }
-
-.kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
-.kpi { padding: 14px 16px; display: flex; flex-direction: column; gap: 7px; }
-.kpi.highlight { border-color: #1e4238; background: linear-gradient(180deg, #0d211f 0%, var(--panel) 75%); }
-.kl { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; color: var(--muted); gap: 6px; }
-.kv-big { font-size: 26px; font-weight: 700; letter-spacing: 0.3px; }
+.billing { padding: 18px 24px 36px; max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.bar-top { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.bar-top h2 { margin: 0; font-size: 19px; display: flex; align-items: center; gap: 8px; }
+.bar-top .sub { font-size: 12.5px; margin-top: 2px; }
+.alerts-stack { display: flex; flex-direction: column; gap: 8px; }
+.alert-banner { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+.alert-banner.critical { background: #3b1219; border-color: #ef4444; }
+.alert-banner.warn { background: #33240d; border-color: #f59e0b; }
+.alert-ico { font-size: 18px; }
+.acct-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.atab { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); font-size: 13px; }
+.atab.on { border-color: var(--blue); background: #1e3a5f55; color: #fff; }
+.pdot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.alert-dot { width: 7px; height: 7px; border-radius: 50%; }
+.alert-dot.red { background: var(--red); }
+.alert-dot.yellow { background: var(--yellow); }
+.cur-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
+.cur-card { padding: 14px 16px; background: linear-gradient(135deg, #111c34, #0f172a); }
+.cur-badge { padding: 2px 8px; border-radius: 6px; background: #1e3a5f; color: #7dd3fc; font-size: 12px; font-weight: 700; }
+.badge.over { background: #7f1d1d; color: #fecaca; }
+.cur-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.cur-kpis > div { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.cur-kpis b { font-size: 15px; font-family: var(--mono); }
+.acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+.acct-card { padding: 14px 16px; display: flex; flex-direction: column; }
+.ptag { padding: 1px 7px; border: 1px solid; border-radius: 6px; font-size: 11px; font-weight: 600; flex: none; }
+.acct-nums { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+.acct-nums > div { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.acct-nums b { font-size: 15px; }
+.budget-box { margin-top: 12px; }
+.bar-track { height: 7px; border-radius: 99px; background: #1e293b; overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 99px; transition: width 0.3s; }
+.bar-fill.ok { background: var(--green); }
+.bar-fill.warn { background: var(--yellow); }
+.bar-fill.over { background: var(--red); }
+.detail-head { padding: 10px 14px; }
+.warn-strip { padding: 10px 14px; background: #17255466; border-color: #1d4ed8; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
+.kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.kpi { padding: 14px 16px; }
+.kpi.highlight { border-color: #22c55e55; }
+.kl { font-size: 12.5px; color: var(--muted); }
+.kv { font-size: 24px; font-weight: 700; margin: 6px 0 4px; }
 .ks { font-size: 12px; }
-
-.mid-grid { display: grid; grid-template-columns: 1.8fr 1.2fr; gap: 14px; }
-.bot-grid { display: grid; grid-template-columns: 1fr 1.5fr; gap: 14px; }
-.panel-box { padding: 16px 18px; display: flex; flex-direction: column; }
-.trend-chart { width: 100%; height: 250px; }
-
-.grants-list { display: grid; gap: 10px; }
-.grant-item { padding: 10px 12px; background: #0b1222; border: 1px solid var(--border); border-radius: 10px; }
-.svc-bars { display: grid; gap: 10px; }
-
-@media (max-width: 1200px) {
-  .kpi-grid { grid-template-columns: repeat(2, 1fr); }
-  .mid-grid, .bot-grid { grid-template-columns: 1fr; }
-}
+.panel { padding: 14px 16px; }
+.ph { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 13.5px; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.tbl th, .tbl td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+.tbl th { color: var(--muted); font-weight: 500; }
+.tbl .r { text-align: right; }
+.empty { text-align: center; padding: 48px 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.empty .big { font-size: 46px; }
+.empty p { max-width: 620px; line-height: 1.65; }
+.spin { display: inline-block; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
 </style>

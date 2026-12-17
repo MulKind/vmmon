@@ -45,10 +45,10 @@ function middleClose(e: MouseEvent, id: string): void {
         >
           <span class="ti">💳</span>
           <span class="ellipsis">
-            账单与赠金
-            <template v-if="state.billingSummary">
-              · {{ state.billingSummary.currency === 'USD' ? '$' : state.billingSummary.currency + ' ' }}{{ state.billingSummary.totalCreditRemaining.toFixed(0) }}
-            </template>
+            多云账单
+            <template v-if="state.budgetAlerts.some((a) => a.level === 'critical')"> · 🚨超支</template>
+            <template v-else-if="state.budgetAlerts.length"> · ⚠️预警</template>
+            <template v-else-if="state.cloudBillingAccounts.length"> · {{ state.cloudBillingAccounts.length }}云</template>
           </span>
         </div>
         <div
