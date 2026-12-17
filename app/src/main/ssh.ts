@@ -45,7 +45,11 @@ export function proxySocket(proxy: ProxySettings, host: string, port: number, ti
       resolve(sock)
     }
 
+    const MAX_PROXY_HANDSHAKE_BYTES = 64 * 1024
     const onData = (chunk: Buffer): void => {
+      if (buf.length + chunk.length > MAX_PROXY_HANDSHAKE_BYTES) {
+        return fail(new Error('代理握手响应超出 64KB 安全上限'))
+      }
       buf = Buffer.concat([buf, chunk])
       if (proxy.type === 'http') {
         const idx = buf.indexOf('\r\n\r\n')
@@ -107,6 +111,8 @@ export interface Tunnel {
   remoteHost: string
   remotePort: number
   server: net.Server
+  sockets: Set<net.Socket>
+  onClose?: (localPort: number) => void
 }
 
 /** One SSH connection to a VM, with exec/sftp/port-forward helpers. Emits 'close'. */
@@ -200,7 +206,15 @@ export class SshSession extends EventEmitter {
       })
       this.client.once('error', onErr)
       if (vm.authType === 'password') {
-        this.client.on('keyboard-interactive', (_n, _i, _l, prompts, finish) => finish(prompts.map(() => vm.password || '')))
+        let passwordSent = false
+        this.client.on('keyboard-interactive', (_n, _i, _l, prompts, finish) => {
+          if (passwordSent || !prompts.length || !prompts.some((p) => p.echo === false)) {
+            finish([])
+            return
+          }
+          passwordSent = true
+          finish(prompts.map((p) => (p.echo === false ? vm.password || '' : '')))
+        })
       }
       this.client.connect(cfg)
     })
@@ -285,12 +299,24 @@ export class SshSession extends EventEmitter {
    * Listen on 127.0.0.1:<localPort> and forward every connection to remoteHost:remotePort as seen from the VM.
    * If preferredPort is busy a random free port is used.
    */
-  async openTunnel(key: string, remoteHost: string, remotePort: number, preferredPort?: number): Promise<Tunnel> {
+  async openTunnel(
+    key: string,
+    remoteHost: string,
+    remotePort: number,
+    preferredPort?: number,
+    onClose?: (localPort: number) => void
+  ): Promise<Tunnel> {
     const existing = this.tunnels.get(key)
-    if (existing && existing.remotePort === remotePort && existing.remoteHost === remoteHost) return existing
+    if (existing && existing.remotePort === remotePort && existing.remoteHost === remoteHost) {
+      if (onClose) existing.onClose = onClose
+      return existing
+    }
     if (existing) this.closeTunnel(key)
 
+    const sockets = new Set<net.Socket>()
     const server = net.createServer((local) => {
+      sockets.add(local)
+      local.on('close', () => sockets.delete(local))
       local.setNoDelay(true)
       this.client.forwardOut('127.0.0.1', local.remotePort || 0, remoteHost, remotePort, (err, remote) => {
         if (err) {
@@ -324,7 +350,7 @@ export class SshSession extends EventEmitter {
     } catch {
       localPort = await listen(0)
     }
-    const t: Tunnel = { key, localPort, remoteHost, remotePort, server }
+    const t: Tunnel = { key, localPort, remoteHost, remotePort, server, sockets, onClose }
     this.tunnels.set(key, t)
     return t
   }
@@ -332,8 +358,21 @@ export class SshSession extends EventEmitter {
   closeTunnel(key: string): void {
     const t = this.tunnels.get(key)
     if (t) {
-      t.server.close()
       this.tunnels.delete(key)
+      for (const s of [...t.sockets]) {
+        try {
+          s.destroy()
+        } catch {
+          /* ignore */
+        }
+      }
+      t.sockets.clear()
+      try {
+        t.server.close()
+      } catch {
+        /* ignore */
+      }
+      t.onClose?.(t.localPort)
     }
   }
 

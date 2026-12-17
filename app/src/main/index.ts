@@ -20,13 +20,14 @@ import { utils as sshUtils } from 'ssh2'
 import { redactBilling, redactVm, store } from './store'
 import { buildSafeKeyFilename, isSafeHttpUrl } from './coreLogic'
 import { manager } from './manager'
-import { billingManager } from './gcpBilling'
+import { billingManager, parseServiceAccount } from './gcpBilling'
 import { terminalManager } from './terminal'
 import type {
   AppSnapshot,
   CreditGrant,
   GcpBillingConfig,
   GeneratedKey,
+  PickedServiceAccountInfo,
   ServiceOverride,
   Settings,
   TermOpenOptions,
@@ -228,7 +229,7 @@ function createWindow(): void {
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
+      sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true
@@ -275,6 +276,16 @@ function createWindow(): void {
 // ---------- embedded browser (webview) hardening & proxy ----------
 
 const proxiedSessions = new WeakSet<Electron.Session>()
+const permissionHardenedSessions = new WeakSet<Electron.Session>()
+
+function hardenSessionPermissions(ses: Electron.Session): void {
+  if (permissionHardenedSessions.has(ses)) return
+  permissionHardenedSessions.add(ses)
+  ses.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false)
+  })
+  ses.setPermissionCheckHandler(() => false)
+}
 
 function proxyConfig(s: Settings): Electron.ProxyConfig {
   const p = s.proxy
@@ -288,6 +299,7 @@ function proxyConfig(s: Settings): Electron.ProxyConfig {
 }
 
 async function applyProxy(ses: Electron.Session, force = false): Promise<void> {
+  hardenSessionPermissions(ses)
   if (proxiedSessions.has(ses) && !force) return
   proxiedSessions.add(ses)
   await ses.setProxy(proxyConfig(store.settings))
@@ -340,6 +352,9 @@ app.on('certificate-error', (event, _wc, url, _err, _cert, callback) => {
 
 // ---------- IPC ----------
 
+const STAGED_SA_PREFIX = '__STAGED_SA__:'
+const stagedServiceAccounts = new Map<string, string>()
+
 function registerIpc(): void {
   ipcMain.handle('app:snapshot', (): AppSnapshot => ({
     vms: store.redactedVms,
@@ -348,11 +363,23 @@ function registerIpc(): void {
     infos: manager.infos(),
     services: manager.servicesAll(),
     billingConfig: store.redactedBilling,
-    billingSummary: store.billingSummary
+    billingSummary: store.billingSummary,
+    configWarnings: [...store.configWarnings]
   }))
 
   ipcMain.handle('billing:save', async (_e, cfg: GcpBillingConfig) => {
-    const res = await billingManager.saveConfig(cfg)
+    const incoming: GcpBillingConfig = { ...cfg }
+    let consumedToken: string | null = null
+    if (incoming.serviceAccountJson?.startsWith(STAGED_SA_PREFIX)) {
+      consumedToken = incoming.serviceAccountJson
+      const realJson = stagedServiceAccounts.get(consumedToken)
+      if (!realJson) {
+        throw new Error('已选择的服务账号临时句柄已过期，请重新点击「选择 JSON 文件…」')
+      }
+      incoming.serviceAccountJson = realJson
+    }
+    const res = await billingManager.saveConfig(incoming)
+    if (consumedToken) stagedServiceAccounts.delete(consumedToken)
     updateTrayMenu()
     return { config: redactBilling(res.config), summary: res.summary }
   })
@@ -369,7 +396,7 @@ function registerIpc(): void {
     return { config: redactBilling(res.config), summary: res.summary }
   })
 
-  ipcMain.handle('dialog:pickJson', async () => {
+  ipcMain.handle('dialog:pickJson', async (): Promise<PickedServiceAccountInfo | null> => {
     const r = await dialog.showOpenDialog(win!, {
       title: '选择 GCP 服务账号密钥 JSON 文件',
       filters: [{ name: 'JSON Key', extensions: ['json'] }],
@@ -377,7 +404,19 @@ function registerIpc(): void {
     })
     if (r.canceled || !r.filePaths[0]) return null
     const content = readFileSync(r.filePaths[0], 'utf8')
-    return { path: r.filePaths[0], content }
+    const sa = parseServiceAccount(content)
+    const stagedToken = STAGED_SA_PREFIX + randomUUID()
+    stagedServiceAccounts.set(stagedToken, content)
+    if (stagedServiceAccounts.size > 5) {
+      const oldest = stagedServiceAccounts.keys().next().value
+      if (oldest) stagedServiceAccounts.delete(oldest)
+    }
+    return {
+      path: r.filePaths[0],
+      stagedToken,
+      clientEmail: sa.client_email,
+      projectId: sa.project_id
+    }
   })
 
   ipcMain.handle('vm:save', (_e, vm: VmConfig) => {
@@ -426,13 +465,15 @@ function registerIpc(): void {
     const old = store.settings
     store.setSettings(s)
     for (const p of knownPartitions) await applyProxy(session.fromPartition(p), true)
-    if (
-      JSON.stringify(old.proxy) !== JSON.stringify(s.proxy) ||
-      old.allowDirectFallback !== s.allowDirectFallback ||
-      old.metricsIntervalMs !== s.metricsIntervalMs ||
-      old.servicesIntervalMs !== s.servicesIntervalMs
-    )
+    const networkChanged =
+      JSON.stringify(old.proxy) !== JSON.stringify(s.proxy) || old.allowDirectFallback !== s.allowDirectFallback
+    const intervalsChanged =
+      old.metricsIntervalMs !== s.metricsIntervalMs || old.servicesIntervalMs !== s.servicesIntervalMs
+    if (networkChanged) {
       manager.restartAll()
+    } else if (intervalsChanged) {
+      manager.rescheduleAllPolling()
+    }
     return s
   })
 
@@ -518,6 +559,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     Menu.setApplicationMenu(null)
+    hardenSessionPermissions(session.defaultSession)
     store.load()
     registerIpc()
     createWindow()

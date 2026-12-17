@@ -2552,7 +2552,7 @@ class AgentState:
                 c_health = (
                     svc["container"]["health"] if svc.get("container") else None
                 )
-                exit_code = svc.pop("_exit_code", None)
+                exit_code = svc.get("_exit_code")
                 svc["health"] = classify_health(
                     svc["status"],
                     check=chk,
@@ -3148,6 +3148,7 @@ class AgentState:
                     svc["status"],
                     check=chk,
                     container_health=c_health,
+                    exit_code=svc.get("_exit_code"),
                 )
 
     # -----------------------------------------------------------------
@@ -3325,14 +3326,30 @@ def load_or_create_config(config_path: str) -> Dict[str, Any]:
         needs_write = True
 
     if needs_write:
-        parent = os.path.dirname(os.path.abspath(config_path))
+        abs_cfg = os.path.abspath(config_path)
+        parent = os.path.dirname(abs_cfg)
         if parent and not os.path.exists(parent):
-            os.makedirs(parent, exist_ok=True)
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp_path = "{}.tmp.{}".format(abs_cfg, os.getpid())
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.chmod(config_path, 0o600)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp_path, abs_cfg)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(abs_cfg, 0o600)
         except OSError:
             pass
 
@@ -3378,7 +3395,13 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         provided_token = auth_header[7:].strip()
         if not expected_token or not provided_token:
             return False
-        return hmac.compare_digest(provided_token, expected_token)
+        try:
+            return hmac.compare_digest(
+                provided_token.encode("utf-8", "surrogatepass"),
+                expected_token.encode("utf-8", "surrogatepass"),
+            )
+        except Exception:
+            return False
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)

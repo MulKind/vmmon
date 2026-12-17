@@ -198,22 +198,47 @@ export function demoTop(): TopProc[] {
 let demoServer: http.Server | null = null
 let demoPort = 0
 
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function safeDecodeSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg)
+  } catch {
+    return seg
+  }
+}
+
 export async function ensureDemoServer(): Promise<number> {
   if (demoServer) return demoPort
   demoServer = http.createServer((req, res) => {
-    const parts = decodeURIComponent(req.url || '/').split('/').filter(Boolean)
-    const title = parts[1] || 'Demo'
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end(`<!doctype html><html><head><title>${title} (Demo)</title><style>
+    try {
+      const rawUrl = req.url || '/'
+      const pathname = rawUrl.split('?')[0] || '/'
+      const parts = pathname.split('/').filter(Boolean).map(safeDecodeSegment)
+      const safeTitle = escapeHtml(parts[1] || 'Demo')
+      const safeUrl = escapeHtml(rawUrl)
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><html><head><title>${safeTitle} (Demo)</title><style>
       body{margin:0;font-family:system-ui,'Microsoft YaHei';background:linear-gradient(135deg,#1e293b,#0f172a);color:#e2e8f0;display:flex;align-items:center;justify-content:center;height:100vh}
       .c{background:#1e293bcc;border:1px solid #334155;border-radius:16px;padding:40px 56px;text-align:center;box-shadow:0 20px 60px #0008}
       h1{margin:0 0 8px;font-size:32px} p{color:#94a3b8} code{background:#0f172a;padding:2px 8px;border-radius:6px;color:#38bdf8}
       input{display:block;margin:10px auto;padding:10px 14px;width:240px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff}
       button{margin-top:10px;padding:10px 36px;border-radius:8px;border:0;background:#3b82f6;color:#fff;font-size:15px;cursor:pointer}
-    </style></head><body><div class="c"><h1>${title}</h1><p>这是演示模式下的模拟服务后台</p>
-    <p>真实环境中，这里会通过 SSH 隧道打开 VM 上的 <code>${title}</code> 管理界面</p>
+    </style></head><body><div class="c"><h1>${safeTitle}</h1><p>这是演示模式下的模拟服务后台</p>
+    <p>真实环境中，这里会通过 SSH 隧道打开 VM 上的 <code>${safeTitle}</code> 管理界面</p>
     <input placeholder="用户名"><input placeholder="密码" type="password"><button onclick="this.textContent='已登录 ✓'">登录</button>
-    <p style="font-size:12px;margin-top:24px">URL: <code>${req.url}</code></p></div></body></html>`)
+    <p style="font-size:12px;margin-top:24px">URL: <code>${safeUrl}</code></p></div></body></html>`)
+    } catch {
+      if (!res.headersSent) res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Bad Request')
+    }
   })
   await new Promise<void>((r) => demoServer!.listen(0, '127.0.0.1', () => r()))
   demoPort = (demoServer.address() as { port: number }).port

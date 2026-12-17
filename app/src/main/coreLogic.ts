@@ -31,6 +31,85 @@ export function isSafeHttpUrl(url: string): boolean {
   }
 }
 
+export function isLocalTunnelUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]'
+  } catch {
+    return false
+  }
+}
+
+const ALLOWED_GCP_CONSOLE_HOSTS = new Set(['console.cloud.google.com', 'console.developers.google.com'])
+
+export function isAllowedGcpConsoleUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    return u.protocol === 'https:' && ALLOWED_GCP_CONSOLE_HOSTS.has(u.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+export function extractAllowedGcpConsoleUrl(text: string): string | null {
+  const matches = text.match(/https:\/\/[^\s）)"'<>]+/g)
+  if (!matches) return null
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, '')
+    if (isAllowedGcpConsoleUrl(cleaned)) return cleaned
+  }
+  return null
+}
+
+export function validateAllowedTokenUri(tokenUri?: string): string {
+  const raw = (tokenUri || 'https://oauth2.googleapis.com/token').trim()
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    throw new Error('服务账号 token_uri 不是合法的 URL')
+  }
+  if (
+    u.protocol !== 'https:' ||
+    (u.hostname !== 'oauth2.googleapis.com' && u.hostname !== 'www.googleapis.com') ||
+    (u.port !== '' && u.port !== '443')
+  ) {
+    throw new Error(`拒绝不受信任的服务账号 token_uri 主机: "${u.hostname}"（仅允许 oauth2.googleapis.com）`)
+  }
+  return u.toString()
+}
+
+export function validateBqProjectId(projectId: string): string {
+  const p = projectId.trim()
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,127}$/.test(p)) {
+    throw new Error(`GCP Project ID 格式不合法: "${projectId}"`)
+  }
+  return p
+}
+
+export function validateBqIdentifier(value: string, label: string): string {
+  const v = value.trim()
+  if (!/^[a-zA-Z0-9_]{1,1024}$/.test(v)) {
+    throw new Error(`${label} 格式不合法: "${value}"（仅允许字母、数字与下划线）`)
+  }
+  return v
+}
+
+export function formatValidatedBqTableRef(projectId: string, datasetId: string, tableId: string): string {
+  const p = validateBqProjectId(projectId)
+  const d = validateBqIdentifier(datasetId, 'BigQuery Dataset 名称')
+  const t = validateBqIdentifier(tableId, 'BigQuery 表名')
+  return `\`${p}.${d}.${t}\``
+}
+
+export function stripAnsiSequences(input: string): string {
+  return input
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+}
+
 export function buildSafeKeyFilename(username: string, uuid = randomUUID()): string {
   const safeSlug = (username || 'user').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24) || 'user'
   return `vmmon_ed25519_${safeSlug}_${uuid.slice(0, 8)}`
@@ -187,6 +266,7 @@ export interface GrantBreakdownItem {
   used: number
   remaining: number
   expiresAt?: string
+  expired?: boolean
 }
 
 export function allocateCreditsWaterfall(
@@ -202,12 +282,17 @@ export function allocateCreditsWaterfall(
     .map((s) => ({ ...s, remainingPool: s.appliedAmount }))
     .sort((a, b) => a.usageDate.localeCompare(b.usageDate))
 
-  // Process grants with specific creditFilter first, then by earliest expiry date, preserving original order on ties
-  const indexed = grants.map((g, idx) => ({ g, idx }))
+  // Process grants with specific creditFilter first, active grants before expired grants, then by earliest expiry date
+  const indexed = grants.map((g, idx) => ({
+    g,
+    idx,
+    expired: Boolean(g.expiresAt && g.expiresAt < todayIso)
+  }))
   indexed.sort((a, b) => {
     const aHasFilter = Boolean(a.g.creditFilter?.trim()) ? 0 : 1
     const bHasFilter = Boolean(b.g.creditFilter?.trim()) ? 0 : 1
     if (aHasFilter !== bHasFilter) return aHasFilter - bHasFilter
+    if (a.expired !== b.expired) return a.expired ? 1 : -1
     const aExp = a.g.expiresAt || '9999-12-31'
     const bExp = b.g.expiresAt || '9999-12-31'
     if (aExp !== bExp) return aExp.localeCompare(bExp)
@@ -216,11 +301,10 @@ export function allocateCreditsWaterfall(
 
   const results = new Array<GrantBreakdownItem>(grants.length)
 
-  for (const { g, idx } of indexed) {
+  for (const { g, idx, expired } of indexed) {
     const total = Math.max(0, Number(g.totalAmount) || 0)
     const filter = (g.creditFilter || '').trim().toLowerCase()
     const baseDate = (g.baselineDate || '').trim()
-    const isExpired = Boolean(g.expiresAt && g.expiresAt < todayIso)
 
     let used = 0
     let capacity = total
@@ -238,17 +322,34 @@ export function allocateCreditsWaterfall(
       capacity -= take
     }
 
+    const actualUsed = Number(Math.min(total, used).toFixed(6))
     results[idx] = {
       id: g.id,
       name: g.name || '赠金',
       total,
-      used: isExpired ? total : Number(used.toFixed(6)),
-      remaining: isExpired ? 0 : Number(Math.max(0, total - used).toFixed(6)),
-      expiresAt: g.expiresAt || undefined
+      used: actualUsed,
+      remaining: expired ? 0 : Number(Math.max(0, total - actualUsed).toFixed(6)),
+      expiresAt: g.expiresAt || undefined,
+      expired
     }
   }
 
   return results
+}
+
+export function summarizeCreditGrants(
+  grantsBreakdown: GrantBreakdownItem[],
+  promoSlices: PromoUsageSlice[]
+): { totalCreditGranted: number; totalCreditUsed: number; totalCreditRemaining: number } {
+  const totalCreditGranted = Number(grantsBreakdown.reduce((s, g) => s + g.total, 0).toFixed(6))
+  const totalCreditUsed =
+    grantsBreakdown.length > 0
+      ? Number(grantsBreakdown.reduce((s, g) => s + Math.min(g.total, g.used), 0).toFixed(6))
+      : Number(promoSlices.reduce((s, r) => s + r.appliedAmount, 0).toFixed(6))
+  const totalCreditRemaining = Number(
+    grantsBreakdown.reduce((s, g) => s + Math.max(0, g.remaining), 0).toFixed(6)
+  )
+  return { totalCreditGranted, totalCreditUsed, totalCreditRemaining }
 }
 
 // ---------- Interactive SSH Terminal Helpers ----------

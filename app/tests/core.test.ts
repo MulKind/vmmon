@@ -6,6 +6,10 @@ import {
   buildSafeKeyFilename,
   clampTerminalSize,
   computeHostFingerprint,
+  extractAllowedGcpConsoleUrl,
+  formatValidatedBqTableRef,
+  isAllowedGcpConsoleUrl,
+  isLocalTunnelUrl,
   isSafeHttpUrl,
   isValidContainerId,
   mergeBillingSecrets,
@@ -14,7 +18,10 @@ import {
   redactVm,
   sanitizeVmHost,
   selectBillingExportTable,
+  stripAnsiSequences,
+  summarizeCreditGrants,
   TerminalFlowController,
+  validateAllowedTokenUri,
   verifyOrPinHostKey
 } from '../src/main/coreLogic.ts'
 import type { GcpBillingConfig, VmConfig } from '../src/shared/types.ts'
@@ -161,26 +168,82 @@ describe('Strict billing export table matching & waterfall credit allocation', (
     )
   })
 
-  it('allocates promo credits in waterfall order without double-counting and zeroes expired grants', () => {
+  it('allocates promo credits in waterfall order without double-counting and preserves real used amount on expired grants', () => {
+    const slices = [
+      { creditName: 'Free Trial', usageDate: '2024-06-10', appliedAmount: 15 },
+      { creditName: 'Free Trial', usageDate: '2026-11-10', appliedAmount: 80 },
+      { creditName: 'Free Trial', usageDate: '2026-11-15', appliedAmount: 40 }
+    ]
     const breakdown = allocateCreditsWaterfall(
       [
-        { id: 'g1', name: 'Grant 1', totalAmount: 100, expiresAt: '2027-01-01' },
-        { id: 'g2', name: 'Grant 2', totalAmount: 150, expiresAt: '2027-06-01' },
-        { id: 'g3', name: 'Expired Grant', totalAmount: 50, expiresAt: '2025-01-01' }
+        { id: 'g1', name: 'Grant 1', totalAmount: 100, baselineDate: '2026-11-01', expiresAt: '2027-01-01' },
+        { id: 'g2', name: 'Grant 2', totalAmount: 150, baselineDate: '2026-11-01', expiresAt: '2027-06-01' },
+        { id: 'g3', name: 'Expired Grant', totalAmount: 300, expiresAt: '2025-01-01' }
       ],
-      [
-        // Expired grant consumes nothing available? Wait: g3 expired 2025-01-01, let's check g1 + g2 with $120 usage in 2026-11
-        { creditName: 'Free Trial', usageDate: '2026-11-10', appliedAmount: 80 },
-        { creditName: 'Free Trial', usageDate: '2026-11-15', appliedAmount: 40 }
-      ],
+      slices,
       '2026-11-25'
     )
 
+    // Active grants split $120 in Nov 2026: $100 on g1 + $20 on g2
     assert.equal(breakdown[0].used, 100)
     assert.equal(breakdown[0].remaining, 0)
+    assert.equal(breakdown[0].expired, false)
     assert.equal(breakdown[1].used, 20)
     assert.equal(breakdown[1].remaining, 130)
+    assert.equal(breakdown[1].expired, false)
+
+    // Expired $300 grant only actually used $15 before 2025-01-01 (must NOT inflate used to $300)
+    assert.equal(breakdown[2].used, 15)
     assert.equal(breakdown[2].remaining, 0)
+    assert.equal(breakdown[2].expired, true)
+
+    const summary = summarizeCreditGrants(breakdown, slices)
+    assert.equal(summary.totalCreditGranted, 550)
+    assert.equal(summary.totalCreditUsed, 135)
+    assert.equal(summary.totalCreditRemaining, 130)
+  })
+
+  it('strictly validates BigQuery SQL identifiers and OAuth2 token_uri', () => {
+    assert.equal(
+      formatValidatedBqTableRef('my-gcp-project-123', 'billing_export', 'gcp_billing_export_v1_01AA_BB_CC'),
+      '`my-gcp-project-123.billing_export.gcp_billing_export_v1_01AA_BB_CC`'
+    )
+    assert.throws(() => formatValidatedBqTableRef('proj` OR 1=1--', 'billing_export', 'tbl'), /Project ID 格式不合法/)
+    assert.throws(() => formatValidatedBqTableRef('my-proj', 'billing-export', 'tbl'), /Dataset 名称 格式不合法/)
+    assert.throws(() => formatValidatedBqTableRef('my-proj', 'billing_export', 'tbl;DROP'), /表名 格式不合法/)
+
+    assert.equal(validateAllowedTokenUri(undefined), 'https://oauth2.googleapis.com/token')
+    assert.equal(validateAllowedTokenUri('https://oauth2.googleapis.com/token'), 'https://oauth2.googleapis.com/token')
+    assert.throws(() => validateAllowedTokenUri('https://evil.example.com/token'), /不受信任的服务账号 token_uri/)
+    assert.throws(() => validateAllowedTokenUri('http://oauth2.googleapis.com/token'), /不受信任的服务账号 token_uri/)
+    assert.throws(() => validateAllowedTokenUri('https://oauth2.googleapis.com:8443/token'), /不受信任的服务账号 token_uri/)
+  })
+})
+
+describe('Console session origin whitelist, tunnel indicator, and ANSI stripping', () => {
+  it('allows only Google Cloud Console URLs into authenticated console session', () => {
+    assert.equal(isAllowedGcpConsoleUrl('https://console.cloud.google.com/billing'), true)
+    assert.equal(isAllowedGcpConsoleUrl('https://console.developers.google.com/apis/api/cloudbilling.googleapis.com'), true)
+    assert.equal(isAllowedGcpConsoleUrl('http://console.cloud.google.com/billing'), false)
+    assert.equal(isAllowedGcpConsoleUrl('https://console.cloud.google.com.evil.org/billing'), false)
+
+    assert.equal(
+      extractAllowedGcpConsoleUrl('请访问 https://console.developers.google.com/apis/api/cloudbilling.googleapis.com/overview?project=123）。'),
+      'https://console.developers.google.com/apis/api/cloudbilling.googleapis.com/overview?project=123'
+    )
+    assert.equal(extractAllowedGcpConsoleUrl('恶意链接 https://attacker.example/phish'), null)
+  })
+
+  it('prevents query-string spoofing on local SSH tunnel lock indicator', () => {
+    assert.equal(isLocalTunnelUrl('http://127.0.0.1:21005/admin'), true)
+    assert.equal(isLocalTunnelUrl('https://localhost:9443/'), true)
+    assert.equal(isLocalTunnelUrl('https://evil.example.com/login?next=127.0.0.1'), false)
+    assert.equal(isLocalTunnelUrl('javascript:127.0.0.1'), false)
+  })
+
+  it('strips ANSI CSI/OSC escape sequences from untrusted error strings', () => {
+    const dirty = 'Auth failed: \x1b[31m\x1b[2J\x1b]0;pwned-title\x07bad\x00key'
+    assert.equal(stripAnsiSequences(dirty), 'Auth failed: badkey')
   })
 })
 

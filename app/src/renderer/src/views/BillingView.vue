@@ -92,8 +92,23 @@ async function enableDemo(): Promise<void> {
 }
 
 function extractUrl(text: string): string | null {
-  const m = text.match(/https:\/\/[^\s）)]+/)
-  return m ? m[0] : null
+  const matches = text.match(/https:\/\/[^\s）)"'<>]+/g)
+  if (!matches) return null
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, '')
+    try {
+      const u = new URL(cleaned)
+      if (
+        u.protocol === 'https:' &&
+        (u.hostname === 'console.cloud.google.com' || u.hostname === 'console.developers.google.com')
+      ) {
+        return u.toString()
+      }
+    } catch {
+      /* ignore invalid url */
+    }
+  }
+  return null
 }
 
 function openConsoleBilling(): void {

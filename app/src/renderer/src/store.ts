@@ -123,6 +123,18 @@ export function openBilling(): void {
 }
 
 export function openGcpConsoleTab(url: string, title: string): void {
+  try {
+    const u = new URL(url)
+    if (
+      u.protocol !== 'https:' ||
+      (u.hostname !== 'console.cloud.google.com' && u.hostname !== 'console.developers.google.com')
+    ) {
+      toast('安全拦截：仅允许在 GCP 控制台专用会话中打开 console.cloud.google.com', 'error')
+      return
+    }
+  } catch {
+    return
+  }
   const existing = state.tabs.find((t) => t.tabType === 'browser' && t.partition === 'persist:gcp-console' && t.url === url)
   if (existing) {
     state.activeTab = existing.id
@@ -206,7 +218,7 @@ export function openUrlTab(from: Tab, url: string): void {
   }
   const tab: Tab = {
     ...from,
-    id: `t${Date.now()}`,
+    id: `t${Date.now()}${Math.random().toString(16).slice(2, 6)}`,
     tabType: 'browser',
     url,
     title: url.replace(/^https?:\/\//, '').slice(0, 40),
@@ -242,6 +254,9 @@ export async function initStore(): Promise<void> {
   state.services = snap.services
   state.billingConfig = snap.billingConfig
   state.billingSummary = snap.billingSummary
+  if (snap.configWarnings?.length) {
+    for (const w of snap.configWarnings) toast(w, 'error')
+  }
   api.onStatus((s) => (state.statuses[s.vmId] = s))
   api.onInfo((id, info) => (state.infos[id] = info))
   api.onMetrics((id, m) => {
@@ -269,6 +284,27 @@ export async function initStore(): Promise<void> {
 
 export async function refreshVms(): Promise<void> {
   const snap = await window.api.snapshot()
+  const validIds = new Set(snap.vms.map((v) => v.id))
   state.vms = snap.vms
   state.settings = snap.settings
+
+  // Purge stale runtime metrics/history/tabs belonging to deleted VMs
+  for (const dict of [state.statuses, state.infos, state.metrics, state.history, state.services] as Record<
+    string,
+    unknown
+  >[]) {
+    for (const k of Object.keys(dict)) {
+      if (!validIds.has(k)) delete dict[k]
+    }
+  }
+  for (let i = state.tabs.length - 1; i >= 0; i--) {
+    const t = state.tabs[i]
+    if (t.vmId && !validIds.has(t.vmId)) {
+      closeTab(t.id)
+    }
+  }
+  if (state.selectedVm && !validIds.has(state.selectedVm)) {
+    state.selectedVm = null
+    if (state.view === 'vm') state.view = 'overview'
+  }
 }

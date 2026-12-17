@@ -1,10 +1,20 @@
 import https from 'https'
 import tls from 'tls'
-import { createSign } from 'crypto'
+import { createHash, createSign } from 'crypto'
 import { EventEmitter } from 'events'
 import { proxySocket } from './ssh'
 import { store } from './store'
-import { allocateCreditsWaterfall, extractAccountIdFromTable, selectBillingExportTable } from './coreLogic'
+import {
+  allocateCreditsWaterfall,
+  extractAccountIdFromTable,
+  formatValidatedBqTableRef,
+  mergeBillingSecrets,
+  selectBillingExportTable,
+  summarizeCreditGrants,
+  validateAllowedTokenUri,
+  validateBqIdentifier,
+  validateBqProjectId
+} from './coreLogic'
 import type {
   CreditGrant,
   GcpBillingAccountInfo,
@@ -90,8 +100,17 @@ function rawHttpsRequest(
         timeout: timeoutMs
       },
       (res) => {
+        const MAX_HTTPS_RESPONSE_BYTES = 32 * 1024 * 1024
         const chunks: Buffer[] = []
-        res.on('data', (c: Buffer) => chunks.push(c))
+        let totalBytes = 0
+        res.on('data', (c: Buffer) => {
+          totalBytes += c.length
+          if (totalBytes > MAX_HTTPS_RESPONSE_BYTES) {
+            req.destroy(new Error('GCP API 响应体超出 32MB 安全上限'))
+            return
+          }
+          chunks.push(c)
+        })
         res.on('error', reject)
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
@@ -139,9 +158,10 @@ export function parseServiceAccount(rawJson: string): ServiceAccountKey {
   } catch {
     throw new Error('服务账号密钥不是合法的 JSON 格式')
   }
-  if (!parsed.client_email || !parsed.private_key) {
+  if (!parsed || typeof parsed !== 'object' || !parsed.client_email || !parsed.private_key) {
     throw new Error('JSON 中缺少 client_email 或 private_key 字段，请确认上传的是 GCP 服务账号密钥文件')
   }
+  validateAllowedTokenUri(parsed.token_uri)
   return parsed as ServiceAccountKey
 }
 
@@ -149,14 +169,24 @@ export function parseServiceAccount(rawJson: string): ServiceAccountKey {
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>()
 
-async function getAccessToken(sa: ServiceAccountKey): Promise<string> {
-  const cached = tokenCache.get(sa.client_email)
+function tokenCacheKey(sa: ServiceAccountKey): string {
+  const keyFp = sa.private_key_id || createHash('sha256').update(sa.private_key).digest('hex').slice(0, 16)
+  return `${sa.client_email}:${keyFp}`
+}
+
+function invalidateAccessToken(sa: ServiceAccountKey): void {
+  tokenCache.delete(tokenCacheKey(sa))
+}
+
+async function getAccessToken(sa: ServiceAccountKey, forceRefresh = false): Promise<string> {
+  const tokenUri = validateAllowedTokenUri(sa.token_uri)
+  const cacheKey = tokenCacheKey(sa)
+  const cached = !forceRefresh ? tokenCache.get(cacheKey) : undefined
   if (cached && Date.now() < cached.expiresAt - 120_000) {
     return cached.token
   }
 
   const now = Math.floor(Date.now() / 1000)
-  const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token'
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
   const payload = Buffer.from(
     JSON.stringify({
@@ -190,7 +220,7 @@ async function getAccessToken(sa: ServiceAccountKey): Promise<string> {
   }
 
   const data = res.json as { access_token: string; expires_in?: number }
-  tokenCache.set(sa.client_email, {
+  tokenCache.set(cacheKey, {
     token: data.access_token,
     expiresAt: Date.now() + (data.expires_in || 3600) * 1000
   })
@@ -315,7 +345,12 @@ interface BqQueryResponse {
   error?: { message?: string }
 }
 
-async function runBqQuery(token: string, projectId: string, sql: string): Promise<Record<string, unknown>[]> {
+async function runBqQuery(
+  token: string,
+  projectId: string,
+  sql: string,
+  warnings?: string[]
+): Promise<Record<string, unknown>[]> {
   const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(projectId)}/queries`
   const res = await httpsWithFallback(url, {
     method: 'POST',
@@ -386,6 +421,9 @@ async function runBqQuery(token: string, projectId: string, sql: string): Promis
     if (pageData.rows?.length) allRawRows.push(...pageData.rows)
     pageToken = pageData.pageToken
   }
+  if (pageToken && warnings) {
+    warnings.push('BigQuery 查询结果超过 150,000 行分页安全上限，部分早期历史记录已截断。')
+  }
 
   return allRawRows.map((row) => {
     const obj: Record<string, unknown> = {}
@@ -420,22 +458,37 @@ function prevYearMonth(ym: string): string {
 async function fetchBigQueryBillingSummary(cfg: GcpBillingConfig): Promise<GcpBillingSummary> {
   if (!cfg.serviceAccountJson) throw new Error('尚未配置 GCP 服务账号密钥 JSON')
   const sa = parseServiceAccount(cfg.serviceAccountJson)
-  const projectId = (cfg.projectId || sa.project_id || '').trim()
-  const datasetId = (cfg.datasetId || '').trim()
-  if (!projectId) throw new Error('请填写 BigQuery 所在的 GCP Project ID')
-  if (!datasetId) throw new Error('请填写 BigQuery 账单导出的 Dataset 名称')
+  const projectId = validateBqProjectId(cfg.projectId || sa.project_id || '')
+  const datasetId = validateBqIdentifier(cfg.datasetId || '', 'BigQuery Dataset 名称')
+  if (cfg.tableId?.trim()) {
+    validateBqIdentifier(cfg.tableId, 'BigQuery 表名')
+  }
 
   const warnings: string[] = []
-  const token = await getAccessToken(sa)
-  const [accounts, tableMeta] = await Promise.all([
-    fetchBillingAccounts(token, warnings),
-    discoverBillingTable(token, projectId, datasetId, cfg.tableId, cfg.billingAccountId)
-  ])
+  let token = await getAccessToken(sa)
+  let retried401 = false
+  const withAuthRetry = async <T>(fn: (tok: string) => Promise<T>): Promise<T> => {
+    try {
+      return await fn(token)
+    } catch (e) {
+      if (!retried401 && /\(401\)|HTTP 401|UNAUTHENTICATED|Invalid Credentials/i.test((e as Error).message)) {
+        retried401 = true
+        invalidateAccessToken(sa)
+        token = await getAccessToken(sa, true)
+        return await fn(token)
+      }
+      throw e
+    }
+  }
 
-  const safeProject = projectId.replace(/[^a-zA-Z0-9._:-]/g, '')
-  const safeDataset = datasetId.replace(/[^a-zA-Z0-9_]/g, '')
-  const safeTable = tableMeta.tableId.replace(/[^a-zA-Z0-9_]/g, '')
-  const fullTable = `\`${safeProject}.${safeDataset}.${safeTable}\``
+  const [accounts, tableMeta] = await withAuthRetry((tok) =>
+    Promise.all([
+      fetchBillingAccounts(tok, warnings),
+      discoverBillingTable(tok, projectId, datasetId, cfg.tableId, cfg.billingAccountId)
+    ])
+  )
+
+  const fullTable = formatValidatedBqTableRef(projectId, datasetId, tableMeta.tableId)
 
   const isPromoExpr = tableMeta.hasCreditType
     ? `c.type IN ('PROMOTION', 'CREDIT_TYPE_UNSPECIFIED')`
@@ -496,7 +549,20 @@ SELECT 'sku' AS kind, service_desc AS k1, sku_desc AS k2, usage_unit AS k3,
 FROM sku_agg
 `
 
-  // Query 2: All-time credits ledger by credit name/type & date (lightweight columnar scan on credits only)
+  // Query 2: Bounded credits ledger by credit name/type & date (uses earliest configured baselineDate or 3-year window)
+  const configuredGrants = cfg.creditGrants || []
+  const allHaveValidBaseline =
+    configuredGrants.length > 0 &&
+    configuredGrants.every((g) => Boolean(g.baselineDate && /^\d{4}-\d{2}-\d{2}$/.test(g.baselineDate.trim())))
+  const earliestBaseline = allHaveValidBaseline
+    ? configuredGrants
+        .map((g) => g.baselineDate!.trim())
+        .sort()[0]
+    : null
+  const creditsWhereClause = earliestBaseline
+    ? `WHERE usage_start_time >= TIMESTAMP('${earliestBaseline}')`
+    : `WHERE usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1095 DAY)`
+
   const sqlCredits = `
 SELECT
   IFNULL(c.name, 'Credit') AS credit_name,
@@ -506,13 +572,13 @@ SELECT
   CASE WHEN ${isPromoExpr} THEN 1 ELSE 0 END AS is_promo,
   SUM(-c.amount) AS applied_amount
 FROM ${fullTable}, UNNEST(credits) AS c
+${creditsWhereClause}
 GROUP BY credit_name, credit_type, usage_date, inv_month, is_promo
 `
 
-  const [recentRows, creditRows] = await Promise.all([
-    runBqQuery(token, projectId, sqlRecent),
-    runBqQuery(token, projectId, sqlCredits)
-  ])
+  const [recentRows, creditRows] = await withAuthRetry((tok) =>
+    Promise.all([runBqQuery(tok, projectId, sqlRecent, warnings), runBqQuery(tok, projectId, sqlCredits, warnings)])
+  )
 
   const tableEmpty = recentRows.length === 0 && creditRows.length === 0
   if (tableEmpty) {
@@ -607,13 +673,10 @@ GROUP BY credit_name, credit_type, usage_date, inv_month, is_promo
     }))
   const grants = cfg.creditGrants || []
   const grantsBreakdown = allocateCreditsWaterfall(grants, promoSlices, todayIso)
-
-  const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
-  const totalCreditUsed =
-    grantsBreakdown.length > 0
-      ? grantsBreakdown.reduce((s, g) => s + Math.min(g.total, g.used), 0)
-      : promoSlices.reduce((s, r) => s + r.appliedAmount, 0)
-  const totalCreditRemaining = Math.max(0, totalCreditGranted - totalCreditUsed)
+  const { totalCreditGranted, totalCreditUsed, totalCreditRemaining } = summarizeCreditGrants(
+    grantsBreakdown,
+    promoSlices
+  )
 
   if (monthNetCost > 0.05 && monthPromoDeduction < 0.01 && totalCreditRemaining > 0) {
     warnings.push('检测到本月账单已产生实际应付净额且未触发赠金抵扣，你配置的赠金可能已过期或用尽，建议点击右上角「内置浏览器查赠金页」一键同步核实。')
@@ -782,9 +845,10 @@ export function buildDemoBillingSummary(cfg: GcpBillingConfig): GcpBillingSummar
 
 // ---------- Billing Manager ----------
 
-class BillingManager extends EventEmitter {
+export class BillingManager extends EventEmitter {
   private timer: NodeJS.Timeout | null = null
   private inflight: Promise<GcpBillingSummary> | null = null
+  private configVersion = 0
 
   init(): void {
     this.scheduleTimer()
@@ -811,19 +875,39 @@ class BillingManager extends EventEmitter {
   }
 
   async saveConfig(cfg: GcpBillingConfig): Promise<{ config: GcpBillingConfig; summary: GcpBillingSummary | null }> {
-    const merged = store.setBilling(cfg)
-    if (merged.serviceAccountJson) {
-      const sa = parseServiceAccount(merged.serviceAccountJson)
-      merged.serviceAccountEmail = sa.client_email
-      if (!merged.projectId && sa.project_id) merged.projectId = sa.project_id
+    // Validate everything in memory BEFORE persisting to disk so invalid SA JSON or identifiers never corrupt saved state
+    const candidate = mergeBillingSecrets(cfg, store.billing)
+    if (candidate.serviceAccountJson) {
+      const sa = parseServiceAccount(candidate.serviceAccountJson)
+      candidate.serviceAccountEmail = sa.client_email
+      if (!candidate.projectId && sa.project_id) candidate.projectId = sa.project_id
     } else {
-      merged.serviceAccountEmail = undefined
+      candidate.serviceAccountEmail = undefined
     }
 
-    store.setBilling(merged)
+    if (candidate.mode === 'bigquery') {
+      if (!candidate.serviceAccountJson) {
+        throw new Error('尚未配置 GCP 服务账号密钥 JSON')
+      }
+      if (!candidate.projectId?.trim()) {
+        throw new Error('请填写 BigQuery 所在的 GCP Project ID')
+      }
+      if (!candidate.datasetId?.trim()) {
+        throw new Error('请填写 BigQuery 账单导出的 Dataset 名称')
+      }
+      candidate.projectId = validateBqProjectId(candidate.projectId)
+      candidate.datasetId = validateBqIdentifier(candidate.datasetId, 'BigQuery Dataset 名称')
+      if (candidate.tableId?.trim()) {
+        candidate.tableId = validateBqIdentifier(candidate.tableId, 'BigQuery 表名')
+      }
+    }
+
+    this.configVersion++
+    this.inflight = null
+    store.setBilling(candidate)
     this.scheduleTimer()
 
-    if (merged.mode === 'unconfigured') {
+    if (candidate.mode === 'unconfigured') {
       store.setBillingSummary(null)
       this.emit('summary', null)
       return { config: store.billing, summary: null }
@@ -835,27 +919,38 @@ class BillingManager extends EventEmitter {
 
   async refresh(): Promise<GcpBillingSummary> {
     if (this.inflight) return this.inflight
-    this.inflight = this.doRefresh().finally(() => {
-      this.inflight = null
+    const p = this.doRefresh().finally(() => {
+      if (this.inflight === p) this.inflight = null
     })
-    return this.inflight
+    this.inflight = p
+    return p
   }
 
   private async doRefresh(): Promise<GcpBillingSummary> {
+    const snapVersion = this.configVersion
     const cfg = store.billing
     let summary: GcpBillingSummary
     if (cfg.mode === 'demo') {
       summary = buildDemoBillingSummary(cfg)
     } else if (cfg.mode === 'bigquery') {
       summary = await fetchBigQueryBillingSummary(cfg)
-      if (summary.currency && summary.currency !== cfg.currency) {
-        store.setBilling({ ...cfg, currency: summary.currency })
-      }
-      if (!cfg.billingAccountId && summary.account?.billingAccountId) {
-        store.setBilling({ ...store.billing, billingAccountId: summary.account.billingAccountId })
+      // Only patch auto-detected metadata if the user did not save a newer config while the query was running
+      if (this.configVersion === snapVersion) {
+        const latest = store.billing
+        const nextCurrency = summary.currency && summary.currency !== latest.currency ? summary.currency : latest.currency
+        const nextAccountId =
+          !latest.billingAccountId && summary.account?.billingAccountId
+            ? summary.account.billingAccountId
+            : latest.billingAccountId
+        if (nextCurrency !== latest.currency || nextAccountId !== latest.billingAccountId) {
+          store.setBilling({ ...latest, currency: nextCurrency, billingAccountId: nextAccountId })
+        }
       }
     } else {
       throw new Error('尚未配置账单数据源')
+    }
+    if (this.configVersion !== snapVersion) {
+      return store.billingSummary || summary
     }
     store.setBillingSummary(summary)
     this.emit('summary', summary)
@@ -874,6 +969,8 @@ class BillingManager extends EventEmitter {
       creditGrants: payload.grants,
       consoleSyncedAt: now
     }
+    this.configVersion++
+    this.inflight = null
     store.setBilling(updatedCfg)
 
     if (updatedCfg.mode === 'bigquery' && updatedCfg.serviceAccountJson) {
@@ -881,30 +978,40 @@ class BillingManager extends EventEmitter {
       return { config: store.billing, summary }
     }
 
-    // Even if BigQuery is not configured yet, construct/update a summary snapshot so the UI reflects synced credits
+    // Construct/update a console-synced credit snapshot without falsely marking mode as 'bigquery'
     const prev = store.billingSummary
-    const grantsBreakdown = payload.grants.map((g) => ({
-      id: g.id,
-      name: g.name,
-      total: g.totalAmount,
-      used: 0,
-      remaining: g.totalAmount,
-      expiresAt: g.expiresAt
-    }))
+    const todayIso = new Date().toISOString().slice(0, 10)
+    const grantsBreakdown = payload.grants.map((g) => {
+      const total = Math.max(0, Number(g.totalAmount) || 0)
+      const expired = Boolean(g.expiresAt && g.expiresAt < todayIso)
+      return {
+        id: g.id,
+        name: g.name,
+        total,
+        used: 0,
+        remaining: expired ? 0 : total,
+        expiresAt: g.expiresAt,
+        expired
+      }
+    })
+    const totalGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
     const totalRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
-    const summary: GcpBillingSummary = prev
+    const summaryMode: GcpBillingSummary['mode'] = updatedCfg.mode === 'demo' ? 'demo' : 'console'
+    const preservedUsed = prev && prev.mode === summaryMode ? prev.totalCreditUsed : 0
+    const summary: GcpBillingSummary = prev && prev.mode === summaryMode
       ? {
           ...prev,
+          mode: summaryMode,
           currency: updatedCfg.currency,
           consoleSyncedAt: now,
-          totalCreditGranted: totalRemaining,
-          totalCreditUsed: 0,
+          totalCreditGranted: totalGranted + preservedUsed,
+          totalCreditUsed: preservedUsed,
           totalCreditRemaining: totalRemaining,
           grantsBreakdown
         }
       : {
           fetchedAt: now,
-          mode: 'bigquery',
+          mode: summaryMode,
           currency: updatedCfg.currency,
           invoiceMonth: currentYearMonth(),
           account: updatedCfg.billingAccountId
@@ -924,7 +1031,7 @@ class BillingManager extends EventEmitter {
           monthNetCost: 0,
           prevMonthGrossCost: 0,
           prevMonthNetCost: 0,
-          totalCreditGranted: totalRemaining,
+          totalCreditGranted: totalGranted,
           totalCreditUsed: 0,
           totalCreditRemaining: totalRemaining,
           earliestExpiry: grantsBreakdown[0]?.expiresAt || null,
@@ -940,7 +1047,7 @@ class BillingManager extends EventEmitter {
         }
     store.setBillingSummary(summary)
     this.emit('summary', summary)
-    return { config: updatedCfg, summary }
+    return { config: store.billing, summary }
   }
 }
 

@@ -32,6 +32,15 @@ const showSide = ref(true)
 const syncingCredits = ref(false)
 
 const isGcpBillingPage = computed(() => /^https:\/\/console\.cloud\.google\.com\/billing/i.test(addr.value))
+const isTunnelAddr = computed(() => {
+  try {
+    const u = new URL(addr.value)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]'
+  } catch {
+    return false
+  }
+})
 
 async function syncGcpCredits(): Promise<void> {
   const el = wv.value
@@ -254,8 +263,8 @@ onMounted(() => {
       </button>
       <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)">🖥️ VM</button>
       <form class="urlbar" @submit.prevent="go">
-        <span class="lock" :title="addr.startsWith('http://127.0.0.1') || addr.startsWith('https://127.0.0.1') ? '通过 SSH 本地隧道安全转发' : ''">
-          {{ addr.includes('127.0.0.1') ? '🔒 SSH隧道' : '🌐' }}
+        <span class="lock" :title="isTunnelAddr ? '通过 SSH 本地隧道安全转发' : ''">
+          {{ isTunnelAddr ? '🔒 SSH隧道' : '🌐' }}
         </span>
         <input v-model="addr" class="mono" spellcheck="false" />
       </form>

@@ -1,5 +1,5 @@
 import { app, safeStorage } from 'electron'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
 import { join } from 'path'
 import type { GcpBillingConfig, GcpBillingSummary, Settings, VmConfig } from '@shared/types'
 import { mergeBillingSecrets, mergeVmSecrets, redactBilling, redactVm, sanitizeVmHost } from './coreLogic'
@@ -74,11 +74,12 @@ function encrypt(v: string): string {
   return 'enc:' + safeStorage.encryptString(v).toString('base64')
 }
 
-function decrypt(v: string | undefined): string | undefined {
+function decrypt(v: string | undefined, onFail?: () => void): string | undefined {
   if (!v || !v.startsWith('enc:')) return v
   try {
     return safeStorage.decryptString(Buffer.from(v.slice(4), 'base64'))
   } catch {
+    onFail?.()
     return undefined
   }
 }
@@ -86,35 +87,56 @@ function decrypt(v: string | undefined): string | undefined {
 class Store {
   private file = ''
   private data: StoreData = defaults()
+  configWarnings: string[] = []
 
   load(): void {
+    this.configWarnings = []
     const dir = app.getPath('userData')
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.file = join(dir, 'vmmon-config.json')
     if (existsSync(this.file)) {
       try {
         const raw = JSON.parse(readFileSync(this.file, 'utf8')) as StoreData
         const d = defaults()
+        let failedVmSecrets = 0
+        let failedBillingSecret = false
         this.data = {
           ...d,
           ...raw,
           settings: { ...d.settings, ...raw.settings, proxy: { ...d.settings.proxy, ...raw.settings?.proxy } },
           vms: (raw.vms || []).map((vm) => {
             const out: VmConfig = sanitizeVmHost({ ...vm })
-            for (const f of SECRET_FIELDS) out[f] = decrypt(vm[f])
+            for (const f of SECRET_FIELDS) {
+              out[f] = decrypt(vm[f], () => {
+                failedVmSecrets++
+              })
+            }
             return out
           }),
           tunnelPorts: raw.tunnelPorts || {},
           billing: {
             ...d.billing,
             ...(raw.billing || {}),
-            serviceAccountJson: decrypt(raw.billing?.serviceAccountJson),
+            serviceAccountJson: decrypt(raw.billing?.serviceAccountJson, () => {
+              failedBillingSecret = true
+            }),
             creditGrants: (raw.billing?.creditGrants || []).filter((g) => g.id !== 'default-trial')
           },
           billingSummary: raw.billingSummary || null
         }
+        if (failedVmSecrets > 0) {
+          const msg = `有 ${failedVmSecrets} 项已保存的虚拟机加密凭据无法被当前系统密钥链解密，对应虚拟机可能需要重新填写密码或重连 Agent。`
+          console.warn('[store]', msg)
+          this.configWarnings.push(msg)
+        }
+        if (failedBillingSecret) {
+          const msg = '已保存的 GCP 服务账号密钥无法被当前系统密钥链解密，请在账单设置中重新导入 JSON 密钥。'
+          console.warn('[store]', msg)
+          this.configWarnings.push(msg)
+        }
       } catch (e) {
         console.error('[store] failed to read config, using defaults', e)
+        this.configWarnings.push('本地配置文件损坏或读取失败，已回退为默认配置。')
       }
     }
   }
@@ -135,8 +157,13 @@ class Store {
       }
     }
     const tmp = this.file + '.tmp'
-    writeFileSync(tmp, JSON.stringify(out, null, 2), 'utf8')
+    writeFileSync(tmp, JSON.stringify(out, null, 2), { encoding: 'utf8', mode: 0o600 })
     renameSync(tmp, this.file)
+    try {
+      chmodSync(this.file, 0o600)
+    } catch {
+      /* ignore on platforms without POSIX chmod */
+    }
   }
 
   get settings(): Settings {

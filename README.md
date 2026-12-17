@@ -44,7 +44,8 @@ vmmon/
 ### 方式 1：双击 `start.bat`（或命令行启动）
 
 ```powershell
-cd "d:\Antigravity_Projects\Claude Code\vmmon\app"
+cd app
+npm install
 npm run preview
 # 或开发热重载模式：
 npm run dev
@@ -60,3 +61,15 @@ npm run dev
    - 如果已有 SSH 私钥，点击「浏览…」选择私钥文件；
    - 如果还没有密钥，点击 **「生成密钥」**，软件会自动生成 `ed25519` 密钥对并给出公钥内容，复制公钥添加到目标服务器的 `~/.ssh/authorized_keys`（或云厂商控制台 SSH 密钥设置）即可。
 4. 点击「保存并连接」。SSH 连上后，点击详情页提示条中的 **「⚡ 一键安装 Agent」**，几秒钟内即可开始实时监控主机指标与云服务。
+
+---
+
+## 安全与信任边界说明
+
+- **凭据存储与主进程隔离**：所有 SSH 密码、私钥口令、Agent Token 与 GCP 服务账号密钥均通过系统级安全后端（Windows DPAPI / macOS Keychain / Linux `libsecret`）加密存储于主进程本地，IPC 层仅向渲染进程传递脱敏状态位（不传递原始密钥）。
+- **SSH 主机密钥校验（TOFU）**：首次连接服务器时自动固定 SHA-256 主机指纹，指纹变更时默认拒绝连接以防范中间人劫持。
+- **本地端口转发边界**：内置浏览器访问服务后台时，主进程会在本机回环网卡建立 `127.0.0.1:<本地端口> -> 远端服务端口` 的 SSH 隧道（与标准 `ssh -L` 一致）。隧道打开期间，当前操作系统的其他本机进程也可访问该回环端口，请勿在不受信任的多用户共享主机上运行。
+
+## 许可证
+
+[MIT License](./LICENSE)

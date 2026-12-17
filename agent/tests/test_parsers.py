@@ -444,6 +444,53 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     info = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(info["hostname"], "test-vm")
+
+                # 4. Non-ASCII Bearer header must return 401 cleanly (not crash with TypeError)
+                import http.client
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    conn.putrequest("GET", "/api/v1/info")
+                    conn.putheader("Authorization", "Bearer \xff\xfe\u4e2d".encode("utf-8"))
+                    conn.endheaders()
+                    resp_bad = conn.getresponse()
+                    self.assertEqual(resp_bad.status, 401)
+                    resp_bad.read()
+                finally:
+                    conn.close()
+
+                # 5. Crashed container (non-zero _exit_code) stays 'down' across health checks and strips '_' keys
+                state._services_cache = {
+                    "ts": 1732000000.0,
+                    "services": [
+                        {
+                            "id": "docker:crashed-app",
+                            "name": "crashed-app",
+                            "display_name": "Crashed App",
+                            "kind": "unknown",
+                            "category": "app",
+                            "source": "docker",
+                            "status": "stopped",
+                            "health": "down",
+                            "_exit_code": 137,
+                            "ports": [],
+                            "web": None,
+                            "check": None,
+                            "uptime": None,
+                            "container": {"id": "deadbeef1234", "health": None},
+                        }
+                    ],
+                }
+                state.run_health_checks_once()
+                req_svc = urllib.request.Request(
+                    base_url + "/api/v1/services",
+                    headers={"Authorization": "Bearer " + cfg["token"]},
+                )
+                with urllib.request.urlopen(req_svc, timeout=2) as resp_svc:
+                    self.assertEqual(resp_svc.status, 200)
+                    svcs = json.loads(resp_svc.read().decode("utf-8"))["services"]
+                    self.assertEqual(len(svcs), 1)
+                    self.assertEqual(svcs[0]["health"], "down")
+                    self.assertNotIn("_exit_code", svcs[0])
             finally:
                 server.shutdown()
                 server.server_close()

@@ -224,6 +224,12 @@ class VmRuntime {
     this.timers.push(setInterval(stick, Math.max(2000, s.servicesIntervalMs)))
   }
 
+  reschedulePolling(): void {
+    if (this.stopped || this.status.state !== 'connected') return
+    if (this.vm.kind !== 'demo' && !this.agent) return
+    this.startPolling()
+  }
+
   private async pollMetrics(): Promise<void> {
     if (this.busy.m) return
     this.busy.m = true
@@ -366,6 +372,12 @@ export class VmManager extends EventEmitter {
     }
   }
 
+  rescheduleAllPolling(): void {
+    for (const rt of this.rts.values()) {
+      rt.reschedulePolling()
+    }
+  }
+
   async logs(vmId: string, svcId: string, lines = 200): Promise<string[]> {
     const rt = this.rt(vmId)
     if (rt.vm.kind === 'demo') return demo.demoLogs(svcId)
@@ -440,7 +452,9 @@ export class VmManager extends EventEmitter {
     const bind = svc.ports.find((p) => (p.host_port || p.port) === port)?.bind || '127.0.0.1'
     const remoteHost = ['0.0.0.0', '::', '*', '', '127.0.0.1', '::1', 'localhost'].includes(bind) ? '127.0.0.1' : bind
     const key = `${vmId}|${svcId}`
-    const t = await rt.session.openTunnel(key, remoteHost, port, this.allocPort(key))
+    const t = await rt.session.openTunnel(key, remoteHost, port, this.allocPort(key), (closedPort) => {
+      this.trustedOrigins.delete(`127.0.0.1:${closedPort}`)
+    })
     if (t.localPort !== store.getTunnelPort(key)) store.setTunnelPort(key, t.localPort)
     this.trustedOrigins.add(`127.0.0.1:${t.localPort}`)
     const p = path.startsWith('/') ? path : '/' + path

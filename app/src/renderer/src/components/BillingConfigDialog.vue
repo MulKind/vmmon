@@ -27,9 +27,17 @@ const showGuide = ref(false)
 const showPasteJson = ref(false)
 
 async function pickJsonFile(): Promise<void> {
-  const picked = await window.api.pickJson()
-  if (!picked) return
-  applyJsonText(picked.content)
+  try {
+    const picked = await window.api.pickJson()
+    if (!picked) return
+    f.serviceAccountJson = picked.stagedToken
+    f.serviceAccountEmail = picked.clientEmail
+    if (!f.projectId && picked.projectId) f.projectId = picked.projectId
+    showPasteJson.value = false
+    toast(`已加载服务账号: ${picked.clientEmail}`, 'ok')
+  } catch (e) {
+    toast('加载服务账号 JSON 失败: ' + errMsg(e), 'error')
+  }
 }
 
 function applyJsonText(raw: string): void {
@@ -100,7 +108,7 @@ async function save(): Promise<void> {
           <b>为什么需要 BigQuery 账单导出？</b>
           <p class="muted">
             Google 官方的 Cloud Billing API 只返回账户开关状态，不返回账单金额与赠金明细；GCP 官方唯一支持程序化实时读取账单、流量细项与赠金抵扣的方式是
-            <b>BigQuery 结算导出（免费层级每月含 1 TB 查询额度，本软件每次查询仅几 KB）</b>：
+            <b>BigQuery 结算导出（免费层级每月含 1 TB 查询额度，采用时间分区裁剪查询，常规个人账单每次扫描仅数 KB 至数 MB）</b>：
           </p>
           <ol class="muted">
             <li>
@@ -148,7 +156,7 @@ async function save(): Promise<void> {
               class="mono"
               style="margin-top: 8px; font-size: 11.5px"
               placeholder='粘贴完整的 {"type": "service_account", ...} JSON 内容'
-              :value="f.serviceAccountJson || ''"
+              :value="f.serviceAccountJson?.startsWith('__STAGED_SA__:') ? '' : f.serviceAccountJson || ''"
               @change="applyJsonText(($event.target as HTMLTextAreaElement).value)"
             />
           </div>

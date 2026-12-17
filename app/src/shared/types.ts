@@ -184,6 +184,14 @@ export interface AppSnapshot {
   services: Record<string, Service[]>
   billingConfig: GcpBillingConfig
   billingSummary: GcpBillingSummary | null
+  configWarnings?: string[]
+}
+
+export interface PickedServiceAccountInfo {
+  path: string
+  stagedToken: string
+  clientEmail: string
+  projectId?: string
 }
 
 export interface OpenServiceResult {
@@ -255,7 +263,7 @@ export interface GcpBillingAccountInfo {
 
 export interface GcpBillingSummary {
   fetchedAt: number
-  mode: 'bigquery' | 'demo'
+  mode: 'bigquery' | 'demo' | 'console'
   currency: string
   invoiceMonth: string
   account: GcpBillingAccountInfo | null
@@ -289,6 +297,7 @@ export interface GcpBillingSummary {
     used: number
     remaining: number
     expiresAt?: string
+    expired?: boolean
   }[]
   discoveredCredits: {
     name: string

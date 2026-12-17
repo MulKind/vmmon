@@ -135,18 +135,31 @@ function adjustFont(delta: number): void {
   }
 }
 
+let unmounted = false
+let connectSeq = 0
+
+function stripAnsi(input: string): string {
+  // Strip CSI, OSC, and control escape sequences from untrusted error/reason strings
+  return input
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+}
+
 function clearScreen(): void {
   term?.clear()
   term?.focus()
 }
 
 async function connect(): Promise<void> {
-  if (!term) return
-  if (termId.value && status.value === 'connected') {
+  if (!term || unmounted) return
+  const seq = ++connectSeq
+  if (termId.value) {
     const oldId = termId.value
     termId.value = null
     props.tab.termId = undefined
     await window.api.closeTerminal(oldId).catch(() => {})
+    if (unmounted || seq !== connectSeq || !term) return
   }
 
   flushAck()
@@ -155,9 +168,11 @@ async function connect(): Promise<void> {
   statusMsg.value = '正在建立独立 SSH 连接…'
 
   const dims = fitAndResize()
-  const targetLabel = props.tab.containerId
-    ? `容器 ${props.tab.containerName || props.tab.containerId.slice(0, 12)}`
-    : `${vm.value?.username || ''}@${vm.value?.host || ''}`
+  const targetLabel = stripAnsi(
+    props.tab.containerId
+      ? `容器 ${props.tab.containerName || props.tab.containerId.slice(0, 12)}`
+      : `${vm.value?.username || ''}@${vm.value?.host || ''}`
+  )
   term.writeln(`\x1b[90m正在通过独立 SSH 通道连接到 ${targetLabel}…\x1b[0m`)
 
   try {
@@ -167,18 +182,24 @@ async function connect(): Promise<void> {
       containerId: props.tab.containerId,
       containerName: props.tab.containerName
     })
+    if (unmounted || seq !== connectSeq || !term) {
+      void window.api.closeTerminal(res.termId).catch(() => {})
+      return
+    }
     termId.value = res.termId
     props.tab.termId = res.termId
     status.value = 'connected'
     statusMsg.value = '已连接'
     await nextTick()
+    if (unmounted || !term) return
     fitAndResize(true)
     term.focus()
   } catch (e) {
-    const msg = errMsg(e)
+    if (unmounted || seq !== connectSeq) return
+    const msg = stripAnsi(errMsg(e))
     status.value = 'error'
     statusMsg.value = '连接失败'
-    term.writeln(`\r\n\x1b[31m[连接失败] ${msg}\x1b[0m`)
+    term?.writeln(`\r\n\x1b[31m[连接失败] ${msg}\x1b[0m`)
     toast('终端连接失败: ' + msg, 'error')
   }
 }
@@ -282,8 +303,8 @@ onMounted(async () => {
         : ev.signal
           ? `会话被信号终止（${ev.signal}）`
           : '会话已结束'
-    statusMsg.value = detail
-    term?.writeln(`\r\n\x1b[33m[${detail}] 按 Enter 或点击右上角「重新连接」可重启会话。\x1b[0m`)
+    statusMsg.value = stripAnsi(detail)
+    term?.writeln(`\r\n\x1b[33m[${stripAnsi(detail)}] 按 Enter 或点击右上角「重新连接」可重启会话。\x1b[0m`)
   })
 
   ro = new ResizeObserver(() => scheduleFit())
@@ -306,6 +327,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  unmounted = true
+  connectSeq++
   if (resizeTimer) clearTimeout(resizeTimer)
   if (ackTimer) clearTimeout(ackTimer)
   ro?.disconnect()

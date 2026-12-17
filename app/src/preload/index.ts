@@ -9,6 +9,7 @@ import type {
   InstallLog,
   Metrics,
   OpenServiceResult,
+  PickedServiceAccountInfo,
   Service,
   ServiceOverride,
   Settings,
@@ -41,7 +42,7 @@ const api = {
     ipcRenderer.invoke('svc:override', vmId, svcId, ov),
   saveSettings: (s: Settings): Promise<Settings> => ipcRenderer.invoke('settings:save', s),
   pickKey: (): Promise<string | null> => ipcRenderer.invoke('dialog:pickKey'),
-  pickJson: (): Promise<{ path: string; content: string } | null> => ipcRenderer.invoke('dialog:pickJson'),
+  pickJson: (): Promise<PickedServiceAccountInfo | null> => ipcRenderer.invoke('dialog:pickJson'),
   generateKey: (username: string): Promise<GeneratedKey> => ipcRenderer.invoke('key:generate', username),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('shell:open', url),
 
