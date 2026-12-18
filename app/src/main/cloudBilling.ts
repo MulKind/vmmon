@@ -831,6 +831,10 @@ async function huaweiBssCall(
   return json
 }
 
+function huaweiMeasureScale(measureId: unknown): number {
+  return Number(measureId) === 3 ? 0.01 : 1
+}
+
 async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
   const now = new Date()
   const curCycle = currentDashMonth(now)
@@ -839,45 +843,53 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
 
   const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
     huaweiBssCall(acc, 'GET', '/v2/accounts/customer-accounts/balances'),
-    huaweiBssCall(acc, 'POST', '/v2/bills/customer-bills/monthly-sum', {
-      body: { bill_cycle: curCycle, method: 'onself', limit: 100 }
+    huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
+      query: { bill_cycle: curCycle, offset: '0', limit: '100' }
     }),
-    huaweiBssCall(acc, 'POST', '/v2/bills/customer-bills/monthly-sum', {
-      body: { bill_cycle: prevCycle, method: 'onself', limit: 100 }
+    huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
+      query: { bill_cycle: prevCycle, offset: '0', limit: '100' }
     }).catch(() => null),
     huaweiBssCall(acc, 'GET', '/v2/promotions/benefits/coupons', {
-      query: { status: '1', limit: '100' }
+      query: { status: '2', offset: '0', limit: '100' }
     }).catch((e) => {
       warnings.push(`未能拉取华为云优惠券明细（${(e as Error).message}），可检查 IAM 是否授予 BSS 只读权限。`)
       return null
     })
   ])
 
-  type HwBalance = { account_type?: number; amount?: number; currency?: string }
+  type HwBalance = { account_type?: number; amount?: number; currency?: string; measure_id?: number }
   const balances = (balRes.account_balances as HwBalance[]) || []
+  const balRootScale = huaweiMeasureScale(balRes.measure_id)
   let cashBalance = 0
   let bonusBalance = 0
   let currency = (String(balRes.currency || curBillRes.currency || acc.currency || (acc.huaweiSite === 'intl' ? 'USD' : 'CNY'))).toUpperCase()
 
   for (const b of balances) {
     if (b.currency) currency = String(b.currency).toUpperCase()
-    // account_type: 1 = cash, 3 = bonus/promotional balance
-    if (b.account_type === 1) cashBalance += num(b.amount)
-    else if (b.account_type === 3) bonusBalance += num(b.amount)
+    const scale = b.measure_id != null ? huaweiMeasureScale(b.measure_id) : balRootScale
+    const amt = num(b.amount) * scale
+    // account_type: 1 = cash, 5 = bonus/incentive (3 = legacy bonus)
+    if (b.account_type === 1) cashBalance += amt
+    else if (b.account_type === 5 || b.account_type === 3) bonusBalance += amt
   }
 
   type HwBillItem = {
     cloud_service_type_name?: string
     service_type_name?: string
+    cloud_service_type_code?: string
     official_amount?: number
     discount_amount?: number
     coupon_amount?: number
+    flexipurchase_coupon_amount?: number
     cash_amount?: number
     credit_amount?: number
     consume_amount?: number
+    measure_id?: number
   }
   const curItems = (curBillRes.bill_sums as HwBillItem[]) || []
   const prevItems = (prevBillRes?.bill_sums as HwBillItem[]) || []
+  const curRootScale = huaweiMeasureScale(curBillRes.measure_id)
+  const prevRootScale = huaweiMeasureScale(prevBillRes?.measure_id)
 
   let monthGross = 0
   let monthCoupon = 0
@@ -886,16 +898,20 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
   const svcMap = new Map<string, { gross: number; credits: number; net: number }>()
 
   for (const it of curItems) {
-    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount))
-    const official = Math.max(consume, num(it.official_amount ?? consume))
-    const coupon = Math.max(0, num(it.coupon_amount))
-    const discount = Math.max(0, num(it.discount_amount))
-    const net = num(it.cash_amount != null ? num(it.cash_amount) + num(it.credit_amount) : consume - coupon)
+    const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : curRootScale
+    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
+    const official = Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
+    const coupon = Math.max(0, (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
+    const discount = Math.max(0, num(it.discount_amount) * scale)
+    const net =
+      it.cash_amount != null || it.credit_amount != null
+        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
+        : Math.max(0, consume - coupon)
     monthGross += official
     monthCoupon += coupon
     monthDiscount += discount
     monthNet += net
-    const name = it.cloud_service_type_name || it.service_type_name || '其他云服务'
+    const name = it.cloud_service_type_name || it.service_type_name || it.cloud_service_type_code || '其他云服务'
     const entry = svcMap.get(name) || { gross: 0, credits: 0, net: 0 }
     entry.gross += official
     entry.credits += coupon + discount
@@ -903,12 +919,27 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     svcMap.set(name, entry)
   }
 
+  // Fallback to root summary fields if bill_sums is empty while root total_amount is present
+  if (curItems.length === 0 && num(curBillRes.total_amount) > 0) {
+    monthGross = num(curBillRes.total_amount) * curRootScale
+    monthCoupon = (num(curBillRes.coupon_amount) + num(curBillRes.cashcoupon_amount)) * curRootScale
+    monthNet = (num(curBillRes.debit_amount) + num(curBillRes.credit_amount)) * curRootScale || Math.max(0, monthGross - monthCoupon)
+  }
+
   let prevMonthGross = 0
   let prevMonthNet = 0
   for (const it of prevItems) {
-    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount))
-    prevMonthGross += Math.max(consume, num(it.official_amount ?? consume))
-    prevMonthNet += num(it.cash_amount != null ? num(it.cash_amount) + num(it.credit_amount) : consume - num(it.coupon_amount))
+    const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : prevRootScale
+    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
+    prevMonthGross += Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
+    prevMonthNet +=
+      it.cash_amount != null || it.credit_amount != null
+        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
+        : Math.max(0, consume - (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
+  }
+  if (prevItems.length === 0 && prevBillRes && num(prevBillRes.total_amount) > 0) {
+    prevMonthGross = num(prevBillRes.total_amount) * prevRootScale
+    prevMonthNet = (num(prevBillRes.debit_amount) + num(prevBillRes.credit_amount)) * prevRootScale || prevMonthGross
   }
 
   type HwCoupon = {
@@ -917,18 +948,22 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     face_value?: number
     balance?: number
     expire_time?: string
+    expired_time?: string
+    measure_id?: number
   }
   const rawCoupons = (couponRes?.user_coupons as HwCoupon[]) || []
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
-    const total = Math.max(0, num(c.face_value))
-    const remaining = Math.max(0, num(c.balance ?? c.face_value))
+    const scale = huaweiMeasureScale(c.measure_id)
+    const total = Math.max(0, num(c.face_value) * scale)
+    const remaining = Math.max(0, num(c.balance ?? c.face_value) * scale)
+    const exp = c.expired_time || c.expire_time
     return {
       id: c.coupon_id || `hw-c-${idx}`,
       name: c.coupon_name || `华为云代金券 #${idx + 1}`,
       total,
       used: Math.max(0, total - remaining),
       remaining,
-      expiresAt: c.expire_time ? c.expire_time.slice(0, 10) : undefined,
+      expiresAt: exp ? exp.slice(0, 10) : undefined,
       expired: false
     }
   })
