@@ -1,11 +1,21 @@
 import net from 'net'
+import type { Duplex } from 'stream'
 import { EventEmitter } from 'events'
 import { readFileSync } from 'fs'
 import { Client, type ConnectConfig, type ClientChannel } from 'ssh2'
 import type { ProxySettings, VmConfig } from '@shared/types'
-import { computeHostFingerprint, sanitizeVmHost, verifyOrPinHostKey } from './coreLogic'
+import {
+  buildExecRelayCommand,
+  computeHostFingerprint,
+  sanitizeVmHost,
+  shouldFallbackToExecRelay,
+  validateExecRelayTarget,
+  verifyOrPinHostKey
+} from './coreLogic'
 
-export { computeHostFingerprint, verifyOrPinHostKey }
+export { computeHostFingerprint, shouldFallbackToExecRelay, validateExecRelayTarget, verifyOrPinHostKey }
+
+const MAX_EXEC_RELAY_CHANNELS = 4
 
 /** Open a raw TCP socket to host:port through an HTTP CONNECT or SOCKS5 proxy (or directly). */
 export function proxySocket(proxy: ProxySettings, host: string, port: number, timeoutMs = 15000): Promise<net.Socket> {
@@ -135,14 +145,78 @@ export interface Tunnel {
   onClose?: (localPort: number) => void
 }
 
-/** One SSH connection to a VM, with exec/sftp/port-forward helpers. Emits 'close'. */
+/** One SSH connection to a VM, with exec/sftp/port-forward helpers. Emits 'close' and 'forward-mode'. */
 export class SshSession extends EventEmitter {
   client = new Client()
   connected = false
+  forwardMode: 'unknown' | 'direct-tcpip' | 'exec-relay'
   private tunnels = new Map<string, Tunnel>()
+  private activeRelays = 0
+  private relayWaiters: Array<{ grant: () => void; cancel: () => void }> = []
 
   constructor(public vm: VmConfig) {
     super()
+    this.forwardMode =
+      vm.forwardMode === 'direct' ? 'direct-tcpip' : vm.forwardMode === 'exec-relay' ? 'exec-relay' : 'unknown'
+  }
+
+  getResolvedForwardMode(): 'direct-tcpip' | 'exec-relay' | undefined {
+    return this.forwardMode === 'unknown' ? undefined : this.forwardMode
+  }
+
+  private setForwardMode(mode: 'direct-tcpip' | 'exec-relay'): void {
+    if (this.forwardMode === mode) return
+    this.forwardMode = mode
+    this.emit('forward-mode', mode)
+  }
+
+  private acquireRelaySlot(local?: net.Socket): Promise<() => void> {
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      this.activeRelays = Math.max(0, this.activeRelays - 1)
+      const next = this.relayWaiters.shift()
+      if (next) next.grant()
+    }
+    if (this.activeRelays < MAX_EXEC_RELAY_CHANNELS) {
+      this.activeRelays++
+      return Promise.resolve(release)
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = (): void => {
+        const idx = this.relayWaiters.indexOf(entry)
+        if (idx >= 0) this.relayWaiters.splice(idx, 1)
+        reject(new Error('本地连接在等待 exec-relay 通道配额时已关闭'))
+      }
+      const entry = {
+        grant: () => {
+          local?.removeListener('close', onAbort)
+          local?.removeListener('error', onAbort)
+          if (local?.destroyed) {
+            const next = this.relayWaiters.shift()
+            if (next) next.grant()
+            reject(new Error('本地连接已销毁'))
+            return
+          }
+          this.activeRelays++
+          resolve(release)
+        },
+        cancel: () => {
+          local?.removeListener('close', onAbort)
+          local?.removeListener('error', onAbort)
+          reject(new Error('SSH 会话已关闭'))
+        }
+      }
+      local?.once('close', onAbort)
+      local?.once('error', onAbort)
+      this.relayWaiters.push(entry)
+    })
+  }
+
+  private drainRelayWaiters(): void {
+    const list = this.relayWaiters.splice(0)
+    for (const w of list) w.cancel()
   }
 
   async connect(
@@ -339,7 +413,111 @@ export class SshSession extends EventEmitter {
   }
 
   /**
+   * Open a bidirectional TCP relay to remote 127.0.0.1:remotePort via SSH `exec` (Scheme B),
+   * for gateways that disable or do not implement `direct-tcpip`.
+   */
+  openExecRelayStream(remoteHost: string, remotePort: number, timeoutMs = 8000): Promise<Duplex> {
+    let cmd: string
+    try {
+      const target = validateExecRelayTarget(remoteHost, remotePort)
+      cmd = buildExecRelayCommand(target.port)
+    } catch (e) {
+      return Promise.reject(e as Error)
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          reject(new Error(`exec-relay 打开超时 (${timeoutMs}ms)`))
+        }
+      }, timeoutMs)
+
+      this.client.exec(cmd, { pty: false }, (err, channel: ClientChannel) => {
+        clearTimeout(timer)
+        if (err) {
+          if (!settled) {
+            settled = true
+            reject(err)
+          }
+          return
+        }
+        if (settled) {
+          try {
+            channel.close()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        let stderrBuf = ''
+        channel.stderr.on('data', (chunk: Buffer) => {
+          if (stderrBuf.length < 2048) stderrBuf += chunk.toString('utf8')
+        })
+        channel.on('close', (code: number | null) => {
+          if (code && code !== 0 && stderrBuf) {
+            console.warn(`[exec-relay ${this.vm.name}:${remotePort}] exited code=${code}: ${stderrBuf.trim()}`)
+          }
+        })
+        settled = true
+        resolve(channel)
+      })
+    })
+  }
+
+  private openDirectTcpipStream(remoteHost: string, remotePort: number, srcPort: number): Promise<Duplex> {
+    return new Promise((resolve, reject) => {
+      this.client.forwardOut('127.0.0.1', srcPort, remoteHost, remotePort, (err, stream) => {
+        if (err) reject(err)
+        else resolve(stream)
+      })
+    })
+  }
+
+  /**
+   * Unified stream opener: tries direct-tcpip first unless forced/cached as exec-relay,
+   * and falls back strictly on RFC 4254 reason 1/3 (prohibited / unsupported channel type).
+   */
+  async openStream(
+    remoteHost: string,
+    remotePort: number,
+    localSocket?: net.Socket
+  ): Promise<{ stream: Duplex; release?: () => void }> {
+    const openViaRelay = async (): Promise<{ stream: Duplex; release: () => void }> => {
+      const release = await this.acquireRelaySlot(localSocket)
+      try {
+        const stream = await this.openExecRelayStream(remoteHost, remotePort)
+        return { stream, release }
+      } catch (e) {
+        release()
+        throw e
+      }
+    }
+
+    if (this.forwardMode === 'exec-relay') {
+      return openViaRelay()
+    }
+
+    const srcPort = localSocket?.remotePort || 0
+    try {
+      const stream = await this.openDirectTcpipStream(remoteHost, remotePort, srcPort)
+      this.setForwardMode('direct-tcpip')
+      return { stream }
+    } catch (err) {
+      if (this.vm.forwardMode !== 'direct' && shouldFallbackToExecRelay(err)) {
+        const msg = (err as Error)?.message || String(err)
+        console.info(`[ssh ${this.vm.name}] direct-tcpip 不可用 (${msg})，自动切换为 exec-relay 中继模式`)
+        this.setForwardMode('exec-relay')
+        return openViaRelay()
+      }
+      throw err
+    }
+  }
+
+  /**
    * Listen on 127.0.0.1:<localPort> and forward every connection to remoteHost:remotePort as seen from the VM.
+   * Automatically falls back to SSH `exec` Python socket relay when `direct-tcpip` is unsupported/prohibited.
    * If preferredPort is busy a random free port is used.
    */
   async openTunnel(
@@ -362,21 +540,49 @@ export class SshSession extends EventEmitter {
       local.on('error', () => local.destroy())
       local.on('close', () => sockets.delete(local))
       local.setNoDelay(true)
-      this.client.forwardOut('127.0.0.1', local.remotePort || 0, remoteHost, remotePort, (err, remote) => {
-        if (err) {
-          local.destroy()
-          return
-        }
-        local.pipe(remote).pipe(local)
-        const kill = (): void => {
-          local.destroy()
-          remote.destroy()
-        }
-        local.on('error', kill)
-        remote.on('error', kill)
-        local.on('close', () => remote.destroy())
-        remote.on('close', () => local.destroy())
-      })
+      // Pause until the remote channel is ready so early request bytes are not lost before piping
+      local.pause()
+
+      this.openStream(remoteHost, remotePort, local)
+        .then(({ stream: remote, release }) => {
+          let released = false
+          const done = (): void => {
+            if (released) return
+            released = true
+            release?.()
+          }
+          if (local.destroyed) {
+            remote.destroy()
+            done()
+            return
+          }
+          local.pipe(remote)
+          remote.pipe(local)
+          local.resume()
+
+          const kill = (): void => {
+            local.destroy()
+            remote.destroy()
+            done()
+          }
+          local.on('error', kill)
+          remote.on('error', kill)
+          local.on('close', () => {
+            remote.end()
+            remote.destroy()
+            done()
+          })
+          remote.on('close', () => {
+            local.end()
+            done()
+          })
+        })
+        .catch((err) => {
+          if (!local.destroyed) {
+            console.warn(`[ssh tunnel ${this.vm.name}:${remotePort}] openStream failed:`, (err as Error).message)
+            local.destroy()
+          }
+        })
     })
 
     const listen = (p: number): Promise<number> =>
@@ -422,6 +628,7 @@ export class SshSession extends EventEmitter {
   }
 
   closeTunnels(): void {
+    this.drainRelayWaiters()
     for (const k of [...this.tunnels.keys()]) this.closeTunnel(k)
   }
 

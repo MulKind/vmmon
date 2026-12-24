@@ -1,4 +1,4 @@
-export const EXPECTED_AGENT_VERSION = '0.3.3'
+export const EXPECTED_AGENT_VERSION = '0.3.4'
 
 export function parseSemverTuple(v?: string | null): [number, number, number] | null {
   if (!v || typeof v !== 'string') return null

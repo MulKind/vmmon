@@ -9,25 +9,55 @@ export class AgentHttpError extends Error {
   }
 }
 
-const keepAlive = new http.Agent({ keepAlive: true, maxSockets: 4 })
+function isRecycledSocketError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: string; message?: string }
+  const code = String(e.code || '')
+  const msg = String(e.message || '').toLowerCase()
+  return (
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    msg.includes('socket hang up') ||
+    msg.includes('econnreset')
+  )
+}
 
-/** Minimal JSON client for the VMMon agent, reached through a local SSH tunnel port. */
+/**
+ * Minimal JSON client for the VMMon agent, reached through a local SSH tunnel port.
+ * Uses a dedicated Keep-Alive pool (maxSockets: 2) so exec-relay mode stays on 1 persistent
+ * remote Python relay channel in steady state, and automatically heals once if an idle
+ * keep-alive socket is recycled by a restricted SSH gateway.
+ */
 export class AgentClient {
+  private agent: http.Agent
+
   constructor(
     public port: number,
     public token: string
-  ) {}
+  ) {
+    this.agent = new http.Agent({
+      keepAlive: true,
+      maxSockets: 2,
+      keepAliveMsecs: 15_000
+    })
+  }
 
-  request<T>(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 8000): Promise<T> {
+  private requestOnce<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    timeoutMs = 8000
+  ): Promise<T> {
     return new Promise((resolve, reject) => {
       const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body))
+      let gotResponse = false
       const req = http.request(
         {
           host: '127.0.0.1',
           port: this.port,
           method,
           path,
-          agent: keepAlive,
+          agent: this.agent,
           headers: {
             Authorization: `Bearer ${this.token}`,
             Accept: 'application/json',
@@ -36,6 +66,7 @@ export class AgentClient {
           timeout: timeoutMs
         },
         (res) => {
+          gotResponse = true
           const chunks: Buffer[] = []
           res.on('data', (c: Buffer) => chunks.push(c))
           res.on('error', reject)
@@ -56,10 +87,25 @@ export class AgentClient {
         }
       )
       req.on('timeout', () => req.destroy(new Error(`Agent 请求超时: ${path}`)))
-      req.on('error', reject)
+      req.on('error', (err) => {
+        ;(err as Error & { _beforeResponse?: boolean })._beforeResponse = !gotResponse
+        reject(err)
+      })
       if (data) req.write(data)
       req.end()
     })
+  }
+
+  async request<T>(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 8000): Promise<T> {
+    try {
+      return await this.requestOnce<T>(method, path, body, timeoutMs)
+    } catch (err) {
+      const beforeRes = Boolean((err as { _beforeResponse?: boolean })?._beforeResponse)
+      if (method === 'GET' && beforeRes && isRecycledSocketError(err)) {
+        return this.requestOnce<T>(method, path, body, timeoutMs)
+      }
+      throw err
+    }
   }
 
   get<T>(path: string, timeoutMs?: number): Promise<T> {
@@ -68,5 +114,13 @@ export class AgentClient {
 
   post<T>(path: string, body: unknown, timeoutMs?: number): Promise<T> {
     return this.request<T>('POST', path, body, timeoutMs)
+  }
+
+  destroy(): void {
+    try {
+      this.agent.destroy()
+    } catch {
+      /* ignore */
+    }
   }
 }

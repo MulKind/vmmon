@@ -144,6 +144,176 @@ export function verifyOrPinHostKey(
   return { ok: pinned === fingerprint, fingerprint, shouldPin: false }
 }
 
+// ---------- SSH Exec-Relay Fallback (RFC 4254 Reason Classification) ----------
+
+/**
+ * Determine whether an ssh2 `forwardOut` (direct-tcpip) error indicates the SSH server/gateway
+ * forbids or does not implement TCP port forwarding (RFC 4254 reason 1 or 3), vs transient
+ * target-not-listening / resource errors (reason 2 or 4) that must NOT trigger fallback.
+ */
+export function shouldFallbackToExecRelay(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { reason?: number | string; code?: number | string; message?: string }
+  const rawReason = e.reason ?? e.code
+  const reason = typeof rawReason === 'number' || (typeof rawReason === 'string' && /^\d+$/.test(rawReason.trim()))
+    ? Number(rawReason)
+    : NaN
+  if (reason === 1 || reason === 3) return true
+  if (reason === 2 || reason === 4) return false
+
+  const msg = String(e.message ?? '').toLowerCase()
+  if (
+    msg.includes('connect failed') ||
+    msg.includes('connection refused') ||
+    msg.includes('econnrefused') ||
+    msg.includes('resource shortage')
+  ) {
+    return false
+  }
+  return (
+    msg.includes('unsupported channel type') ||
+    msg.includes('unknown channel type') ||
+    msg.includes('administratively prohibited') ||
+    (msg.includes('open failed') && msg.includes('prohibited')) ||
+    (msg.includes('direct-tcpip') && (msg.includes('disabled') || msg.includes('not supported') || msg.includes('unsupported')))
+  )
+}
+
+/**
+ * Enforce security boundary for SSH exec-relay: only loopback targets and valid integer ports 1..65535.
+ */
+export function validateExecRelayTarget(remoteHost: string, remotePort: number): { host: '127.0.0.1'; port: number } {
+  const normalizedHost = (remoteHost || '127.0.0.1').trim().toLowerCase()
+  const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1', '0.0.0.0', ''])
+  if (!allowedHosts.has(normalizedHost)) {
+    throw new Error(`exec-relay 仅允许转发至远端本机回环地址，拒绝目标主机: "${remoteHost}"`)
+  }
+  if (typeof remotePort !== 'number' || !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+    throw new Error(`无效的远端端口号: ${String(remotePort)}`)
+  }
+  return { host: '127.0.0.1', port: remotePort }
+}
+
+/**
+ * Zero-dependency Python 3 non-blocking bidirectional TCP relay with backpressure & clean EOF handling.
+ * Connects strictly to 127.0.0.1:<port>; HTTP headers & tokens stay inside the TCP stream, never in argv.
+ */
+export const EXEC_RELAY_PYTHON_SCRIPT = [
+  'import errno, os, selectors, socket, sys',
+  'port = int(sys.argv[1])',
+  'if not (1 <= port <= 65535):',
+  '    sys.exit(2)',
+  'try:',
+  '    sock = socket.create_connection(("127.0.0.1", port), timeout=5)',
+  'except OSError as exc:',
+  '    sys.stderr.write(f"connect failed: {exc}\\n")',
+  '    sys.exit(3)',
+  'try:',
+  '    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)',
+  'except OSError:',
+  '    pass',
+  'sock.setblocking(False)',
+  'in_fd = sys.stdin.buffer.fileno()',
+  'out_fd = sys.stdout.buffer.fileno()',
+  'os.set_blocking(in_fd, False)',
+  'os.set_blocking(out_fd, False)',
+  'sel = selectors.DefaultSelector()',
+  'HIGH_WATER = 262144',
+  'to_sock = bytearray()',
+  'to_out = bytearray()',
+  'in_closed = False',
+  'sock_closed = False',
+  'shut_wr = False',
+  'def sync():',
+  '    for fd, mask, tag in (',
+  '        (in_fd, 0 if (in_closed or len(to_sock) >= HIGH_WATER) else selectors.EVENT_READ, "in"),',
+  '        (out_fd, selectors.EVENT_WRITE if to_out else 0, "out"),',
+  '        (sock, (0 if (sock_closed or len(to_out) >= HIGH_WATER) else selectors.EVENT_READ) | (selectors.EVENT_WRITE if to_sock else 0), "sock"),',
+  '    ):',
+  '        try:',
+  '            key = sel.get_key(fd)',
+  '        except KeyError:',
+  '            key = None',
+  '        if mask:',
+  '            if key is None:',
+  '                sel.register(fd, mask, tag)',
+  '            elif key.events != mask:',
+  '                sel.modify(fd, mask, tag)',
+  '        elif key is not None:',
+  '            sel.unregister(fd)',
+  'try:',
+  '    while True:',
+  '        if in_closed and not to_sock and not shut_wr:',
+  '            shut_wr = True',
+  '            try:',
+  '                sock.shutdown(socket.SHUT_WR)',
+  '            except OSError:',
+  '                pass',
+  '        if sock_closed and not to_out:',
+  '            break',
+  '        sync()',
+  '        events = sel.select(timeout=30)',
+  '        for key, ev in events:',
+  '            tag = key.data',
+  '            if tag == "in" and (ev & selectors.EVENT_READ):',
+  '                try:',
+  '                    chunk = os.read(in_fd, 65536)',
+  '                except BlockingIOError:',
+  '                    continue',
+  '                except OSError:',
+  '                    chunk = b""',
+  '                if not chunk:',
+  '                    in_closed = True',
+  '                else:',
+  '                    to_sock.extend(chunk)',
+  '            elif tag == "sock":',
+  '                if ev & selectors.EVENT_READ:',
+  '                    try:',
+  '                        chunk = sock.recv(65536)',
+  '                    except BlockingIOError:',
+  '                        chunk = None',
+  '                    except OSError:',
+  '                        chunk = b""',
+  '                    if chunk == b"":',
+  '                        sock_closed = True',
+  '                    elif chunk:',
+  '                        to_out.extend(chunk)',
+  '                if (ev & selectors.EVENT_WRITE) and to_sock:',
+  '                    try:',
+  '                        n = sock.send(to_sock)',
+  '                        if n > 0:',
+  '                            del to_sock[:n]',
+  '                    except BlockingIOError:',
+  '                        pass',
+  '                    except OSError:',
+  '                        to_sock.clear()',
+  '                        sock_closed = True',
+  '            elif tag == "out" and (ev & selectors.EVENT_WRITE) and to_out:',
+  '                try:',
+  '                    n = os.write(out_fd, to_out)',
+  '                    if n > 0:',
+  '                        del to_out[:n]',
+  '                except BlockingIOError:',
+  '                    pass',
+  '                except OSError as exc:',
+  '                    if exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.EBADF):',
+  '                        to_out.clear()',
+  '                        sock_closed = True',
+  '                        break',
+  '                    raise',
+  'finally:',
+  '    sel.close()',
+  '    sock.close()',
+  ''
+].join('\n')
+
+const EXEC_RELAY_B64 = Buffer.from(EXEC_RELAY_PYTHON_SCRIPT, 'utf8').toString('base64')
+
+export function buildExecRelayCommand(remotePort: number): string {
+  const { port } = validateExecRelayTarget('127.0.0.1', remotePort)
+  return `python3 -u -c "import base64,sys;exec(base64.b64decode('${EXEC_RELAY_B64}'))" ${port}`
+}
+
 // ---------- Credential DTO Redaction & Merging ----------
 
 export function redactVm(vm: VmConfig): VmConfig {
@@ -793,6 +963,9 @@ export function parseImportBundle(rawJson: string): {
         passphrase: undefined,
         agentToken: undefined
       })
+      if (clean.forwardMode && !['auto', 'direct', 'exec-relay'].includes(clean.forwardMode)) {
+        delete clean.forwardMode
+      }
       vms.push(clean)
     }
   }

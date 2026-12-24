@@ -254,6 +254,13 @@ function toggleServiceDetails(s: Service): void {
             <i class="dot" :style="{ background: CONN_COLOR[st?.state || 'disconnected'] }" />
             {{ CONN_LABEL[st?.state || 'disconnected'] }}
           </span>
+          <span
+            v-if="st?.resolvedForwardMode === 'exec-relay'"
+            class="badge"
+            title="当前主机通过 SSH exec Python Socket 双向中继传输（无需 direct-tcpip）"
+          >
+            Exec 中继
+          </span>
         </div>
         <div class="sub mono ellipsis">
           {{ vm.kind === 'demo' ? 'demo-host' : `${vm.username}@${vm.host}:${vm.port}` }}

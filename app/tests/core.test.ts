@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   allocateCreditsWaterfall,
   buildDockerExecCommand,
+  buildExecRelayCommand,
   buildRedactedExportBundle,
   buildSafeKeyFilename,
   clampTerminalSize,
@@ -10,6 +11,7 @@ import {
   computeHostFingerprint,
   evaluateServiceAlerts,
   evaluateVmMetricAlerts,
+  EXEC_RELAY_PYTHON_SCRIPT,
   EXPECTED_AGENT_VERSION,
   extractAllowedGcpConsoleUrl,
   formatValidatedBqTableRef,
@@ -26,10 +28,12 @@ import {
   redactVm,
   sanitizeVmHost,
   selectBillingExportTable,
+  shouldFallbackToExecRelay,
   stripAnsiSequences,
   summarizeCreditGrants,
   TerminalFlowController,
   validateAllowedTokenUri,
+  validateExecRelayTarget,
   verifyOrPinHostKey
 } from '../src/main/coreLogic.ts'
 import type {
@@ -810,5 +814,60 @@ describe('Custom cloud provider: JSON path mapping, secret handling & config imp
     ]) {
       assert.equal(key in acc, false, `field should be dropped: ${key}`)
     }
+  })
+})
+
+describe('SSH exec-relay fallback classification and security boundaries', () => {
+  it('triggers fallback strictly for RFC 4254 reason 1/3 and unsupported channel errors', () => {
+    assert.equal(shouldFallbackToExecRelay({ reason: 1, message: 'Channel open failure' }), true)
+    assert.equal(shouldFallbackToExecRelay({ reason: 3, message: 'Channel open failure' }), true)
+    assert.equal(shouldFallbackToExecRelay({ code: '3', message: 'open failed' }), true)
+    assert.equal(
+      shouldFallbackToExecRelay(new Error('channel 2: open failed: unknown channel type: unsupported channel type')),
+      true
+    )
+    assert.equal(shouldFallbackToExecRelay(new Error('open failed: administratively prohibited')), true)
+  })
+
+  it('never falls back on reason 2 (CONNECT_FAILED), reason 4 (RESOURCE_SHORTAGE), or network errors', () => {
+    assert.equal(shouldFallbackToExecRelay({ reason: 2, message: 'Connect failed' }), false)
+    assert.equal(shouldFallbackToExecRelay({ reason: 4, message: 'Resource shortage' }), false)
+    assert.equal(shouldFallbackToExecRelay(new Error('Connection refused')), false)
+    assert.equal(shouldFallbackToExecRelay(new Error('ETIMEDOUT')), false)
+    assert.equal(shouldFallbackToExecRelay(null), false)
+  })
+
+  it('rejects invalid ports, shell injection attempts, and non-loopback SSRF hosts', () => {
+    assert.deepEqual(validateExecRelayTarget('127.0.0.1', 9527), { host: '127.0.0.1', port: 9527 })
+    assert.deepEqual(validateExecRelayTarget('localhost', 8080), { host: '127.0.0.1', port: 8080 })
+    assert.deepEqual(validateExecRelayTarget('::1', 443), { host: '127.0.0.1', port: 443 })
+
+    for (const badPort of [0, -1, 65536, 70000, NaN, 80.5, '9527; id' as unknown as number]) {
+      assert.throws(() => validateExecRelayTarget('127.0.0.1', badPort))
+      assert.throws(() => buildExecRelayCommand(badPort))
+    }
+    for (const badHost of ['10.0.0.5', '169.254.169.254', 'example.com', '127.0.0.1:9527']) {
+      assert.throws(() => validateExecRelayTarget(badHost, 9527))
+    }
+  })
+
+  it('builds a base64-encoded python3 relay command with strict port argument and zero embedded secrets', () => {
+    const cmd = buildExecRelayCommand(9527)
+    assert.match(cmd, /^python3 -u -c "import base64,sys;exec\(base64\.b64decode\('[A-Za-z0-9+/=]+'\)\)" 9527$/)
+    assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('("127.0.0.1", port)'))
+    assert.ok(!cmd.includes('Bearer'))
+  })
+
+  it('validates VM forwardMode during config import', () => {
+    const raw = JSON.stringify({
+      schema: 'vmmon-export-v1',
+      vms: [
+        { id: 'v1', name: 'Hoody', kind: 'ssh', host: '1.2.3.4', port: 22, username: 'u', authType: 'key', agentPort: 9527, forwardMode: 'exec-relay' },
+        { id: 'v2', name: 'Bad', kind: 'ssh', host: '1.2.3.4', port: 22, username: 'u', authType: 'key', agentPort: 9527, forwardMode: 'evil-mode' }
+      ]
+    })
+    const parsed = parseImportBundle(raw)
+    assert.equal(parsed.vms[0].forwardMode, 'exec-relay')
+    assert.equal(parsed.vms[1].forwardMode, undefined)
   })
 })

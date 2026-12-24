@@ -58,9 +58,16 @@ class VmRuntime {
   }
 
   setStatus(state: ConnState, message?: string): void {
-    if (this.status.state === state && this.status.message === message) return
+    const resolvedForwardMode = this.session?.getResolvedForwardMode()
+    if (
+      this.status.state === state &&
+      this.status.message === message &&
+      this.status.resolvedForwardMode === resolvedForwardMode
+    ) {
+      return
+    }
     const prevState = this.status.state
-    this.status = { vmId: this.vm.id, state, message, since: Date.now() }
+    this.status = { vmId: this.vm.id, state, message, since: Date.now(), resolvedForwardMode }
     this.mgr.emit('status', this.status)
     if (state === 'connected') {
       this.wasConnected = true
@@ -92,9 +99,10 @@ class VmRuntime {
     this.clearTimers()
     if (this.retry) clearTimeout(this.retry)
     this.retry = null
+    this.agent?.destroy()
+    this.agent = null
     this.session?.end()
     this.session = null
-    this.agent = null
     this.setStatus('disconnected')
   }
 
@@ -128,9 +136,10 @@ class VmRuntime {
   async connect(): Promise<void> {
     if (this.stopped) return
     this.clearTimers()
+    this.agent?.destroy()
+    this.agent = null
     this.session?.end()
     this.session = null
-    this.agent = null
 
     if (this.vm.kind === 'demo') {
       this.setStatus('connecting')
@@ -167,9 +176,17 @@ class VmRuntime {
       return
     }
     this.session = session
+    session.on('forward-mode', (mode: 'direct-tcpip' | 'exec-relay') => {
+      if (this.session !== session) return
+      if (this.status.resolvedForwardMode !== mode) {
+        this.status = { ...this.status, resolvedForwardMode: mode }
+        this.mgr.emit('status', this.status)
+      }
+    })
     session.on('close', () => {
       if (this.session !== session) return
       this.clearTimers()
+      this.agent?.destroy()
       this.agent = null
       this.session = null
       if (!this.stopped) {
@@ -196,6 +213,7 @@ class VmRuntime {
         return
       }
       const t = await session.openTunnel('agent', '127.0.0.1', this.vm.agentPort || 9527)
+      this.agent?.destroy()
       this.agent = new AgentClient(t.localPort, this.vm.agentToken)
       try {
         this.info = await this.agent.get<AgentInfo>('/api/v1/info')
@@ -204,6 +222,7 @@ class VmRuntime {
           const tok = await this.readRemoteToken()
           if (tok && tok !== this.vm.agentToken) {
             this.vm = store.patchVm(this.vm.id, { agentToken: tok }) || this.vm
+            this.agent?.destroy()
             this.agent = new AgentClient(t.localPort, tok)
             this.info = await this.agent.get<AgentInfo>('/api/v1/info')
           } else throw new Error('Agent Token 无效')
@@ -356,6 +375,7 @@ export class VmManager extends EventEmitter {
         'passphrase',
         'password',
         'hostFingerprint',
+        'forwardMode',
         'agentPort',
         'agentToken',
         'kind'

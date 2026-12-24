@@ -171,6 +171,23 @@ async function save(): Promise<void> {
               />
             </div>
             <div style="grid-column: 1 / -1">
+              <label>端口转发模式（隧道传输）</label>
+              <div class="seg">
+                <button :class="{ on: !f.forwardMode || f.forwardMode === 'auto' }" @click="f.forwardMode = 'auto'">
+                  自动探测（推荐）
+                </button>
+                <button :class="{ on: f.forwardMode === 'direct' }" @click="f.forwardMode = 'direct'">
+                  仅直连 (direct-tcpip)
+                </button>
+                <button :class="{ on: f.forwardMode === 'exec-relay' }" @click="f.forwardMode = 'exec-relay'">
+                  SSH Exec 中继
+                </button>
+              </div>
+              <div class="dim" style="font-size: 11.5px; margin-top: 4px">
+                默认优先使用 SSH direct-tcpip；若主机禁用端口转发（如 Hoody 或 AllowTcpForwarding no）会自动回退至 Python Socket 双向中继。
+              </div>
+            </div>
+            <div style="grid-column: 1 / -1">
               <label>已固定的 SSH 主机指纹 (TOFU 防中间人校验)</label>
               <div class="row">
                 <input

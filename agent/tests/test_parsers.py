@@ -641,6 +641,42 @@ class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
         svcs = state.get_services()["services"]
         self.assertEqual(svcs[0]["health"], "healthy")
 
+    def test_cgroup_v2_memory_and_cpu_limits(self) -> None:
+        self.assertIsNone(vmmon_agent.parse_cgroup_v2_cpu_max("max 100000\n"))
+        self.assertAlmostEqual(vmmon_agent.parse_cgroup_v2_cpu_max("150000 100000\n") or 0.0, 1.5)
+        self.assertIsNone(vmmon_agent.parse_cgroup_v2_memory_limit("max\n"))
+        self.assertEqual(vmmon_agent.parse_cgroup_v2_memory_limit("1073741824\n"), 1073741824)
+
+        host_mem = {
+            "total": 16 * 1024 ** 3,
+            "used": 8 * 1024 ** 3,
+            "available": 8 * 1024 ** 3,
+            "percent": 50.0,
+            "buffers": 0,
+            "cached": 0,
+            "swap_total": 0,
+            "swap_used": 0,
+        }
+        # Unlimited cgroup leaves host_mem untouched
+        self.assertEqual(
+            vmmon_agent.apply_cgroup_v2_memory(host_mem, "max\n", "536870912\n"),
+            host_mem,
+        )
+        # 1 GiB container limit with 600 MiB current and 100 MiB inactive_file -> 500 MiB working set
+        gib = 1024 ** 3
+        mib = 1024 ** 2
+        cg_mem = vmmon_agent.apply_cgroup_v2_memory(
+            host_mem,
+            str(gib),
+            str(600 * mib),
+            f"anon {400 * mib}\nfile {200 * mib}\ninactive_file {100 * mib}\n",
+        )
+        self.assertEqual(cg_mem["total"], gib)
+        self.assertEqual(cg_mem["used"], 500 * mib)
+        self.assertEqual(cg_mem["available"], gib - 500 * mib)
+        self.assertEqual(cg_mem["cached"], 200 * mib)
+        self.assertAlmostEqual(cg_mem["percent"], round((500 / 1024) * 100.0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

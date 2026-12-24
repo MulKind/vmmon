@@ -12,6 +12,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -43,7 +44,7 @@ except ImportError:  # Windows compatibility for tests
     pwd = None  # type: ignore
 
 
-AGENT_VERSION = "0.3.3"
+AGENT_VERSION = "0.3.4"
 DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
@@ -267,6 +268,92 @@ def parse_proc_meminfo(text: str) -> Dict[str, Any]:
         "swap_total": swap_total,
         "swap_used": swap_used,
     }
+
+
+def parse_cgroup_v2_cpu_max(text: Optional[str]) -> Optional[float]:
+    """
+    Parse /sys/fs/cgroup/cpu.max (e.g. '200000 100000' -> 2.0, 'max 100000' -> None).
+    """
+    if not text:
+        return None
+    parts = text.strip().split()
+    if len(parts) < 2 or parts[0] == "max":
+        return None
+    try:
+        quota = int(parts[0])
+        period = int(parts[1])
+    except ValueError:
+        return None
+    if quota <= 0 or period <= 0:
+        return None
+    return quota / period
+
+
+def parse_cgroup_v2_memory_limit(text: Optional[str]) -> Optional[int]:
+    """
+    Parse /sys/fs/cgroup/memory.max (integer bytes, or None when unlimited/'max').
+    """
+    if not text:
+        return None
+    s = text.strip()
+    if not s or s == "max":
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def apply_cgroup_v2_memory(
+    mem: Dict[str, Any],
+    limit_text: Optional[str],
+    current_text: Optional[str],
+    stat_text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    When running inside a memory-limited cgroup v2 container (e.g. LXC / Docker),
+    override host /proc/meminfo totals with container cgroup v2 limits and usage.
+    Falls back untouched when unlimited or unavailable.
+    """
+    limit_bytes = parse_cgroup_v2_memory_limit(limit_text)
+    if limit_bytes is None:
+        return mem
+    host_total = int(mem.get("total", 0) or 0)
+    if host_total > 0 and limit_bytes >= host_total:
+        return mem
+
+    out = dict(mem)
+    out["total"] = limit_bytes
+    cur_bytes = parse_cgroup_v2_memory_limit(current_text)
+    if cur_bytes is not None:
+        inactive_file = 0
+        file_cache = 0
+        if stat_text:
+            for line in stat_text.splitlines():
+                parts = line.strip().split()
+                if len(parts) == 2:
+                    try:
+                        v = int(parts[1])
+                    except ValueError:
+                        continue
+                    if parts[0] == "inactive_file":
+                        inactive_file = v
+                    elif parts[0] == "file":
+                        file_cache = v
+        # Match Docker/systemd-cgtop working-set semantics: subtract reclaimable inactive file cache
+        used = max(0, min(limit_bytes, cur_bytes - inactive_file))
+        available = max(0, limit_bytes - used)
+        out["used"] = used
+        out["available"] = available
+        out["cached"] = file_cache if file_cache > 0 else out.get("cached", 0)
+        out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
+    else:
+        used = min(limit_bytes, int(out.get("used", 0) or 0))
+        out["used"] = used
+        out["available"] = max(0, limit_bytes - used)
+        out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
+    return out
 
 
 def is_ignored_net_interface(name: str) -> bool:
@@ -2070,10 +2157,21 @@ class AgentState:
         kernel = platform.release()
         arch = platform.machine() or "unknown"
         cpu_model = self._read_cpu_model()
-        cpu_count = os.cpu_count() or 1
+        host_cpu_count = os.cpu_count() or 1
+        cg_cpu = parse_cgroup_v2_cpu_max(read_text_file("/sys/fs/cgroup/cpu.max"))
+        cpu_count = (
+            max(1, min(host_cpu_count, int(math.ceil(cg_cpu))))
+            if cg_cpu is not None
+            else host_cpu_count
+        )
 
         meminfo_text = read_text_file("/proc/meminfo") or ""
-        mem_parsed = parse_proc_meminfo(meminfo_text)
+        mem_parsed = apply_cgroup_v2_memory(
+            parse_proc_meminfo(meminfo_text),
+            read_text_file("/sys/fs/cgroup/memory.max"),
+            read_text_file("/sys/fs/cgroup/memory.current"),
+            read_text_file("/sys/fs/cgroup/memory.stat"),
+        )
         mem_total = mem_parsed.get("total", 0)
 
         stat_text = read_text_file("/proc/stat") or ""
@@ -2242,9 +2340,14 @@ class AgentState:
                 "steal": 0.0,
             }
 
-        # Memory
+        # Memory (prefer cgroup v2 container quota when lower than host RAM)
         meminfo_text = read_text_file("/proc/meminfo") or ""
-        mem_metrics = parse_proc_meminfo(meminfo_text)
+        mem_metrics = apply_cgroup_v2_memory(
+            parse_proc_meminfo(meminfo_text),
+            read_text_file("/sys/fs/cgroup/memory.max"),
+            read_text_file("/sys/fs/cgroup/memory.current"),
+            read_text_file("/sys/fs/cgroup/memory.stat"),
+        )
 
         # Disks
         disks = self._read_disks()

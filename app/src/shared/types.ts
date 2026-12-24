@@ -72,6 +72,8 @@ export interface ExportImportResult {
 
 export type AuthType = 'key' | 'password' | 'agent'
 
+export type ForwardMode = 'auto' | 'direct' | 'exec-relay'
+
 export interface VmConfig {
   id: string
   name: string
@@ -94,6 +96,8 @@ export interface VmConfig {
   clearAgentToken?: boolean
   /** Pinned SSH host public key fingerprint (SHA256:base64); empty string resets pin */
   hostFingerprint?: string
+  /** Tunnel forwarding strategy: auto (default, falls back to exec-relay), direct, or exec-relay */
+  forwardMode?: ForwardMode
   agentPort: number
   /** GCP meta (optional, informational for now) */
   gcpProject?: string
@@ -121,6 +125,8 @@ export interface VmStatus {
   state: ConnState
   message?: string
   since: number
+  /** Active tunnel forwarding transport resolved at runtime */
+  resolvedForwardMode?: 'direct-tcpip' | 'exec-relay'
 }
 
 // ---------- Agent API v1 (see docs/agent-api.md) ----------
