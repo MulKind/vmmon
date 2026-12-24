@@ -5,9 +5,11 @@ import { BarChart, LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { CloudBillingAccount, CloudBillingSummary, CloudProvider } from '@shared/types'
-import { state, goHome, openGcpConsoleTab, errMsg, toast } from '../store'
+import { state, openGcpConsoleTab, errMsg, toast } from '../store'
 import { fmtMoney } from '../util'
 import { readChartTheme } from '../theme/chart'
+import BillingHero, { type CurrencyHeroRow } from '../components/BillingHero.vue'
+import AccountTable from '../components/AccountTable.vue'
 import CloudBillingDialog from '../components/CloudBillingDialog.vue'
 import Icon from '../components/Icon.vue'
 
@@ -37,13 +39,40 @@ const editingAccount = ref<CloudBillingAccount | null>(null)
 const showDialog = ref(false)
 const refreshing = ref(false)
 const alertsExpanded = ref(false)
+const servicesExpanded = ref(false)
 const chartEl = ref<HTMLDivElement>()
 const chart = shallowRef<echarts.ECharts>()
 let ro: ResizeObserver | null = null
 
-const displayedAlerts = computed(() => {
-  if (state.budgetAlerts.length <= 2 || alertsExpanded.value) return state.budgetAlerts
-  return []
+const accounts = computed(() => state.cloudBillingAccounts)
+const summariesMap = computed(() => state.cloudBillingSummaries)
+
+const selectedAccount = computed(() =>
+  activeView.value === 'all' ? null : accounts.value.find((a) => a.id === activeView.value) || null
+)
+const bs = computed(() => (selectedAccount.value ? summariesMap.value[selectedAccount.value.id] || null : null))
+
+const currentMonthLabel = computed(() => {
+  const ym = bs.value?.invoiceMonth || Object.values(summariesMap.value)[0]?.invoiceMonth
+  if (ym && ym.length >= 6) return `${ym.slice(0, 4)}年${ym.slice(4, 6)}月`
+  const now = new Date()
+  return `${now.getFullYear()}年${String(now.getMonth() + 1).padStart(2, '0')}月`
+})
+
+const hasCriticalAlert = computed(() => state.budgetAlerts.some((a) => a.level === 'critical'))
+
+/** Strictly grouped per currency (no FX conversion). */
+const currencyHeroRows = computed<CurrencyHeroRow[]>(() => {
+  const map = new Map<string, CurrencyHeroRow>()
+  for (const acc of accounts.value) {
+    const s = summariesMap.value[acc.id]
+    if (!s) continue
+    const cur = (s.currency || acc.currency || 'USD').toUpperCase()
+    const row = map.get(cur) || { currency: cur, items: [] }
+    row.items.push({ account: acc, summary: s })
+    map.set(cur, row)
+  }
+  return [...map.values()].sort((a, b) => a.currency.localeCompare(b.currency))
 })
 
 const sortedByService = computed(() => {
@@ -56,54 +85,9 @@ const sortedByService = computed(() => {
   }))
 })
 
-const accounts = computed(() => state.cloudBillingAccounts)
-const summariesMap = computed(() => state.cloudBillingSummaries)
-const allSummaries = computed(() =>
-  accounts.value
-    .map((a) => summariesMap.value[a.id])
-    .filter((s): s is CloudBillingSummary => Boolean(s))
+const visibleServicesList = computed(() =>
+  servicesExpanded.value ? sortedByService.value : sortedByService.value.slice(0, 8)
 )
-
-const selectedAccount = computed(() =>
-  activeView.value === 'all' ? null : accounts.value.find((a) => a.id === activeView.value) || null
-)
-const bs = computed(() => (selectedAccount.value ? summariesMap.value[selectedAccount.value.id] || null : null))
-
-/** Strictly grouped per currency (no cross-currency FX conversion). */
-const currencyGroups = computed(() => {
-  const map = new Map<
-    string,
-    {
-      currency: string
-      accountCount: number
-      monthGross: number
-      monthNet: number
-      creditRemaining: number
-      cashBalance: number
-      overBudgetCount: number
-    }
-  >()
-  for (const s of allSummaries.value) {
-    const cur = (s.currency || 'USD').toUpperCase()
-    const g = map.get(cur) || {
-      currency: cur,
-      accountCount: 0,
-      monthGross: 0,
-      monthNet: 0,
-      creditRemaining: 0,
-      cashBalance: 0,
-      overBudgetCount: 0
-    }
-    g.accountCount++
-    g.monthGross += Math.max(0, s.monthGrossCost || 0)
-    g.monthNet += s.monthNetCost || 0
-    g.creditRemaining += Math.max(0, s.totalCreditRemaining || 0)
-    g.cashBalance += Math.max(0, s.cashBalance || 0)
-    if (s.budgetStatus?.level === 'over') g.overBudgetCount++
-    map.set(cur, g)
-  }
-  return [...map.values()].sort((a, b) => a.currency.localeCompare(b.currency))
-})
 
 function money(val: number | null | undefined, cur?: string): string {
   return fmtMoney(val, cur || bs.value?.currency || 'USD')
@@ -112,10 +96,6 @@ function money(val: number | null | undefined, cur?: string): string {
 function fmtYm(ym: string | undefined): string {
   if (!ym || ym.length < 6) return ym || '本月'
   return `${ym.slice(0, 4)}年${ym.slice(4, 6)}月`
-}
-
-function accountAlerts(accountId: string) {
-  return state.budgetAlerts.filter((a) => a.accountId === accountId)
 }
 
 function openAddDialog(): void {
@@ -284,6 +264,7 @@ function renderChart(): void {
       : null
   chart.value.setOption(
     {
+      animation: false,
       backgroundColor: 'transparent',
       tooltip: {
         trigger: 'axis',
@@ -296,10 +277,10 @@ function renderChart(): void {
         top: 0,
         right: 8,
         textStyle: { color: theme.axis, fontSize: 11.5 },
-        itemWidth: 12,
-        itemHeight: 8
+        itemWidth: 10,
+        itemHeight: 6
       },
-      grid: { top: 32, left: 64, right: 16, bottom: 26 },
+      grid: { top: 32, left: 60, right: 16, bottom: 26 },
       xAxis: {
         type: 'category',
         data: trend.map((d) => d.date.slice(5)),
@@ -312,14 +293,14 @@ function renderChart(): void {
         axisLabel: { color: theme.axis, fontSize: 11, formatter: (v: number) => `${CURRENCY_SYM[cur] || ''}${numFmt.format(v)}` }
       },
       series: [
-        { name: '原始消费', type: 'bar', barMaxWidth: 16, itemStyle: { color: theme.series1, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
-        { name: '赠金/优惠抵扣', type: 'bar', barMaxWidth: 16, itemStyle: { color: theme.series5, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
+        { name: '原始消费', type: 'bar', barMaxWidth: 14, itemStyle: { color: theme.series1, borderRadius: [3, 3, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
+        { name: '抵扣', type: 'bar', barMaxWidth: 14, itemStyle: { color: theme.series5, borderRadius: [3, 3, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
         {
-          name: '实际净应付',
+          name: '净应付',
           type: 'line',
           smooth: false,
-          symbolSize: 5,
-          lineStyle: { width: 2, color: theme.series2 },
+          symbolSize: 4,
+          lineStyle: { width: 1.75, color: theme.series2 },
           itemStyle: { color: theme.series2 },
           data: trend.map((d) => Number(d.net.toFixed(2))),
           ...(dailyBudget
@@ -327,7 +308,7 @@ function renderChart(): void {
                 markLine: {
                   silent: true,
                   symbol: 'none',
-                  lineStyle: { color: theme.warn, type: 'dashed', width: 1.5 },
+                  lineStyle: { color: theme.warn, type: 'dashed', width: 1.2 },
                   label: {
                     formatter: `日均预算 ${money(dailyBudget, cur)}`,
                     color: theme.warn,
@@ -348,6 +329,7 @@ function renderChart(): void {
 watch(
   [activeView, () => bs.value?.fetchedAt],
   async () => {
+    servicesExpanded.value = false
     if (chart.value && (!bs.value || !bs.value.dailyTrend.length)) {
       chart.value.dispose()
       chart.value = undefined
@@ -373,234 +355,116 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="billing num">
+    <!-- Top page header -->
     <header class="bar-top">
-      <button class="ghost" @click="goHome"><Icon name="arrow-left" :size="15" /> 返回虚拟机</button>
-      <div class="title">
-        <h2>
-          <Icon name="credit-card" :size="20" style="color: var(--info)" /> 多云账单与预算中心
-          <span v-if="accounts.length" class="badge">{{ accounts.length }} 个云账户</span>
-        </h2>
-        <div class="sub muted">
-          支持 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云，按币种精确分列
-        </div>
+      <div class="head-left">
+        <h1>多云账单</h1>
+        <span class="muted month-tag">{{ currentMonthLabel }}</span>
       </div>
       <div class="grow" />
       <div class="row">
         <button v-if="accounts.length" :disabled="refreshing" @click="refreshAll">
           <Icon name="refresh" :size="14" :class="{ spin: refreshing }" /> 刷新全部
         </button>
-        <button class="primary" @click="openAddDialog"><Icon name="plus" :size="14" /> 添加云账户</button>
+        <button class="primary" @click="openAddDialog">
+          <Icon name="plus" :size="14" /> 添加账户
+        </button>
       </div>
     </header>
 
-    <!-- Active Budget / Low-Balance Alerts Banner (auto-collapses when > 2) -->
-    <div v-if="state.budgetAlerts.length" class="alerts-stack">
-      <div
-        v-if="state.budgetAlerts.length > 2"
-        class="alert-banner card"
-        :class="state.budgetAlerts.some((a) => a.level === 'critical') ? 'critical' : 'warn'"
-      >
-        <Icon
-          name="alert"
-          :size="17"
-          :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--danger)' : 'var(--warn)' }"
-        />
-        <div class="grow">
-          <b>共有 {{ state.budgetAlerts.length }} 条预算与余量告警</b>
-          <div class="muted" style="font-size: 12.5px">
-            {{ state.budgetAlerts[0].title }} 等 {{ state.budgetAlerts.length }} 项需要关注
+    <!-- Single-line collapsible Alerts bar -->
+    <div v-if="state.budgetAlerts.length" class="alert-bar card" :class="{ crit: hasCriticalAlert }">
+      <button type="button" class="alert-head" @click="alertsExpanded = !alertsExpanded">
+        <Icon name="alert" :size="15" :style="{ color: hasCriticalAlert ? 'var(--danger)' : 'var(--warn)' }" />
+        <span class="alert-summary ellipsis">
+          <b>{{ state.budgetAlerts.length }} 条预算告警</b>
+          <span class="muted"> · {{ state.budgetAlerts[0].title }}</span>
+        </span>
+        <span class="grow" />
+        <span class="dim alert-toggle">
+          {{ alertsExpanded ? '收起' : '展开' }}
+          <Icon :name="alertsExpanded ? 'chevron-up' : 'chevron-down'" :size="13" />
+        </span>
+      </button>
+      <div v-if="alertsExpanded" class="alert-list">
+        <div v-for="a in state.budgetAlerts" :key="a.id" class="alert-item">
+          <i class="dot" :style="{ background: a.level === 'critical' ? 'var(--danger)' : 'var(--warn)' }" />
+          <div class="grow min0">
+            <div class="ai-t">{{ a.title }}</div>
+            <div class="dim ai-m">{{ a.message }}</div>
           </div>
+          <button class="ghost sm" @click="activeView = a.accountId">查看</button>
         </div>
-        <button class="sm" @click="alertsExpanded = !alertsExpanded">
-          {{ alertsExpanded ? '收起告警' : '展开全部' }}
-        </button>
-      </div>
-      <div
-        v-for="a in displayedAlerts"
-        :key="a.id"
-        class="alert-banner card"
-        :class="a.level"
-      >
-        <Icon name="alert" :size="17" :style="{ color: a.level === 'critical' ? 'var(--danger)' : 'var(--warn)' }" />
-        <div class="grow">
-          <b>{{ a.title }}</b>
-          <div class="muted" style="font-size: 12.5px">{{ a.message }}</div>
-        </div>
-        <button class="sm" @click="activeView = a.accountId">查看明细</button>
       </div>
     </div>
 
     <!-- Empty Onboarding -->
     <div v-if="!accounts.length" class="empty card">
-      <div class="big"><Icon name="credit-card" :size="44" style="color: var(--text-3)" /></div>
-      <h2>统一管理你的多云账单、赠金余额与月度预算告警</h2>
+      <div class="big"><Icon name="credit-card" :size="40" style="color: var(--text-3)" /></div>
+      <h2>统一管理多云账单、赠金余额与月度预算</h2>
       <p class="muted">
-        原生支持 <b>GCP (BigQuery)</b>、<b>AWS (Cost Explorer)</b>、<b>Azure (Cost Management)</b>、<b>阿里云 (BSSOpenApi)</b>、<b>腾讯云 (Billing v3)</b> 与 <b>华为云 (BSS v2)</b>，全部采用只读 API 与系统级加密存储，支持月度预算超支桌面通知告警。
+        支持 GCP (BigQuery)、AWS (Cost Explorer)、Azure (Cost Management)、阿里云 (BSSOpenApi)、腾讯云 (Billing v3) 与华为云 (BSS v2)，均使用只读 API 与系统级加密存储。
       </p>
       <div class="row" style="justify-content: center; flex-wrap: wrap; gap: 10px">
         <button class="primary" @click="openAddDialog"><Icon name="plus" :size="14" /> 添加第一个云账户</button>
-        <button @click="addDemoSuite">一键生成多云演示效果</button>
+        <button @click="addDemoSuite">生成多云演示数据</button>
       </div>
     </div>
 
     <template v-else>
-      <!-- Account Switcher Bar -->
-      <div class="acct-tabs">
-        <button class="atab" :class="{ on: activeView === 'all' }" @click="activeView = 'all'">
-          <Icon name="globe" :size="14" /> 全部云总览 ({{ accounts.length }})
-        </button>
-        <button
-          v-for="acc in accounts"
-          :key="acc.id"
-          class="atab"
-          :class="{ on: activeView === acc.id }"
-          @click="activeView = acc.id"
-        >
-          <span class="pdot" :style="{ background: PROVIDER_META[acc.provider].color }" />
-          <span>{{ acc.name }}</span>
-          <span class="dim mono" style="font-size: 11px">{{ summariesMap[acc.id]?.currency || acc.currency }}</span>
-          <span
-            v-if="accountAlerts(acc.id).some((x) => x.level === 'critical')"
-            class="alert-dot red"
-            title="预算超支"
-          />
-          <span
-            v-else-if="accountAlerts(acc.id).length"
-            class="alert-dot yellow"
-            title="预算预警 / 余量偏低"
-          />
-        </button>
-      </div>
-
-      <!-- VIEW A: Multi-Cloud Overview (Grouped strictly by currency) -->
+      <!-- VIEW A: Multi-Cloud Overview -->
       <template v-if="activeView === 'all'">
-        <!-- Per-Currency Summary Cards -->
-        <div v-if="currencyGroups.length" class="cur-grid">
-          <div v-for="g in currencyGroups" :key="g.currency" class="cur-card card">
-            <div class="row" style="margin-bottom: 10px">
-              <span class="cur-badge mono">{{ g.currency }}</span>
-              <b>{{ g.currency }} 币种汇总</b>
-              <span class="muted" style="font-size: 12px">{{ g.accountCount }} 个账户</span>
-              <span class="grow" />
-              <span v-if="g.overBudgetCount" class="badge over">{{ g.overBudgetCount }} 个超支</span>
-            </div>
-            <div class="cur-kpis">
-              <div>
-                <span class="dim">本月总消费</span>
-                <b>{{ money(g.monthGross, g.currency) }}</b>
-              </div>
-              <div>
-                <span class="dim">本月净应付</span>
-                <b>{{ money(g.monthNet, g.currency) }}</b>
-              </div>
-              <div>
-                <span class="dim">可用赠金/券</span>
-                <b>{{ money(g.creditRemaining, g.currency) }}</b>
-              </div>
-              <div>
-                <span class="dim">账户现金余额</span>
-                <b>{{ g.cashBalance > 0 ? money(g.cashBalance, g.currency) : '—' }}</b>
-              </div>
-            </div>
-          </div>
+        <!-- Per-Currency Hero Strips -->
+        <div v-if="currencyHeroRows.length" class="hero-stack">
+          <BillingHero v-for="row in currencyHeroRows" :key="row.currency" :row="row" />
         </div>
 
-        <!-- Per-Account Cards -->
-        <div class="acct-grid">
-          <div v-for="acc in accounts" :key="acc.id" class="acct-card card">
-            <div class="row" style="margin-bottom: 10px">
-              <span class="ptag" :style="{ borderColor: PROVIDER_META[acc.provider].color, color: PROVIDER_META[acc.provider].color }">
-                {{ PROVIDER_META[acc.provider].short }}
-              </span>
-              <b class="ellipsis" style="font-size: 14.5px">{{ acc.name }}</b>
-              <span v-if="acc.mode === 'demo'" class="badge demo">演示</span>
-              <span class="grow" />
-              <button class="ghost sm icon" title="刷新" aria-label="刷新账单" @click="refreshOne(acc)"><Icon name="refresh" :size="13" /></button>
-              <button class="ghost sm icon" title="配置" aria-label="配置账单账户" @click="openEditDialog(acc)"><Icon name="settings" :size="13" /></button>
-            </div>
-
-            <template v-if="summariesMap[acc.id]">
-              <div class="acct-nums">
-                <div>
-                  <span class="dim">本月消费</span>
-                  <b class="mono">{{ money(summariesMap[acc.id].monthGrossCost, summariesMap[acc.id].currency) }}</b>
-                </div>
-                <div>
-                  <span class="dim">本月净应付</span>
-                  <b class="mono" :style="{ color: summariesMap[acc.id].monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--green)' }">
-                    {{ money(summariesMap[acc.id].monthNetCost, summariesMap[acc.id].currency) }}
-                  </b>
-                </div>
-                <div>
-                  <span class="dim">赠金/券余额</span>
-                  <b class="mono" style="color: var(--green)">
-                    {{ money(summariesMap[acc.id].totalCreditRemaining, summariesMap[acc.id].currency) }}
-                  </b>
-                </div>
-                <div v-if="summariesMap[acc.id].cashBalance != null">
-                  <span class="dim">现金余额</span>
-                  <b class="mono" style="color: var(--cyan)">
-                    {{ money(summariesMap[acc.id].cashBalance, summariesMap[acc.id].currency) }}
-                  </b>
-                </div>
-              </div>
-
-              <!-- Budget Progress Bar -->
-              <div v-if="summariesMap[acc.id].budgetStatus" class="budget-box">
-                <div class="row" style="font-size: 12px; margin-bottom: 4px">
-                  <span class="muted">月度预算 {{ money(summariesMap[acc.id].budgetStatus!.budget, summariesMap[acc.id].currency) }}</span>
-                  <span class="grow" />
-                  <b
-                    :style="{
-                      color:
-                        summariesMap[acc.id].budgetStatus!.level === 'over'
-                          ? 'var(--red)'
-                          : summariesMap[acc.id].budgetStatus!.level === 'warn'
-                            ? 'var(--yellow)'
-                            : 'var(--green)'
-                    }"
-                  >
-                    {{ summariesMap[acc.id].budgetStatus!.pct }}%
-                  </b>
-                </div>
-                <div class="bar-track">
-                  <div
-                    class="bar-fill"
-                    :class="summariesMap[acc.id].budgetStatus!.level"
-                    :style="{ width: Math.min(100, summariesMap[acc.id].budgetStatus!.pct) + '%' }"
-                  />
-                </div>
-              </div>
-              <div v-else class="dim" style="font-size: 11.5px; margin-top: 8px">未设置月度预算（点击 ⚙ 可配置告警线）</div>
-            </template>
-            <div v-else class="dim" style="padding: 16px 0; font-size: 12.5px">尚未拉取账单数据，点击 ⟳ 立即刷新或 ⚙ 配置密钥。</div>
-
-            <div class="row" style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border)">
-              <button class="sm" @click="activeView = acc.id">查看详情 <Icon name="arrow-right" :size="13" /></button>
-              <span class="grow" />
-              <button class="ghost sm" @click="openProviderConsole(acc)"><Icon name="external-link" :size="13" /> 官方控制台</button>
-            </div>
-          </div>
-        </div>
+        <!-- Account Table -->
+        <AccountTable
+          :accounts="accounts"
+          :summaries="summariesMap"
+          :alerts="state.budgetAlerts"
+          :provider-meta="PROVIDER_META"
+          @select="(id) => (activeView = id)"
+          @refresh="refreshOne"
+          @edit="openEditDialog"
+        />
       </template>
 
       <!-- VIEW B: Single Cloud Account Detail -->
       <template v-else-if="selectedAccount">
-        <div class="detail-head card row">
-          <span class="ptag" :style="{ borderColor: PROVIDER_META[selectedAccount.provider].color, color: PROVIDER_META[selectedAccount.provider].color }">
-            {{ PROVIDER_META[selectedAccount.provider].name }}
-          </span>
-          <b>{{ selectedAccount.name }}</b>
-          <span v-if="bs" class="muted mono" style="font-size: 12px">
-            账期 {{ fmtYm(bs.invoiceMonth) }} · 币种 {{ bs.currency }}
-          </span>
-          <span class="grow" />
-          <button v-if="selectedAccount.provider === 'gcp'" class="sm" @click="openProviderConsole(selectedAccount, true)">
-            <Icon name="gift" :size="13" /> 内置浏览器查赠金页
+        <div class="detail-bar card">
+          <button class="ghost sm" @click="activeView = 'all'">
+            <Icon name="arrow-left" :size="13" /> 全部账单
           </button>
-          <button class="sm" @click="openProviderConsole(selectedAccount)"><Icon name="external-link" :size="13" /> 官方账单控制台</button>
-          <button class="sm" :disabled="refreshing" @click="refreshOne(selectedAccount)"><Icon name="refresh" :size="13" :class="{ spin: refreshing }" /> 刷新</button>
-          <button class="sm" @click="openEditDialog(selectedAccount)"><Icon name="settings" :size="13" /> 账户与预算设置</button>
+          <span class="v-sep" />
+          <div class="acct-switcher">
+            <button
+              v-for="acc in accounts"
+              :key="acc.id"
+              class="sw-btn"
+              :class="{ on: acc.id === selectedAccount.id }"
+              @click="activeView = acc.id"
+            >
+              <span class="pdot" :style="{ background: PROVIDER_META[acc.provider].color }" />
+              <span>{{ acc.name }}</span>
+            </button>
+          </div>
+          <span class="grow" />
+          <div class="row">
+            <button v-if="selectedAccount.provider === 'gcp'" class="sm" @click="openProviderConsole(selectedAccount, true)">
+              <Icon name="gift" :size="12" /> 查赠金页
+            </button>
+            <button class="sm" @click="openProviderConsole(selectedAccount)">
+              <Icon name="external-link" :size="12" /> 官方控制台
+            </button>
+            <button class="sm" :disabled="refreshing" @click="refreshOne(selectedAccount)">
+              <Icon name="refresh" :size="12" :class="{ spin: refreshing }" /> 刷新
+            </button>
+            <button class="sm" @click="openEditDialog(selectedAccount)">
+              <Icon name="settings" :size="12" /> 设置
+            </button>
+          </div>
         </div>
 
         <template v-if="bs">
@@ -611,116 +475,148 @@ onBeforeUnmount(() => {
               class="sm"
               @click="openGcpConsoleTab(extractUrl(w)!, '启用 GCP API')"
             >
-              <Icon name="external-link" :size="13" /> 内置浏览器打开
+              <Icon name="external-link" :size="12" /> 内置浏览器打开
             </button>
           </div>
 
-          <!-- 4 KPI Cards -->
-          <div class="kpi-grid">
-            <div class="kpi card">
-              <div class="kl"><Icon name="gift" :size="14" class="muted" /> 剩余可用赠金 / 代金券</div>
-              <div class="kv display-num">{{ money(bs.totalCreditRemaining, bs.currency) }}</div>
+          <!-- Unified 4-cell KPI Strip (neutral amounts; only budget status colored) -->
+          <div class="kpi-strip card">
+            <div class="kpi-cell">
+              <div class="kl">{{ fmtYm(bs.invoiceMonth) }} 净应付</div>
+              <div class="kv display-num">{{ money(bs.monthNetCost, bs.currency) }}</div>
               <div class="ks muted">
-                <template v-if="bs.cashBalance != null">账户现金余额: <b>{{ money(bs.cashBalance, bs.currency) }}</b></template>
-                <template v-else-if="bs.estimatedRunwayDays != null">按近 7 天日均预计可用 <b>{{ bs.estimatedRunwayDays }} 天</b></template>
-                <template v-else>总登记 {{ money(bs.totalCreditGranted, bs.currency) }} · 已用 {{ money(bs.totalCreditUsed, bs.currency) }}</template>
+                抵扣 -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts, bs.currency) }}
               </div>
             </div>
 
-            <div class="kpi card">
-              <div class="kl"><Icon name="bar-chart" :size="14" class="muted" /> {{ fmtYm(bs.invoiceMonth) }} 原始消费</div>
+            <div class="kpi-cell">
+              <div class="kl">原始消费</div>
               <div class="kv display-num">{{ money(bs.monthGrossCost, bs.currency) }}</div>
-              <div class="ks muted">上月消费 {{ money(bs.prevMonthGrossCost, bs.currency) }}</div>
+              <div class="ks muted">上月 {{ money(bs.prevMonthGrossCost, bs.currency) }}</div>
             </div>
 
-            <div class="kpi card">
-              <div class="kl"><Icon name="wallet" :size="14" class="muted" /> 本月实际净应付</div>
-              <div class="kv display-num">{{ money(bs.monthNetCost, bs.currency) }}</div>
-              <div class="ks muted">本月赠金/优惠抵扣 -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts, bs.currency) }}</div>
+            <div class="kpi-cell">
+              <div class="kl">剩余赠金 / 余额</div>
+              <div class="kv display-num">{{ money(bs.totalCreditRemaining, bs.currency) }}</div>
+              <div class="ks muted">
+                <template v-if="bs.cashBalance != null">现金余额 {{ money(bs.cashBalance, bs.currency) }}</template>
+                <template v-else-if="bs.estimatedRunwayDays != null">预计可用 {{ bs.estimatedRunwayDays }} 天</template>
+                <template v-else>总登记 {{ money(bs.totalCreditGranted, bs.currency) }}</template>
+              </div>
             </div>
 
-            <div class="kpi card">
-              <div class="kl"><Icon name="target" :size="14" class="muted" /> 月度预算状态</div>
+            <div class="kpi-cell">
+              <div class="kl">月度预算</div>
               <template v-if="bs.budgetStatus">
                 <div
-                  class="kv mono"
+                  class="kv display-num"
                   :style="{
                     color:
                       bs.budgetStatus.level === 'over'
-                        ? 'var(--red)'
+                        ? 'var(--danger)'
                         : bs.budgetStatus.level === 'warn'
-                          ? 'var(--yellow)'
-                          : 'var(--green)'
+                          ? 'var(--warn)'
+                          : 'var(--text-1)'
                   }"
                 >
-                  {{ bs.budgetStatus.pct }}%
+                  {{ bs.budgetStatus.pct }}<span class="kv-u">%</span>
                 </div>
-                <div class="bar-track" style="margin: 6px 0">
-                  <div class="bar-fill" :class="bs.budgetStatus.level" :style="{ width: Math.min(100, bs.budgetStatus.pct) + '%' }" />
+                <div class="bar" style="height: 4px; margin: 2px 0">
+                  <i
+                    :style="{
+                      width: Math.min(100, bs.budgetStatus.pct) + '%',
+                      background:
+                        bs.budgetStatus.level === 'over'
+                          ? 'var(--danger)'
+                          : bs.budgetStatus.level === 'warn'
+                            ? 'var(--warn)'
+                            : 'var(--meter)'
+                    }"
+                  />
                 </div>
                 <div class="ks muted">预算 {{ money(bs.budgetStatus.budget, bs.currency) }}</div>
               </template>
               <template v-else>
-                <div class="kv muted">—</div>
-                <div class="ks muted">未设置预算阈值</div>
+                <div class="kv display-num dim">—</div>
+                <div class="ks dim">未设置预算阈值</div>
               </template>
             </div>
           </div>
 
-          <!-- Daily Trend Chart (when provider supplies daily granularity) -->
+          <!-- Daily Trend Chart -->
           <div v-if="bs.dailyTrend.length" class="card panel">
             <div class="ph">
-              <b>近 30 天每日消费趋势</b>
-              <span class="dim">单位: {{ bs.currency }}</span>
+              <span class="panel-title">近 30 天每日消费趋势</span>
+              <span class="dim mono" style="font-size: 11px">{{ bs.currency }}</span>
             </div>
-            <div ref="chartEl" style="height: 240px; width: 100%" />
+            <div ref="chartEl" style="height: 230px; width: 100%" />
           </div>
 
           <div class="grid2">
-            <!-- Service Breakdown -->
+            <!-- Service Breakdown (row-background share bar, top 8 expandable) -->
             <div class="card panel">
               <div class="ph">
-                <b>按云服务 / 产品拆分</b>
+                <span class="panel-title">按服务拆分</span>
                 <span class="dim">{{ bs.byService.length }} 项</span>
               </div>
-              <table v-if="sortedByService.length" class="tbl">
-                <thead>
-                  <tr><th>服务/产品</th><th class="r">占比</th><th class="r">原始消费</th><th class="r">抵扣/优惠</th><th class="r">净应付</th></tr>
-                </thead>
-                <tbody>
-                  <tr v-for="s in sortedByService" :key="s.service">
-                    <td class="ellipsis">{{ s.service }}</td>
-                    <td class="r" style="width: 96px">
-                      <div class="share-cell">
-                        <div class="share-bar"><i :style="{ width: Math.min(100, s.sharePct) + '%' }" /></div>
-                        <span class="muted">{{ s.sharePct.toFixed(1) }}%</span>
-                      </div>
-                    </td>
-                    <td class="r">{{ money(s.gross, bs.currency) }}</td>
-                    <td class="r" style="color: var(--green)">-{{ money(s.credits, bs.currency) }}</td>
-                    <td class="r">{{ money(s.net, bs.currency) }}</td>
-                  </tr>
-                </tbody>
-              </table>
+              <template v-if="sortedByService.length">
+                <table class="tbl svc-tbl">
+                  <thead>
+                    <tr>
+                      <th>服务 / 产品</th>
+                      <th class="r">占比</th>
+                      <th class="r">原始消费</th>
+                      <th class="r">抵扣</th>
+                      <th class="r">净应付</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr
+                      v-for="s in visibleServicesList"
+                      :key="s.service"
+                      :style="{
+                        background: `linear-gradient(90deg, rgba(106,161,255,0.10) ${Math.min(100, s.sharePct)}%, transparent ${Math.min(100, s.sharePct)}%)`
+                      }"
+                    >
+                      <td class="ellipsis" style="max-width: 220px" :title="s.service">{{ s.service }}</td>
+                      <td class="r muted">{{ s.sharePct.toFixed(1) }}%</td>
+                      <td class="r muted">{{ money(s.gross, bs.currency) }}</td>
+                      <td class="r muted">{{ s.credits > 0 ? '-' + money(s.credits, bs.currency) : '—' }}</td>
+                      <td class="r net-col">{{ money(s.net, bs.currency) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <div v-if="sortedByService.length > 8" class="expand-row">
+                  <button class="ghost sm" @click="servicesExpanded = !servicesExpanded">
+                    {{ servicesExpanded ? '收起' : `展开其余 ${sortedByService.length - 8} 项` }}
+                  </button>
+                </div>
+              </template>
               <div v-else class="dim" style="padding: 16px 0">本月暂无服务消费明细。</div>
             </div>
 
             <!-- Grants / Coupons Breakdown -->
             <div class="card panel">
               <div class="ph">
-                <b>赠金 / 代金券明细</b>
+                <span class="panel-title">赠金 / 代金券明细</span>
                 <span class="dim">{{ bs.grantsBreakdown.length }} 项</span>
               </div>
               <table v-if="bs.grantsBreakdown.length" class="tbl">
                 <thead>
-                  <tr><th>名称</th><th class="r">总额</th><th class="r">已用</th><th class="r">剩余</th><th>到期日</th></tr>
+                  <tr>
+                    <th>名称</th>
+                    <th class="r">总额</th>
+                    <th class="r">已用</th>
+                    <th class="r">剩余</th>
+                    <th>到期日</th>
+                  </tr>
                 </thead>
                 <tbody>
                   <tr v-for="g in bs.grantsBreakdown" :key="g.id">
-                    <td class="ellipsis">{{ g.name }}</td>
-                    <td class="r mono">{{ money(g.total, bs.currency) }}</td>
-                    <td class="r mono">{{ money(g.used, bs.currency) }}</td>
-                    <td class="r mono" :style="{ color: g.remaining > 0 ? 'var(--green)' : 'var(--dim)' }">{{ money(g.remaining, bs.currency) }}</td>
+                    <td class="ellipsis" style="max-width: 180px" :title="g.name">{{ g.name }}</td>
+                    <td class="r muted">{{ money(g.total, bs.currency) }}</td>
+                    <td class="r muted">{{ money(g.used, bs.currency) }}</td>
+                    <td class="r" :class="g.remaining > 0 ? 'net-col' : 'dim'">{{ money(g.remaining, bs.currency) }}</td>
                     <td class="mono muted">{{ g.expiresAt || '—' }}</td>
                   </tr>
                 </tbody>
@@ -730,7 +626,7 @@ onBeforeUnmount(() => {
           </div>
         </template>
         <div v-else class="empty card">
-          <p class="muted">该账户暂无账单数据，请点击右上角「⟳ 刷新」或「⚙ 账户与预算设置」。</p>
+          <p class="muted">该账户暂无账单数据，请点击右上角刷新或检查配置。</p>
         </div>
       </template>
     </template>
@@ -746,55 +642,293 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.billing { padding: 18px 24px 36px; max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-.bar-top { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-.bar-top h2 { margin: 0; font-size: 19px; display: flex; align-items: center; gap: 8px; }
-.bar-top .sub { font-size: 12.5px; margin-top: 2px; }
-.alerts-stack { display: flex; flex-direction: column; gap: 8px; }
-.alert-banner { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
-.alert-banner.critical { background: var(--danger-bg); border-color: var(--danger-border); }
-.alert-banner.warn { background: var(--warn-bg); border-color: var(--warn-border); }
-.acct-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
-.atab { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: var(--radius-md); background: var(--surface-2); border: 1px solid var(--border); font-size: var(--fs-base); color: var(--text-2); }
-.atab.on { border-color: var(--border-hover); background: var(--surface-4); color: var(--text-1); }
-.pdot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
-.alert-dot { width: 7px; height: 7px; border-radius: 50%; }
-.alert-dot.red { background: var(--danger); }
-.alert-dot.yellow { background: var(--warn); }
-.cur-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
-.cur-card { padding: 14px 16px; }
-.cur-badge { padding: 2px 8px; border-radius: var(--radius-sm); background: var(--surface-3); border: 1px solid var(--border2); color: var(--text-1); font-size: var(--fs-sm); font-weight: 600; }
-.badge.over { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
-.cur-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.cur-kpis > div { display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-sm); }
-.cur-kpis b { font-size: 16px; font-family: var(--font-display); }
-.acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
-.acct-card { padding: 14px 16px; display: flex; flex-direction: column; }
-.ptag { padding: 1px 7px; border: 1px solid; border-radius: var(--radius-sm); font-size: var(--fs-xs); font-weight: 600; flex: none; }
-.acct-nums { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
-.acct-nums > div { display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-sm); }
-.acct-nums b { font-size: 15px; }
-.budget-box { margin-top: 12px; }
-.bar-track { height: 6px; border-radius: 99px; background: var(--meter-track); overflow: hidden; }
-.bar-fill { height: 100%; border-radius: 99px; transition: width var(--dur-base) var(--ease-out); }
-.bar-fill.ok { background: var(--meter); }
-.bar-fill.warn { background: var(--warn); }
-.bar-fill.over { background: var(--danger); }
-.detail-head { padding: 10px 14px; }
-.warn-strip { padding: 10px 14px; background: var(--info-bg); border-color: var(--info-border); display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
-.kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-.kpi { padding: 14px 16px; }
-.kpi.highlight { border-color: var(--ok-border); }
-.kl { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); }
-.kv { font-size: var(--fs-kpi); font-weight: 700; margin: 6px 0 4px; }
-.ks { font-size: 12px; }
-.panel { padding: 14px 16px; }
-.ph { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 13.5px; }
-.tbl .r { text-align: right; }
-.share-cell { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; font-size: 11.5px; }
-.share-bar { width: 42px; height: 5px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
-.share-bar > i { display: block; height: 100%; border-radius: 99px; background: var(--chart-1); }
-.empty { text-align: center; padding: 48px 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
-.empty p { max-width: 620px; line-height: 1.65; }
-@media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+.billing {
+  padding: 20px 24px 36px;
+  max-width: 1520px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bar-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+h1 {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+}
+
+.month-tag {
+  font-size: var(--fs-sm);
+}
+
+.alert-bar {
+  overflow: hidden;
+  border-color: var(--warn-border);
+}
+
+.alert-bar.crit {
+  border-color: var(--danger-border);
+}
+
+.alert-head {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 9px 14px;
+  font-size: var(--fs-sm);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.alert-head:hover {
+  background: var(--surface-3);
+}
+
+.alert-summary {
+  min-width: 0;
+  text-align: left;
+}
+
+.alert-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--fs-xs);
+  flex: none;
+}
+
+.alert-list {
+  border-top: 1px solid var(--border);
+  padding: 6px 14px;
+  display: flex;
+  flex-direction: column;
+}
+
+.alert-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.alert-item:last-child {
+  border-bottom: 0;
+}
+
+.alert-item .dot {
+  width: 7px;
+  height: 7px;
+}
+
+.min0 {
+  min-width: 0;
+}
+
+.ai-t {
+  font-size: var(--fs-base);
+  font-weight: 500;
+}
+
+.ai-m {
+  font-size: var(--fs-xs);
+  margin-top: 2px;
+}
+
+.hero-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.detail-bar {
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.v-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border2);
+}
+
+.acct-switcher {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.sw-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: var(--fs-sm);
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-2);
+  border-radius: var(--radius-sm);
+}
+
+.sw-btn:hover {
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+
+.sw-btn.on {
+  background: var(--surface-4);
+  color: var(--text-1);
+  border-color: var(--border2);
+}
+
+.pdot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.warn-strip {
+  padding: 9px 14px;
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-sm);
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow: hidden;
+}
+
+.kpi-cell {
+  padding: 15px 18px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.kpi-cell:last-child {
+  border-right: 0;
+}
+
+.kl {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.03em;
+}
+
+.kv {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.05;
+  color: var(--text-1);
+}
+
+.kv-u {
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  font-weight: 400;
+  color: var(--text-3);
+  margin-left: 2px;
+}
+
+.ks {
+  font-size: var(--fs-sm);
+}
+
+.panel {
+  padding: 14px 16px;
+}
+
+.ph {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.panel-title {
+  font-size: var(--fs-base);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.tbl .r {
+  text-align: right;
+}
+
+.net-col {
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+.expand-row {
+  padding-top: 8px;
+  display: flex;
+  justify-content: center;
+}
+
+.empty {
+  text-align: center;
+  padding: 48px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.empty h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+
+.empty p {
+  max-width: 580px;
+  line-height: 1.65;
+  font-size: var(--fs-base);
+  margin: 0;
+}
+
+@media (max-width: 960px) {
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kpi-cell {
+    border-bottom: 1px solid var(--border);
+  }
+  .kpi-cell:nth-child(2n) {
+    border-right: 0;
+  }
+  .kpi-cell:nth-last-child(-n + 2) {
+    border-bottom: 0;
+  }
+}
 </style>

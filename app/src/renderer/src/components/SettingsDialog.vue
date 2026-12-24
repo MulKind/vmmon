@@ -308,7 +308,7 @@ function openExternal(url: string): void {
             <div class="divider" />
 
             <div class="row-between">
-              <label class="row" style="cursor: pointer; color: var(--text); font-weight: 500">
+              <label class="row" style="cursor: pointer; color: var(--text-1); font-weight: 500">
                 <input v-model="f.notificationsEnabled" type="checkbox" style="width: auto" />
                 启用系统桌面通知（主机告警 + 多云预算告警共用通道）
               </label>
@@ -323,7 +323,7 @@ function openExternal(url: string): void {
                   <label>同一告警冷却时间（分钟）</label>
                   <input v-model.number="f.alertCooldownMinutes" type="number" min="1" max="1440" />
                 </div>
-                <label class="row" style="cursor: pointer; color: var(--text); padding-bottom: 8px">
+                <label class="row" style="cursor: pointer; color: var(--text-1); padding-bottom: 8px">
                   <input v-model="rules.enabled" type="checkbox" style="width: auto" />
                   开启主机资源与服务异常告警
                 </label>
@@ -345,11 +345,11 @@ function openExternal(url: string): void {
                   </div>
                 </div>
                 <div class="row" style="gap: 18px; margin-top: 4px">
-                  <label class="row" style="cursor: pointer; color: var(--text)">
+                  <label class="row" style="cursor: pointer; color: var(--text-1)">
                     <input v-model="rules.alertOnOffline" type="checkbox" style="width: auto" />
                     虚拟机 SSH 意外断线时通知
                   </label>
-                  <label class="row" style="cursor: pointer; color: var(--text)">
+                  <label class="row" style="cursor: pointer; color: var(--text-1)">
                     <input v-model="rules.alertOnServiceDown" type="checkbox" style="width: auto" />
                     监控服务宕机（down）时通知
                   </label>

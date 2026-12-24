@@ -4,6 +4,7 @@ import type { VmConfig } from '@shared/types'
 import { state, healthCounts, openBilling, refreshVms, errMsg, toast, askConfirm } from '../store'
 import { fmtMoney } from '../util'
 import VmCard from '../components/VmCard.vue'
+import VmTable from '../components/VmTable.vue'
 import VmDialog from '../components/VmDialog.vue'
 import Icon from '../components/Icon.vue'
 
@@ -12,6 +13,23 @@ const adding = ref(false)
 const filter = ref('')
 const statusFilter = ref<'all' | 'online' | 'offline' | 'alert'>('all')
 const sortBy = ref<'default' | 'name' | 'status' | 'cpu'>('default')
+
+const savedMode = localStorage.getItem('vmmon:overviewMode') as 'card' | 'table' | null
+const userViewMode = ref<'card' | 'table' | null>(savedMode === 'card' || savedMode === 'table' ? savedMode : null)
+
+const effectiveViewMode = computed<'card' | 'table'>(() => {
+  if (userViewMode.value) return userViewMode.value
+  return state.vms.length > 8 ? 'table' : 'card'
+})
+
+function setViewMode(mode: 'card' | 'table'): void {
+  userViewMode.value = mode
+  try {
+    localStorage.setItem('vmmon:overviewMode', mode)
+  } catch {
+    /* ignore */
+  }
+}
 
 const vms = computed(() => {
   const q = filter.value.trim().toLowerCase()
@@ -47,31 +65,32 @@ const vms = computed(() => {
 
 const summary = computed(() => {
   let online = 0
-  let svc = 0
-  let bad = 0
+  let issues = 0
   for (const v of state.vms) {
-    if (state.statuses[v.id]?.state === 'connected') online++
+    const st = state.statuses[v.id]?.state
+    if (st === 'connected') online++
     const c = healthCounts(v.id)
-    svc += Object.values(c).reduce((a, b) => a + b, 0)
-    bad += c.down + c.degraded
+    if (c.down + c.degraded > 0 || st === 'error' || st === 'no-agent') issues++
   }
-  return { total: state.vms.length, online, svc, bad }
+  return { total: state.vms.length, online, offline: state.vms.length - online, issues }
 })
 
 const multiCloudByCurrency = computed(() => {
-  const map = new Map<string, { currency: string; gross: number; net: number; credit: number; cash: number }>()
+  const map = new Map<string, { currency: string; net: number }>()
   for (const acc of state.cloudBillingAccounts) {
     const s = state.cloudBillingSummaries[acc.id]
     if (!s) continue
     const cur = (s.currency || acc.currency || 'USD').toUpperCase()
-    const g = map.get(cur) || { currency: cur, gross: 0, net: 0, credit: 0, cash: 0 }
-    g.gross += Math.max(0, s.monthGrossCost || 0)
+    const g = map.get(cur) || { currency: cur, net: 0 }
     g.net += s.monthNetCost || 0
-    g.credit += Math.max(0, s.totalCreditRemaining || 0)
-    g.cash += Math.max(0, s.cashBalance || 0)
     map.set(cur, g)
   }
   return [...map.values()].sort((a, b) => a.currency.localeCompare(b.currency))
+})
+
+const topAlert = computed(() => {
+  if (!state.budgetAlerts.length) return null
+  return state.budgetAlerts.find((a) => a.level === 'critical') || state.budgetAlerts[0]
 })
 
 async function remove(vm: VmConfig): Promise<void> {
@@ -110,61 +129,47 @@ async function addDemo(): Promise<void> {
 </script>
 
 <template>
-  <div class="overview">
+  <div class="overview num">
     <header class="top">
-      <div>
-        <h1>虚拟机总览</h1>
-        <div class="kpi-pills num">
-          <button class="kpill" :class="{ on: statusFilter === 'all' }" @click="statusFilter = 'all'">
-            <span class="muted">全部主机</span><b>{{ summary.total }}</b>
-          </button>
-          <button
-            class="kpill"
-            :class="{ on: statusFilter === 'online' }"
-            @click="statusFilter = statusFilter === 'online' ? 'all' : 'online'"
-          >
-            <i class="dot" style="background: var(--green)" /><span class="muted">在线</span><b>{{ summary.online }}</b>
-          </button>
-          <div class="kpill static">
-            <span class="muted">监控服务</span><b>{{ summary.svc }}</b>
-          </div>
-          <button
-            class="kpill"
-            :class="{ on: statusFilter === 'alert', hasbad: summary.bad > 0 }"
-            @click="statusFilter = statusFilter === 'alert' ? 'all' : 'alert'"
-          >
-            <i class="dot" :style="{ background: summary.bad > 0 ? 'var(--red)' : 'var(--gray)' }" />
-            <span class="muted">异常</span>
-            <b :style="{ color: summary.bad > 0 ? 'var(--danger)' : '' }">{{ summary.bad }}</b>
-          </button>
-        </div>
+      <div class="top-left">
+        <h1>总览</h1>
+        <span class="top-stats muted">
+          {{ summary.total }} 台主机 / {{ summary.online }} 在线<template v-if="summary.issues > 0">
+            / <span class="issue-cnt">{{ summary.issues }} 异常</span>
+          </template>
+        </span>
       </div>
-      <div class="row" style="flex-wrap: wrap">
-        <input v-model="filter" placeholder="搜索名称 / IP" style="width: 180px" />
-        <select v-model="statusFilter" aria-label="按状态筛选" style="width: 112px">
-          <option value="all">全部状态</option>
-          <option value="online">仅在线</option>
-          <option value="offline">离线/异常</option>
-          <option value="alert">有异常告警</option>
-        </select>
-        <select v-model="sortBy" aria-label="排序方式" style="width: 116px">
+
+      <div class="top-tools">
+        <div class="seg" role="group" aria-label="按状态筛选">
+          <button :class="{ on: statusFilter === 'all' }" @click="statusFilter = 'all'">全部</button>
+          <button :class="{ on: statusFilter === 'online' }" @click="statusFilter = 'online'">在线</button>
+          <button :class="{ on: statusFilter === 'offline' }" @click="statusFilter = 'offline'">离线</button>
+          <button :class="{ on: statusFilter === 'alert' }" @click="statusFilter = 'alert'">有异常</button>
+        </div>
+        <input v-model="filter" placeholder="搜索名称 / IP" style="width: 164px" />
+        <select v-if="effectiveViewMode === 'card'" v-model="sortBy" aria-label="排序方式" style="width: 112px">
           <option value="default">默认排序</option>
           <option value="name">按名称</option>
           <option value="status">按状态</option>
-          <option value="cpu">按 CPU 降序</option>
+          <option value="cpu">按 CPU</option>
         </select>
-        <button @click="addDemo">＋ 演示 VM</button>
-        <button class="primary" @click="adding = true">＋ 添加虚拟机</button>
+        <div class="seg" role="group" aria-label="视图切换">
+          <button :class="{ on: effectiveViewMode === 'card' }" title="卡片视图" aria-label="卡片视图" @click="setViewMode('card')">
+            <Icon name="layout-grid" :size="13" />
+          </button>
+          <button :class="{ on: effectiveViewMode === 'table' }" title="表格视图" aria-label="表格视图" @click="setViewMode('table')">
+            <Icon name="list" :size="13" />
+          </button>
+        </div>
+        <button @click="addDemo"><Icon name="plus" :size="13" /> 演示</button>
+        <button class="primary" @click="adding = true"><Icon name="plus" :size="13" /> 添加主机</button>
       </div>
     </header>
 
-    <!-- Multi-Cloud Billing & Budget Quick Strip -->
+    <!-- Slim 36px Multi-Cloud Billing Strip -->
     <div
-      class="billing-strip card num"
-      :class="{
-        'strip-crit': state.budgetAlerts.some((a) => a.level === 'critical'),
-        'strip-warn': !state.budgetAlerts.some((a) => a.level === 'critical') && state.budgetAlerts.length > 0
-      }"
+      class="billing-strip card"
       role="button"
       tabindex="0"
       aria-label="打开多云账单与预算中心"
@@ -172,72 +177,51 @@ async function addDemo(): Promise<void> {
       @keydown.enter.self="openBilling"
       @keydown.space.self.prevent="openBilling"
     >
+      <span class="bs-title">账单</span>
       <template v-if="multiCloudByCurrency.length">
-        <div class="bs-left">
-          <span class="bs-ico">
-            <Icon
-              v-if="state.budgetAlerts.length"
-              name="alert"
-              :size="18"
-              :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--danger)' : 'var(--warn)' }"
-            />
-            <Icon v-else name="credit-card" :size="18" style="color: var(--info)" />
+        <div class="bs-nums">
+          <span v-for="g in multiCloudByCurrency" :key="g.currency" class="bs-cur">
+            <span class="dim mono">{{ g.currency }}</span>
+            <b class="display-num">{{ fmtMoney(g.net, g.currency) }}</b>
+            <span class="dim">净应付</span>
           </span>
-          <div>
-            <div class="row" style="gap: 6px">
-              <b>多云账单</b>
-              <span class="badge">{{ state.cloudBillingAccounts.length }} 个云账户</span>
-              <span
-                v-if="state.budgetAlerts.length"
-                class="bs-alert-txt"
-                :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--danger)' : 'var(--warn)' }"
-              >
-                · {{ state.budgetAlerts[0].title }}
-              </span>
-            </div>
-          </div>
         </div>
-        <div class="bs-metrics">
-          <template v-for="g in multiCloudByCurrency" :key="g.currency">
-            <div class="bs-pair">
-              <span class="muted">{{ g.currency }} 本月</span>
-              <b>{{ fmtMoney(g.gross, g.currency) }}</b>
-            </div>
-            <div class="bs-pair">
-              <span class="muted">{{ g.currency }} 余/赠</span>
-              <b>{{ fmtMoney(g.credit + g.cash, g.currency) }}</b>
-            </div>
-          </template>
-        </div>
-        <span class="muted bs-go">账单中心 <Icon name="arrow-right" :size="14" /></span>
+        <span class="grow" />
+        <span
+          v-if="topAlert"
+          class="bs-alert ellipsis"
+          :style="{ color: topAlert.level === 'critical' ? 'var(--danger)' : 'var(--warn)' }"
+        >
+          <i class="dot" :style="{ background: topAlert.level === 'critical' ? 'var(--danger)' : 'var(--warn)' }" />
+          {{ topAlert.title }}
+        </span>
       </template>
       <template v-else>
-        <div class="bs-left">
-          <span class="bs-ico"><Icon name="credit-card" :size="18" style="color: var(--info)" /></span>
-          <div>
-            <b>多云账单与预算中心</b>
-            <span class="muted" style="font-size: 12px; margin-left: 8px">
-              支持 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云
-            </span>
-          </div>
-        </div>
-        <span class="muted bs-go">配置 / 查看 <Icon name="arrow-right" :size="14" /></span>
+        <span class="muted bs-empty">配置 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云账单与预算监控</span>
+        <span class="grow" />
       </template>
+      <Icon name="chevron-right" :size="14" class="dim" />
     </div>
 
     <div v-if="!state.vms.length" class="empty card">
-      <div class="big"><Icon name="monitor" :size="44" style="color: var(--text-3)" /></div>
-      <h2>还没有服务器</h2>
-      <p class="muted">通过 SSH 添加任意 Linux 云服务器（GCP / AWS / VPS 等）。软件支持经代理连接，在主机上安装轻量 Agent 采集指标与发现服务，并内置浏览器与 SSH 终端。</p>
+      <div class="big"><Icon name="monitor" :size="40" style="color: var(--text-3)" /></div>
+      <h2>还没有主机</h2>
+      <p class="muted">通过 SSH 添加任意 Linux 云服务器（GCP / AWS / VPS 等）。支持经代理连接，在主机上安装轻量 Agent 采集指标与发现服务，并内置浏览器与 SSH 终端。</p>
       <div class="row" style="justify-content: center">
-        <button class="primary" @click="adding = true">＋ 添加服务器</button>
+        <button class="primary" @click="adding = true"><Icon name="plus" :size="14" /> 添加主机</button>
         <button @click="addDemo">先用演示数据体验</button>
       </div>
     </div>
 
-    <div v-else class="grid">
-      <VmCard v-for="vm in vms" :key="vm.id" :vm="vm" @edit="editing = vm" @remove="remove(vm)" />
-    </div>
+    <template v-else>
+      <div v-if="!vms.length" class="empty-filter card muted">
+        没有符合筛选条件的主机
+      </div>
+      <div v-else-if="effectiveViewMode === 'card'" class="grid">
+        <VmCard v-for="vm in vms" :key="vm.id" :vm="vm" @edit="editing = vm" @remove="remove(vm)" />
+      </div>
+      <VmTable v-else :vms="vms" @edit="(vm) => (editing = vm)" @remove="remove" />
+    </template>
 
     <VmDialog v-if="adding" @close="adding = false" />
     <VmDialog v-if="editing" :vm="editing" @close="editing = null" />
@@ -245,33 +229,142 @@ async function addDemo(): Promise<void> {
 </template>
 
 <style scoped>
-.overview { padding: 22px 26px 40px; max-width: 1800px; margin: 0 auto; }
-.top { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 20px; gap: 16px; flex-wrap: wrap; }
-h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; }
-.kpi-pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.kpill {
-  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
-  border-radius: var(--radius-md); background: var(--surface-2); border: 1px solid var(--border);
-  font-size: var(--fs-sm); color: var(--text-1);
+.overview {
+  padding: 20px 24px 36px;
+  max-width: 1800px;
+  margin: 0 auto;
 }
-.kpill.static { cursor: default; }
-.kpill.on { border-color: var(--blue); background: var(--info-bg); }
-.kpill.hasbad { border-color: var(--danger-border); }
-.kpill b { font-size: var(--fs-md); }
-.billing-strip { padding: 10px 16px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 16px; cursor: pointer; transition: border-color var(--dur-base) var(--ease-out), background var(--dur-base) var(--ease-out); flex-wrap: wrap; }
-.billing-strip:hover { border-color: var(--border2); background: var(--surface-3); }
-.billing-strip.strip-warn { border-color: var(--warn-border); background: var(--warn-bg); }
-.billing-strip.strip-crit { border-color: var(--danger-border); background: var(--danger-bg); }
-.bs-left { display: flex; align-items: center; gap: 10px; }
-.bs-ico { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border); }
-.bs-alert-txt { font-size: var(--fs-sm); font-weight: 500; }
-.bs-metrics { display: flex; gap: 20px; flex-wrap: wrap; }
-.bs-pair { display: flex; align-items: baseline; gap: 6px; font-size: var(--fs-sm); }
-.bs-pair b { font-size: var(--fs-md); }
-.bs-go { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
-.empty { padding: 60px 20px; text-align: center; max-width: 620px; margin: 60px auto; }
-.empty .big { font-size: 48px; }
-.empty h2 { margin: 10px 0 6px; font-weight: 600; }
-.empty p { line-height: 1.7; margin: 0 0 20px; }
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.top-left {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+h1 {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+}
+
+.top-stats {
+  font-size: var(--fs-sm);
+}
+
+.issue-cnt {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.top-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.top-tools .seg button {
+  padding: 3px 9px;
+  font-size: var(--fs-sm);
+}
+
+.billing-strip {
+  min-height: 36px;
+  padding: 0 14px;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.billing-strip:hover {
+  border-color: var(--border-hover);
+  background: var(--surface-3);
+}
+
+.bs-title {
+  font-weight: 600;
+  color: var(--text-2);
+  flex: none;
+}
+
+.bs-nums {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.bs-cur {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.bs-cur b {
+  font-size: var(--fs-base);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.bs-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  max-width: 320px;
+}
+
+.bs-alert .dot {
+  width: 6px;
+  height: 6px;
+}
+
+.bs-empty {
+  font-size: var(--fs-sm);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+
+.empty {
+  padding: 56px 20px;
+  text-align: center;
+  max-width: 580px;
+  margin: 56px auto;
+}
+
+.empty h2 {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  font-size: var(--fs-lg);
+}
+
+.empty p {
+  line-height: 1.7;
+  margin: 0 0 20px;
+  font-size: var(--fs-base);
+}
+
+.empty-filter {
+  padding: 36px;
+  text-align: center;
+  font-size: var(--fs-base);
+}
 </style>

@@ -361,11 +361,11 @@ onBeforeUnmount(() => {
 .mm-item:hover { background: var(--surface-3); color: var(--text-1); }
 .stage { flex: 1; min-height: 0; display: flex; }
 .wv-wrap { flex: 1; position: relative; background: var(--surface-1); }
-.load-bar { position: absolute; top: 0; left: 0; right: 0; height: 2px; z-index: 5; background: linear-gradient(90deg, transparent, var(--blue), var(--cyan), transparent); background-size: 200% 100%; animation: load-slide 1.1s linear infinite; }
+.load-bar { position: absolute; top: 0; left: 0; right: 0; height: 2px; z-index: 5; background: linear-gradient(90deg, transparent, var(--brand), var(--text-1), transparent); background-size: 200% 100%; animation: load-slide 1.1s linear infinite; }
 @keyframes load-slide { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .wv { width: 100%; height: 100%; border: 0; display: inline-flex; }
-.err-overlay { position: absolute; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; }
+.err-overlay { position: absolute; inset: 0; background: var(--surface-1); display: flex; align-items: center; justify-content: center; }
 .err-card { padding: 28px 36px; text-align: center; max-width: 460px; }
 .err-card h3 { margin: 0 0 8px; }
-.side { width: 370px; flex: none; border-left: 1px solid var(--border); background: var(--panel); overflow: hidden; }
+.side { width: 370px; flex: none; border-left: 1px solid var(--border); background: var(--surface-2); overflow: hidden; }
 </style>

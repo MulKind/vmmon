@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import type { Service, TopProc } from '@shared/types'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { Service, ServiceHealth, TopProc } from '@shared/types'
 import { EXPECTED_AGENT_VERSION, isAgentOutdated } from '@shared/agentVersion'
 import { state, vmById, goHome, openServiceTab, openTerminalTab, visibleServices, healthCounts, errMsg, toast, type Sample } from '../store'
 import {
@@ -10,18 +10,16 @@ import {
   fmtBytes,
   fmtDuration,
   fmtPct,
-  fmtRate,
-  pctBarColor,
   pctTextColor
 } from '../util'
 import { osIcon } from '../icons'
-import MetricChart from '../components/MetricChart.vue'
+import TelemetryPanel from '../components/TelemetryPanel.vue'
+import ServiceList from '../components/ServiceList.vue'
 import ServiceTile from '../components/ServiceTile.vue'
 import ServicePanel from '../components/ServicePanel.vue'
 import InstallDialog from '../components/InstallDialog.vue'
 import VmDialog from '../components/VmDialog.vue'
 import Icon from '../components/Icon.vue'
-import StatusDot from '../components/StatusDot.vue'
 import BaseModal from '../components/BaseModal.vue'
 
 const props = defineProps<{ vmId: string }>()
@@ -39,7 +37,8 @@ const agentOutdated = computed(
 
 const search = ref('')
 const catFilter = ref('all')
-const healthFilter = ref('all')
+const healthFilter = ref<'all' | 'issues' | 'stopped'>('all')
+const svcView = ref<'list' | 'tile'>((localStorage.getItem('vmmon:svcView') as 'list' | 'tile') === 'tile' ? 'tile' : 'list')
 const showHidden = ref(false)
 const activeSvcId = ref<string | null>(null)
 const installing = ref(false)
@@ -47,6 +46,17 @@ const editing = ref(false)
 const showTop = ref(false)
 const topProcs = ref<TopProc[]>([])
 const loadingTop = ref(false)
+const moreOpen = ref(false)
+const moreWrap = ref<HTMLDivElement>()
+
+function setSvcView(v: 'list' | 'tile'): void {
+  svcView.value = v
+  try {
+    localStorage.setItem('vmmon:svcView', v)
+  } catch {
+    /* ignore */
+  }
+}
 
 // Chart time window (minutes) & pause toggle
 const chartWindowMin = ref<1 | 5 | 15>(5)
@@ -69,11 +79,21 @@ const displayedHist = computed(() => {
   return src.length > maxPts ? src.slice(src.length - maxPts) : src
 })
 
-// Resizable service drawer with persisted width
+// Floating frosted-glass drawer (default) with Pin-to-dock toggle & persisted width
+const drawerPinned = ref(localStorage.getItem('vmmon:drawerPinned') === '1')
 const drawerWidth = ref(Math.min(680, Math.max(320, Number(localStorage.getItem('vmmon:drawerWidth')) || 400)))
 let resizingDrawer = false
 let resizeStartX = 0
 let resizeStartW = 400
+
+function togglePinDrawer(): void {
+  drawerPinned.value = !drawerPinned.value
+  try {
+    localStorage.setItem('vmmon:drawerPinned', drawerPinned.value ? '1' : '0')
+  } catch {
+    /* ignore */
+  }
+}
 
 function onDrawerMouseMove(e: MouseEvent): void {
   if (!resizingDrawer) return
@@ -102,7 +122,32 @@ function startResizeDrawer(e: MouseEvent): void {
   window.addEventListener('mouseup', onDrawerMouseUp)
 }
 
+function onDocClick(e: MouseEvent): void {
+  if (moreOpen.value && moreWrap.value && !moreWrap.value.contains(e.target as Node)) {
+    moreOpen.value = false
+  }
+}
+
+function onDocKeydown(e: KeyboardEvent): void {
+  if (e.key === 'Escape') {
+    if (moreOpen.value) {
+      moreOpen.value = false
+      return
+    }
+    if (activeSvcId.value && !showTop.value && !installing.value && !editing.value) {
+      activeSvcId.value = null
+    }
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocClick)
+  document.addEventListener('keydown', onDocKeydown)
+})
+
 onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocClick)
+  document.removeEventListener('keydown', onDocKeydown)
   window.removeEventListener('mousemove', onDrawerMouseMove)
   window.removeEventListener('mouseup', onDrawerMouseUp)
 })
@@ -111,12 +156,14 @@ watch(
   () => props.vmId,
   () => {
     activeSvcId.value = null
+    moreOpen.value = false
   }
 )
 
 const rawServices = computed(() => state.services[props.vmId] || [])
 const allVisible = computed(() => (showHidden.value ? rawServices.value : visibleServices(props.vmId)))
 const counts = computed(() => healthCounts(props.vmId))
+const issuesCount = computed(() => (counts.value.down || 0) + (counts.value.degraded || 0))
 
 const categories = computed(() => {
   const s = new Set<string>()
@@ -124,11 +171,20 @@ const categories = computed(() => {
   return ['all', ...s]
 })
 
+const HEALTH_RANK: Record<ServiceHealth, number> = {
+  down: 0,
+  degraded: 1,
+  healthy: 2,
+  stopped: 3,
+  unknown: 4
+}
+
 const filteredServices = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return allVisible.value.filter((s) => {
+  const list = allVisible.value.filter((s) => {
     if (catFilter.value !== 'all' && s.category !== catFilter.value) return false
-    if (healthFilter.value !== 'all' && s.health !== healthFilter.value) return false
+    if (healthFilter.value === 'issues' && s.health !== 'down' && s.health !== 'degraded') return false
+    if (healthFilter.value === 'stopped' && s.health !== 'stopped') return false
     if (q) {
       const ports = s.ports.map((p) => String(p.host_port || p.port)).join(' ')
       const hit =
@@ -140,11 +196,17 @@ const filteredServices = computed(() => {
     }
     return true
   })
+  return [...list].sort((a, b) => {
+    const r = (HEALTH_RANK[a.health] ?? 4) - (HEALTH_RANK[b.health] ?? 4)
+    if (r !== 0) return r
+    return a.display_name.localeCompare(b.display_name)
+  })
 })
 
 const hiddenCount = computed(() => rawServices.value.length - visibleServices(props.vmId).length)
 
 async function reconnect(): Promise<void> {
+  moreOpen.value = false
   try {
     await window.api.reconnect(props.vmId)
     toast('正在重新连接…', 'info')
@@ -168,47 +230,74 @@ async function openTop(): Promise<void> {
 function handleOpen(s: Service): void {
   void openServiceTab(props.vmId, s)
 }
+
+function toggleServiceDetails(s: Service): void {
+  activeSvcId.value = activeSvcId.value === s.id ? null : s.id
+}
 </script>
 
 <template>
   <div v-if="vm" class="detail">
-    <!-- Top header & breadcrumb -->
+    <!-- Top header -->
     <header class="bar-top">
-      <button class="ghost" @click="goHome"><Icon name="arrow-left" :size="15" /> 返回总览</button>
+      <button class="ghost icon" title="返回总览" aria-label="返回总览" @click="goHome">
+        <Icon name="arrow-left" :size="15" />
+      </button>
       <span class="os" :style="{ color: osI.color }">
         <svg viewBox="0 0 24 24" width="18" height="18"><path :d="osI.path" fill="currentColor" /></svg>
       </span>
       <div class="title">
-        <h2>
-          {{ vm.name }}
+        <div class="title-row">
+          <h1>{{ vm.name }}</h1>
           <span v-if="vm.kind === 'demo'" class="badge demo">演示</span>
-        </h2>
-        <div class="sub mono">
+          <span class="state-pill" :style="{ color: CONN_COLOR[st?.state || 'disconnected'] }">
+            <i class="dot" :style="{ background: CONN_COLOR[st?.state || 'disconnected'] }" />
+            {{ CONN_LABEL[st?.state || 'disconnected'] }}
+          </span>
+        </div>
+        <div class="sub mono ellipsis">
           {{ vm.kind === 'demo' ? 'demo-host' : `${vm.username}@${vm.host}:${vm.port}` }}
-          <template v-if="info">
-            · {{ info.os }} · {{ info.cpu_count }} 核 · Agent v{{ info.agent_version }}
-          </template>
+          <template v-if="info"> · {{ info.os }} · {{ info.cpu_count }} 核</template>
+          <template v-if="m"> · 运行 {{ fmtDuration(m.uptime) }}</template>
+          <template v-if="info"> · Agent v{{ info.agent_version }}</template>
         </div>
       </div>
-      <span class="badge" :style="{ color: CONN_COLOR[st?.state || 'disconnected'] }">
-        <i class="dot" :class="{ pulse: online }" :style="{ background: CONN_COLOR[st?.state || 'disconnected'] }" />
-        {{ CONN_LABEL[st?.state || 'disconnected'] }}
-      </span>
+
       <div class="grow" />
-      <button
-        :class="{ primary: st?.state !== 'no-agent' && !agentOutdated }"
-        :disabled="vm.kind === 'demo'"
-        :title="vm.kind === 'demo' ? '演示虚拟机不支持 SSH 终端' : '通过独立 SSH 连接打开交互式服务器控制台'"
-        @click="openTerminalTab(vmId)"
-      >
-        <Icon name="terminal" :size="14" /> SSH 终端
-      </button>
-      <button v-if="online" @click="openTop"><Icon name="activity" :size="14" /> 进程 Top</button>
-      <button v-if="vm.kind === 'ssh' && st?.state !== 'no-agent' && !agentOutdated" @click="installing = true">
-        <Icon name="zap" :size="14" /> 重装 Agent
-      </button>
-      <button @click="reconnect"><Icon name="refresh" :size="14" /> 重连</button>
-      <button @click="editing = true"><Icon name="pencil" :size="14" /> 编辑</button>
+
+      <div class="head-actions">
+        <button
+          :class="{ primary: st?.state !== 'no-agent' && !agentOutdated }"
+          :disabled="vm.kind === 'demo'"
+          :title="vm.kind === 'demo' ? '演示虚拟机不支持 SSH 终端' : '通过独立 SSH 连接打开交互式服务器控制台'"
+          @click="openTerminalTab(vmId)"
+        >
+          <Icon name="terminal" :size="14" /> SSH 终端
+        </button>
+        <button v-if="online" @click="openTop">
+          <Icon name="activity" :size="14" /> 进程 Top
+        </button>
+        <div ref="moreWrap" class="more-wrap">
+          <button class="icon" title="更多操作" aria-label="更多操作" :aria-expanded="moreOpen" @click="moreOpen = !moreOpen">
+            <Icon name="more" :size="15" />
+          </button>
+          <div v-if="moreOpen" class="more-menu" role="menu">
+            <button role="menuitem" @click="reconnect">
+              <Icon name="refresh" :size="13" /> 重新连接
+            </button>
+            <button role="menuitem" @click="moreOpen = false; editing = true">
+              <Icon name="pencil" :size="13" /> 编辑主机配置
+            </button>
+            <button
+              v-if="vm.kind === 'ssh'"
+              role="menuitem"
+              @click="moreOpen = false; installing = true"
+            >
+              <Icon name="zap" :size="13" /> {{ st?.state === 'no-agent' ? '安装 Agent' : '重装 / 升级 Agent' }}
+            </button>
+          </div>
+        </div>
+      </div>
     </header>
 
     <!-- No-agent / error / outdated-agent banner -->
@@ -242,169 +331,99 @@ function handleOpen(s: Service): void {
 
     <div class="workspace">
       <div class="main-col">
-        <!-- Real-time host metrics -->
-        <section v-if="m" class="metrics-sec">
-          <div class="kpi-strip num">
-            <div class="kpi card">
-              <div class="kl"><span>CPU</span><b :style="{ color: pctTextColor(m.cpu.percent) }">{{ fmtPct(m.cpu.percent) }}</b></div>
-              <div class="bar"><i :style="{ width: m.cpu.percent + '%', background: pctBarColor(m.cpu.percent) }" /></div>
-              <div class="ks muted">
-                负载 {{ m.load.map((x) => x.toFixed(2)).join(' / ') }} · IO等待 {{ fmtPct(m.cpu.iowait) }}
-              </div>
-            </div>
-            <div class="kpi card">
-              <div class="kl"><span>内存</span><b :style="{ color: pctTextColor(m.mem.percent) }">{{ fmtPct(m.mem.percent) }}</b></div>
-              <div class="bar"><i :style="{ width: m.mem.percent + '%', background: pctBarColor(m.mem.percent) }" /></div>
-              <div class="ks muted">
-                {{ fmtBytes(m.mem.used) }} / {{ fmtBytes(m.mem.total) }}
-                <template v-if="m.mem.swap_total"> · Swap {{ fmtBytes(m.mem.swap_used) }}</template>
-              </div>
-            </div>
-            <div class="kpi card">
-              <div class="kl"><span>网络吞吐</span><b>↓ {{ fmtRate(m.net.rx_bps) }}</b></div>
-              <div class="ks muted" style="margin-top: 6px">
-                ↑ {{ fmtRate(m.net.tx_bps) }} · 累计 ↓{{ fmtBytes(m.net.rx_total) }} / ↑{{ fmtBytes(m.net.tx_total) }}
-              </div>
-              <div class="ks muted">
-                TCP 连接 {{ m.tcp.established }} · 监听 {{ m.tcp.listen }} · 进程 {{ m.procs }}
-              </div>
-            </div>
-            <div class="kpi card">
-              <div class="kl">
-                <span>磁盘 ({{ m.disks[0]?.mount || '/' }})</span>
-                <b :style="{ color: pctTextColor(m.disks[0]?.percent) }">{{ fmtPct(m.disks[0]?.percent) }}</b>
-              </div>
-              <div class="bar"><i :style="{ width: (m.disks[0]?.percent || 0) + '%', background: pctBarColor(m.disks[0]?.percent) }" /></div>
-              <div class="ks muted">
-                {{ fmtBytes(m.disks[0]?.used) }} / {{ fmtBytes(m.disks[0]?.total) }} · 读 {{ fmtRate(m.disk_io.read_bps) }} 写 {{ fmtRate(m.disk_io.write_bps) }}
-              </div>
-            </div>
-          </div>
+        <!-- Unified 4-cell Telemetry Panel -->
+        <TelemetryPanel
+          v-if="m"
+          :metrics="m"
+          :samples="displayedHist"
+          :window-min="chartWindowMin"
+          :paused="chartPaused"
+          @update:window-min="(v) => (chartWindowMin = v)"
+          @toggle-pause="toggleChartPause"
+        />
 
-          <div class="chart-controls">
-            <span class="muted" style="font-size: 12px">实时趋势</span>
-            <div class="grow" />
-            <div class="seg num">
-              <button :class="{ on: chartWindowMin === 1 }" @click="chartWindowMin = 1">1 分钟</button>
-              <button :class="{ on: chartWindowMin === 5 }" @click="chartWindowMin = 5">5 分钟</button>
-              <button :class="{ on: chartWindowMin === 15 }" @click="chartWindowMin = 15">15 分钟</button>
-            </div>
-            <button class="sm" :class="{ primary: chartPaused }" @click="toggleChartPause">
-              <Icon :name="chartPaused ? 'play' : 'pause'" :size="12" />
-              {{ chartPaused ? '恢复实时' : '暂停刷新' }}
-            </button>
-          </div>
-
-          <div class="charts-grid">
-            <div class="chart-box card">
-              <div class="ct">CPU & 内存使用率{{ chartPaused ? ' (已暂停)' : ' (实时)' }}</div>
-              <div class="cb">
-                <MetricChart
-                  :samples="displayedHist"
-                  unit="pct"
-                  :max="100"
-                  :series="[
-                    { key: 'cpu', name: 'CPU %', color: 'var(--chart-1)' },
-                    { key: 'mem', name: '内存 %', color: 'var(--chart-2)' }
-                  ]"
-                />
-              </div>
-            </div>
-            <div class="chart-box card">
-              <div class="ct">网络上下行速率</div>
-              <div class="cb">
-                <MetricChart
-                  :samples="displayedHist"
-                  unit="rate"
-                  :series="[
-                    { key: 'rx', name: '下行 RX', color: 'var(--chart-1)' },
-                    { key: 'tx', name: '上行 TX', color: 'var(--chart-2)' }
-                  ]"
-                />
-              </div>
-            </div>
-            <div class="chart-box card">
-              <div class="ct">磁盘读写速率 · 运行时长 {{ fmtDuration(m.uptime) }}</div>
-              <div class="cb">
-                <MetricChart
-                  :samples="displayedHist"
-                  unit="rate"
-                  :series="[
-                    { key: 'dr', name: '磁盘读', color: 'var(--chart-1)' },
-                    { key: 'dw', name: '磁盘写', color: 'var(--chart-2)' }
-                  ]"
-                />
-              </div>
-            </div>
-          </div>
-
-          <!-- Extra mount points if > 1 -->
-          <div v-if="m.disks.length > 1" class="disks-row">
-            <div v-for="d in m.disks" :key="d.mount" class="disk-pill card">
-              <span class="mono">{{ d.mount }}</span>
-              <span class="dim">({{ d.fs }})</span>
-              <div class="bar" style="width: 90px"><i :style="{ width: d.percent + '%', background: pctBarColor(d.percent) }" /></div>
-              <b :style="{ color: pctTextColor(d.percent) }">{{ fmtPct(d.percent) }}</b>
-              <span class="muted">{{ fmtBytes(d.used) }} / {{ fmtBytes(d.total) }}</span>
-            </div>
-          </div>
-        </section>
-
-        <!-- Level 2: Service Icon Wall -->
+        <!-- Services section -->
         <section class="services-sec">
           <div class="svc-toolbar">
             <div class="row" style="gap: 10px">
-              <h3 style="margin: 0; font-size: 16px">部署的云服务 ({{ filteredServices.length }})</h3>
-            </div>
-            <div class="row" style="flex-wrap: wrap">
+              <h2 class="sec-h">服务 <span class="dim num">{{ filteredServices.length }}</span></h2>
               <div class="seg num">
                 <button :class="{ on: healthFilter === 'all' }" @click="healthFilter = 'all'">全部</button>
-                <button :class="{ on: healthFilter === 'healthy' }" @click="healthFilter = 'healthy'">
-                  <StatusDot color="var(--green)" :label="`正常 (${counts.healthy || 0})`" :size="7" />
-                </button>
-                <button v-if="counts.degraded" :class="{ on: healthFilter === 'degraded' }" @click="healthFilter = 'degraded'">
-                  <StatusDot color="var(--yellow)" :label="`缓慢 (${counts.degraded})`" :size="7" />
-                </button>
-                <button v-if="counts.down" :class="{ on: healthFilter === 'down' }" @click="healthFilter = 'down'">
-                  <StatusDot color="var(--red)" :label="`宕机 (${counts.down})`" :size="7" />
+                <button v-if="issuesCount > 0" :class="{ on: healthFilter === 'issues' }" @click="healthFilter = 'issues'">
+                  <i class="dot" style="background: var(--danger); width: 6px; height: 6px" />
+                  异常 {{ issuesCount }}
                 </button>
                 <button v-if="counts.stopped" :class="{ on: healthFilter === 'stopped' }" @click="healthFilter = 'stopped'">
-                  <StatusDot color="var(--gray)" :label="`已停止 (${counts.stopped})`" :size="7" />
+                  已停止 {{ counts.stopped }}
                 </button>
               </div>
-              <select v-model="catFilter" style="width: 130px">
+            </div>
+
+            <div class="row" style="flex-wrap: wrap">
+              <select v-model="catFilter" aria-label="按分类筛选" style="width: 120px">
                 <option v-for="c in categories" :key="c" :value="c">
                   {{ c === 'all' ? '所有分类' : CATEGORY_LABEL[c] || c }}
                 </option>
               </select>
-              <input v-model="search" placeholder="筛选服务名称 / 端口…" style="width: 190px" />
+              <input v-model="search" placeholder="筛选名称 / 端口…" style="width: 180px" />
               <label v-if="hiddenCount > 0" class="row" style="margin: 0; cursor: pointer; font-size: 12px">
-                <input v-model="showHidden" type="checkbox" style="width: auto" /> 显示已隐藏 ({{ hiddenCount }})
+                <input v-model="showHidden" type="checkbox" style="width: auto" /> 隐藏 ({{ hiddenCount }})
               </label>
+              <div class="seg" role="group" aria-label="服务视图模式">
+                <button :class="{ on: svcView === 'list' }" title="列表视图" aria-label="列表视图" @click="setSvcView('list')">
+                  <Icon name="list" :size="13" />
+                </button>
+                <button :class="{ on: svcView === 'tile' }" title="磁贴视图" aria-label="磁贴视图" @click="setSvcView('tile')">
+                  <Icon name="layout-grid" :size="13" />
+                </button>
+              </div>
             </div>
           </div>
 
-          <div v-if="filteredServices.length" class="wall">
-            <ServiceTile
-              v-for="s in filteredServices"
-              :key="s.id"
-              :svc="s"
-              :selected="activeSvcId === s.id"
-              @open="handleOpen(s)"
-              @details="activeSvcId = activeSvcId === s.id ? null : s.id"
+          <template v-if="filteredServices.length">
+            <ServiceList
+              v-if="svcView === 'list'"
+              :services="filteredServices"
+              :selected-id="activeSvcId"
+              @open="handleOpen"
+              @details="toggleServiceDetails"
             />
-          </div>
+            <div v-else class="wall-tiles">
+              <ServiceTile
+                v-for="s in filteredServices"
+                :key="s.id"
+                :svc="s"
+                :selected="activeSvcId === s.id"
+                @open="handleOpen(s)"
+                @details="toggleServiceDetails(s)"
+              />
+            </div>
+          </template>
           <div v-else class="empty-svc card muted">
             {{ online ? '没有匹配的服务' : '连接并安装 Agent 后将自动发现 Docker 容器、systemd 服务和监听端口' }}
           </div>
         </section>
       </div>
 
-      <!-- Right drawer for selected service details / logs / actions -->
-      <aside v-if="activeSvcId" class="drawer card" :style="{ width: drawerWidth + 'px' }">
-        <div class="drawer-resizer" title="拖拽调整宽度" @mousedown="startResizeDrawer" />
-        <ServicePanel :vm-id="vmId" :svc-id="activeSvcId" @close="activeSvcId = null" />
-      </aside>
+      <!-- Service Drawer: floating frosted-glass by default, or docked when pinned -->
+      <Transition name="drawer-fade">
+        <aside
+          v-if="activeSvcId"
+          class="drawer"
+          :class="{ floating: !drawerPinned, docked: drawerPinned }"
+          :style="{ width: drawerWidth + 'px' }"
+        >
+          <div class="drawer-resizer" title="拖拽调整宽度" @mousedown="startResizeDrawer" />
+          <ServicePanel
+            :vm-id="vmId"
+            :svc-id="activeSvcId"
+            :show-pin="true"
+            :pinned="drawerPinned"
+            @toggle-pin="togglePinDrawer"
+            @close="activeSvcId = null"
+          />
+        </aside>
+      </Transition>
     </div>
 
     <!-- Top processes modal -->
@@ -451,42 +470,245 @@ function handleOpen(s: Service): void {
 </template>
 
 <style scoped>
-.detail { display: flex; flex-direction: column; height: 100%; padding: 14px 20px 20px; gap: 14px; overflow: hidden; }
-.bar-top { display: flex; align-items: center; gap: 10px; flex: none; flex-wrap: wrap; }
-.os { width: 34px; height: 34px; border-radius: 9px; background: var(--panel); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; }
-.title h2 { margin: 0; font-size: 17px; font-weight: 600; }
-.title .sub { font-size: 12px; color: var(--text-2); }
-.banner { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex: none; }
-.banner.warn { border-color: var(--warn-border); background: var(--warn-bg); }
-.banner.err { border-color: var(--danger-border); background: var(--danger-bg); }
-.banner p { margin: 4px 0 0; font-size: 12.5px; }
+.detail {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 14px 20px 20px;
+  gap: 14px;
+  overflow: hidden;
+}
 
-.workspace { flex: 1; min-height: 0; display: flex; gap: 14px; position: relative; }
-.main-col { flex: 1; min-width: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding-right: 4px; }
-.drawer { width: 400px; flex: none; height: 100%; overflow: hidden; position: relative; }
-.drawer-resizer { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 4; }
-.drawer-resizer:hover { background: var(--brand-soft); }
-.chart-controls { display: flex; align-items: center; gap: 8px; }
-.chart-controls .seg button { padding: 2px 9px; font-size: 12px; }
+.bar-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  flex-wrap: wrap;
+}
 
-.metrics-sec { display: flex; flex-direction: column; gap: 12px; }
-.kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
-.kpi { padding: 11px 14px; display: flex; flex-direction: column; gap: 6px; }
-.kl { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; color: var(--text-2); }
-.kl b { font-size: 16px; color: var(--text-1); }
-.ks { font-size: 11.5px; }
+.os {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
 
-.charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
-.chart-box { padding: 10px 12px; display: flex; flex-direction: column; height: 185px; }
-.ct { font-size: 12px; color: var(--muted); font-weight: 600; }
-.cb { flex: 1; min-height: 0; }
+.title {
+  min-width: 0;
+}
 
-.disks-row { display: flex; gap: 10px; flex-wrap: wrap; }
-.disk-pill { padding: 6px 12px; display: inline-flex; align-items: center; gap: 8px; font-size: 12px; }
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 
-.services-sec { display: flex; flex-direction: column; gap: 12px; }
-.svc-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-.hint { font-size: 12px; }
-.wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 12px; }
-.empty-svc { padding: 36px; text-align: center; }
+.title h1 {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
+.state-pill .dot {
+  width: 7px;
+  height: 7px;
+}
+
+.title .sub {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  margin-top: 2px;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.more-wrap {
+  position: relative;
+}
+
+.more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  min-width: 176px;
+  padding: 5px;
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--edge), var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.more-menu button {
+  width: 100%;
+  justify-content: flex-start;
+  background: transparent;
+  border-color: transparent;
+  font-size: var(--fs-base);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+}
+
+.more-menu button:hover {
+  background: var(--surface-4);
+}
+
+.banner {
+  padding: 11px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex: none;
+}
+
+.banner.warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.banner.err {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.banner p {
+  margin: 4px 0 0;
+  font-size: var(--fs-sm);
+}
+
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 14px;
+  position: relative;
+}
+
+.main-col {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-right: 4px;
+}
+
+.drawer {
+  width: 400px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer.floating {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 25;
+  max-width: calc(100% - 16px);
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--edge), var(--shadow-pop);
+}
+
+.drawer.docked {
+  position: relative;
+  flex: none;
+  height: 100%;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--edge);
+}
+
+.drawer-resizer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 4;
+}
+
+.drawer-resizer:hover {
+  background: var(--brand-soft);
+}
+
+.drawer-fade-enter-active,
+.drawer-fade-leave-active {
+  transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out);
+}
+
+.drawer-fade-enter-from,
+.drawer-fade-leave-to {
+  opacity: 0;
+  transform: translateX(8px);
+}
+
+.services-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.svc-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sec-h {
+  margin: 0;
+  font-size: var(--fs-base);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.svc-toolbar .seg button {
+  padding: 3px 9px;
+  font-size: var(--fs-sm);
+}
+
+.wall-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.empty-svc {
+  padding: 32px;
+  text-align: center;
+  font-size: var(--fs-base);
+}
 </style>

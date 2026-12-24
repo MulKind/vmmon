@@ -6,8 +6,11 @@ import ServiceIcon from './ServiceIcon.vue'
 import Icon from './Icon.vue'
 import { CATEGORY_LABEL, HEALTH_COLOR, HEALTH_LABEL, SOURCE_LABEL, fmtBytes, fmtDuration, fmtPct } from '../util'
 
-const props = withDefaults(defineProps<{ vmId: string; svcId: string; compact?: boolean; hideOpen?: boolean }>(), { compact: false, hideOpen: false })
-const emit = defineEmits<{ close: [] }>()
+const props = withDefaults(
+  defineProps<{ vmId: string; svcId: string; compact?: boolean; hideOpen?: boolean; showPin?: boolean; pinned?: boolean }>(),
+  { compact: false, hideOpen: false, showPin: false, pinned: false }
+)
+const emit = defineEmits<{ close: []; togglePin: [] }>()
 
 const svc = computed(() => (state.services[props.vmId] || []).find((s) => s.id === props.svcId))
 const vm = computed(() => vmById(props.vmId))
@@ -121,6 +124,16 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
             <span class="badge">{{ CATEGORY_LABEL[svc.category] || svc.category }}</span>
           </div>
         </div>
+        <button
+          v-if="showPin && !compact"
+          class="ghost icon"
+          :class="{ pinned }"
+          :title="pinned ? '取消固定（恢复悬浮毛玻璃）' : '固定到右侧并排显示'"
+          :aria-label="pinned ? '取消固定详情面板' : '固定详情面板'"
+          @click="emit('togglePin')"
+        >
+          <Icon :name="pinned ? 'pin-off' : 'pin'" :size="14" />
+        </button>
         <button v-if="!compact" class="ghost icon" aria-label="关闭详情面板" @click="emit('close')"><Icon name="x" :size="15" /></button>
       </div>
 
@@ -157,7 +170,7 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
         <div v-if="svc.ports.length"><span>端口</span><b class="mono">{{ svc.ports.map((p) => `${p.bind}:${p.host_port || p.port}/${p.proto}`).join('  ') }}</b></div>
         <div v-if="svc.check">
           <span>健康检查</span>
-          <b :style="{ color: svc.check.ok ? 'var(--green)' : 'var(--red)' }">
+          <b :style="{ color: svc.check.ok ? 'var(--ok)' : 'var(--danger)' }">
             {{ svc.check.ok ? '通过' : '失败' }}<template v-if="svc.check.code"> · HTTP {{ svc.check.code }}</template><template v-if="svc.check.latency_ms != null"> · {{ svc.check.latency_ms.toFixed(0) }} ms</template>
             <template v-if="svc.check.error"> · {{ svc.check.error }}</template>
           </b>
@@ -167,7 +180,7 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
           <div><span>容器 ID</span><b class="mono">{{ svc.container.id.slice(0, 12) }}</b></div>
           <div v-if="svc.container.compose_project"><span>Compose</span><b>{{ svc.container.compose_project }}</b></div>
           <div><span>容器状态</span><b>{{ svc.container.state }}<template v-if="svc.container.health"> ({{ svc.container.health }})</template></b></div>
-          <div><span>重启次数</span><b :style="{ color: svc.container.restarts > 3 ? 'var(--red)' : '' }">{{ svc.container.restarts }}</b></div>
+          <div><span>重启次数</span><b :style="{ color: svc.container.restarts > 3 ? 'var(--danger)' : '' }">{{ svc.container.restarts }}</b></div>
           <div v-if="svc.container.cpu_percent != null"><span>CPU / 内存</span><b>{{ fmtPct(svc.container.cpu_percent) }} · {{ fmtBytes(svc.container.mem_bytes) }}<template v-if="svc.container.mem_limit"> / {{ fmtBytes(svc.container.mem_limit) }}</template></b></div>
         </template>
         <template v-if="svc.systemd">
@@ -233,7 +246,7 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
           <input v-model="ov.externalUrl" placeholder="https://panel.example.com" class="mono" />
           <div class="dim hint">内置浏览器访问外部地址时会走代理（可在设置中关闭）</div>
         </div>
-        <label class="row" style="cursor: pointer; color: var(--text)"><input v-model="ov.hidden" type="checkbox" style="width: auto" /> 隐藏此服务</label>
+        <label class="row" style="cursor: pointer; color: var(--text-1)"><input v-model="ov.hidden" type="checkbox" style="width: auto" /> 隐藏此服务</label>
         <div class="row">
           <button class="primary sm" @click="saveOv">保存</button>
           <button class="sm" @click="resetOverride">恢复默认</button>

@@ -33,7 +33,7 @@ onBeforeUnmount(() => off?.())
         在「{{ vmName }}」上安装 VMMon Agent
         <span class="grow" />
         <span v-if="!done" class="spin">◌</span>
-        <span v-else :style="{ color: ok ? 'var(--green)' : 'var(--red)' }">{{ ok ? '✓ 成功' : '✗ 失败' }}</span>
+        <span v-else :style="{ color: ok ? 'var(--ok)' : 'var(--danger)' }">{{ ok ? '✓ 成功' : '✗ 失败' }}</span>
       </header>
       <div class="body">
         <div class="muted" style="font-size: 12.5px; line-height: 1.6">

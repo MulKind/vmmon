@@ -91,25 +91,6 @@
   --dur-panel: 200ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 
-  /* Legacy transition aliases (removed at end of Phase 3) */
-  --blue: var(--brand);
-  --green: var(--ok);
-  --yellow: var(--warn);
-  --red: var(--danger);
-  --cyan: var(--text-1);
-  --purple: var(--text-2);
-  --gray: var(--idle);
-  --bg: var(--surface-1);
-  --bg2: var(--surface-3);
-  --panel: var(--surface-2);
-  --panel2: var(--surface-3);
-  --text: var(--text-1);
-  --muted: var(--text-2);
-  --dim: var(--text-3);
-  --mono: var(--font-mono);
-  --radius: var(--radius-lg);
-  --fs-kpi: var(--fs-metric);
-
   font-family: var(--font-sans);
   font-size: var(--fs-md);
   color: var(--text-1);

@@ -183,7 +183,8 @@ async function removeAccount(): Promise<void> {
         {{ isEditing ? `编辑云账单账户 · ${f.name}` : '添加云账单账户' }}
         <span class="grow" />
         <button class="ghost sm" @click="showGuide = !showGuide">
-          {{ showGuide ? '收起权限指引' : '📖 只读 API 权限指引' }}
+          <Icon name="book-open" :size="13" />
+          {{ showGuide ? '收起权限指引' : '只读 API 权限指引' }}
         </button>
       </header>
 
@@ -213,7 +214,7 @@ async function removeAccount(): Promise<void> {
             <p class="muted">在 GCP 控制台开启「结算 → 标准使用费导出」至 BigQuery 数据集（默认 <code>billing_export</code>），创建服务账号并授予 <code>BigQuery Data Viewer</code> + <code>BigQuery Job User</code>（可选 <code>Billing Account Viewer</code>），下载 JSON 密钥导入即可。</p>
           </template>
           <template v-else-if="f.provider === 'aws'">
-            <b>AWS Cost Explorer 只读权限（⚠️ 按次计费提示）</b>
+            <b>AWS Cost Explorer 只读权限（按次计费提示）</b>
             <p class="muted">在 IAM 为只读用户授予 <code>ce:GetCostAndUsage</code> 权限即可。<b>注意：AWS Cost Explorer API 每次请求收费 $0.01</b>，单次刷新调用 2 次（$0.02），建议保持自动刷新 ≥ 720 分钟或改为 0（手动按需刷新）。</p>
           </template>
           <template v-else-if="f.provider === 'azure'">
@@ -258,7 +259,7 @@ async function removeAccount(): Promise<void> {
               <div class="row">
                 <div class="sa-status grow mono ellipsis">
                   <template v-if="f.gcpServiceAccountEmail">
-                    <span style="color: var(--green)">✓</span> {{ f.gcpServiceAccountEmail }}
+                    <Icon name="check" :size="13" style="color: var(--ok)" /> {{ f.gcpServiceAccountEmail }}
                   </template>
                   <span v-else class="muted">尚未加载服务账号 JSON 密钥</span>
                 </div>
@@ -475,7 +476,7 @@ async function removeAccount(): Promise<void> {
               </div>
             </div>
             <button v-if="f.creditGrants.length" class="sm danger" @click="f.creditGrants = []">清空</button>
-            <button class="sm" @click="addGrant">＋ 添加赠金</button>
+            <button class="sm" @click="addGrant"><Icon name="plus" :size="12" /> 添加赠金</button>
           </div>
           <div v-for="(g, i) in f.creditGrants" :key="g.id" class="grant-row card">
             <div>
