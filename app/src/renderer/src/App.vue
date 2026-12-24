@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { state, closeTab, goHome, openBilling, vmById } from './store'
 import Overview from './views/Overview.vue'
 import VmDetail from './views/VmDetail.vue'
@@ -10,7 +10,60 @@ import ServiceIcon from './components/ServiceIcon.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 
 const showSettings = ref(false)
+const tabsEl = ref<HTMLDivElement | null>(null)
+const canScrollLeft = ref(false)
+const canScrollRight = ref(false)
+let tabsRo: ResizeObserver | null = null
+
 const homeTitle = computed(() => (state.view === 'vm' && state.selectedVm ? vmById(state.selectedVm)?.name || '虚拟机' : '虚拟机'))
+
+const billingAlertLevel = computed<'critical' | 'warn' | null>(() => {
+  if (state.budgetAlerts.some((a) => a.level === 'critical')) return 'critical'
+  if (state.budgetAlerts.length) return 'warn'
+  return null
+})
+
+const billingTabTitle = computed(() => {
+  if (billingAlertLevel.value === 'critical') return `多云账单 · ${state.budgetAlerts[0]?.title || '预算超支'}`
+  if (billingAlertLevel.value === 'warn') return `多云账单 · ${state.budgetAlerts[0]?.title || '预算预警'}`
+  if (state.cloudBillingAccounts.length) return `多云账单 · 已配置 ${state.cloudBillingAccounts.length} 个云账户`
+  return '多云账单与预算中心'
+})
+
+function updateTabScroll(): void {
+  const el = tabsEl.value
+  if (!el) return
+  canScrollLeft.value = el.scrollLeft > 4
+  canScrollRight.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 4
+}
+
+function onTabsWheel(e: WheelEvent): void {
+  const el = tabsEl.value
+  if (!el) return
+  if (el.scrollWidth <= el.clientWidth) return
+  e.preventDefault()
+  el.scrollLeft += e.deltaY || e.deltaX
+  updateTabScroll()
+}
+
+function onTabKeydown(e: KeyboardEvent, tabId?: string): void {
+  const el = tabsEl.value
+  if (!el) return
+  if (e.key === 'Delete' && tabId) {
+    e.preventDefault()
+    closeTab(tabId)
+    return
+  }
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    e.preventDefault()
+    const items = Array.from(el.querySelectorAll<HTMLElement>('[role="tab"]'))
+    const cur = items.indexOf(e.currentTarget as HTMLElement)
+    if (cur < 0) return
+    const next = e.key === 'ArrowRight' ? (cur + 1) % items.length : (cur - 1 + items.length) % items.length
+    items[next]?.focus()
+    items[next]?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+  }
+}
 
 function clickVmNav(): void {
   state.activeTab = 'home'
@@ -18,54 +71,109 @@ function clickVmNav(): void {
 }
 
 function middleClose(e: MouseEvent, id: string): void {
-  if (e.button === 1) closeTab(id)
+  if (e.button === 1) {
+    e.preventDefault()
+    closeTab(id)
+  }
 }
+
+function dismissToast(id: number): void {
+  const i = state.toasts.findIndex((t) => t.id === id)
+  if (i >= 0) state.toasts.splice(i, 1)
+}
+
+onMounted(() => {
+  updateTabScroll()
+  if (tabsEl.value) {
+    tabsRo = new ResizeObserver(updateTabScroll)
+    tabsRo.observe(tabsEl.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  tabsRo?.disconnect()
+})
+
+watch(
+  () => state.tabs.length,
+  () => void nextTick(updateTabScroll)
+)
 </script>
 
 <template>
   <div class="shell">
-    <nav class="tabbar">
+    <nav class="tabbar" aria-label="主导航">
       <div class="brand" title="VMMon">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><rect x="2" y="3" width="20" height="14" rx="3" stroke="#3b82f6" stroke-width="2" /><path d="M6 12l3-3 3 3 4-5 2 2" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /><path d="M8 21h8M12 17v4" stroke="#3b82f6" stroke-width="2" stroke-linecap="round" /></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="3" stroke="#3b82f6" stroke-width="2" /><path d="M6 12l3-3 3 3 4-5 2 2" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /><path d="M8 21h8M12 17v4" stroke="#3b82f6" stroke-width="2" stroke-linecap="round" /></svg>
         <b>VMMon</b>
       </div>
-      <div class="tabs">
+      <div class="tabs-wrap" :class="{ 'fade-l': canScrollLeft, 'fade-r': canScrollRight }">
         <div
-          class="tab"
-          :class="{ on: state.activeTab === 'home' && state.view !== 'billing' }"
-          @click="clickVmNav"
-          @dblclick="goHome"
+          ref="tabsEl"
+          class="tabs"
+          role="tablist"
+          aria-label="工作区标签页"
+          @wheel="onTabsWheel"
+          @scroll="updateTabScroll"
         >
-          <span class="ti">🖥️</span><span class="ellipsis">{{ homeTitle }}</span>
-        </div>
-        <div
-          class="tab"
-          :class="{ on: state.activeTab === 'home' && state.view === 'billing' }"
-          @click="openBilling"
-        >
-          <span class="ti">💳</span>
-          <span class="ellipsis">
-            多云账单
-            <template v-if="state.budgetAlerts.some((a) => a.level === 'critical')"> · 🚨超支</template>
-            <template v-else-if="state.budgetAlerts.length"> · ⚠️预警</template>
-            <template v-else-if="state.cloudBillingAccounts.length"> · {{ state.cloudBillingAccounts.length }}云</template>
-          </span>
-        </div>
-        <div
-          v-for="t in state.tabs"
-          :key="t.id"
-          class="tab"
-          :class="{ on: state.activeTab === t.id }"
-          :title="t.tabType === 'terminal' ? t.title : t.title + '\n' + t.url"
-          @click="state.activeTab = t.id"
-          @mousedown="middleClose($event, t.id)"
-        >
-          <ServiceIcon :kind="t.kind" category="app" :name="t.title" :size="16" />
-          <span class="ellipsis">{{ t.title }}</span>
-          <button class="ghost x" @click.stop="closeTab(t.id)">✕</button>
+          <div
+            class="tab"
+            role="tab"
+            tabindex="0"
+            :aria-selected="state.activeTab === 'home' && state.view !== 'billing'"
+            :class="{ on: state.activeTab === 'home' && state.view !== 'billing' }"
+            @click="clickVmNav"
+            @dblclick="goHome"
+            @keydown.enter.prevent="clickVmNav"
+            @keydown.space.prevent="clickVmNav"
+            @keydown="onTabKeydown($event)"
+          >
+            <span class="ti" aria-hidden="true">🖥️</span><span class="ellipsis">{{ homeTitle }}</span>
+          </div>
+          <div
+            class="tab"
+            role="tab"
+            tabindex="0"
+            :aria-selected="state.activeTab === 'home' && state.view === 'billing'"
+            :class="{ on: state.activeTab === 'home' && state.view === 'billing' }"
+            :title="billingTabTitle"
+            @click="openBilling"
+            @keydown.enter.prevent="openBilling"
+            @keydown.space.prevent="openBilling"
+            @keydown="onTabKeydown($event)"
+          >
+            <span class="ti" aria-hidden="true">💳</span>
+            <span class="ellipsis">
+              多云账单<template v-if="state.cloudBillingAccounts.length"> · {{ state.cloudBillingAccounts.length }}云</template>
+            </span>
+            <i
+              v-if="billingAlertLevel"
+              class="dot tab-alert"
+              :style="{ background: billingAlertLevel === 'critical' ? 'var(--red)' : 'var(--yellow)' }"
+            />
+          </div>
+          <div
+            v-for="t in state.tabs"
+            :key="t.id"
+            class="tab"
+            role="tab"
+            tabindex="0"
+            :aria-selected="state.activeTab === t.id"
+            :class="{ on: state.activeTab === t.id }"
+            :title="t.tabType === 'terminal' ? t.title : t.title + '\n' + t.url"
+            @click="state.activeTab = t.id"
+            @mousedown="middleClose($event, t.id)"
+            @keydown.enter.prevent="state.activeTab = t.id"
+            @keydown.space.prevent="state.activeTab = t.id"
+            @keydown="onTabKeydown($event, t.id)"
+          >
+            <ServiceIcon :kind="t.kind" category="app" :name="t.title" :size="16" />
+            <span class="ellipsis">{{ t.title }}</span>
+            <button class="ghost x" :aria-label="`关闭 ${t.title}`" @click.stop="closeTab(t.id)">✕</button>
+          </div>
         </div>
       </div>
-      <button class="ghost icon" title="设置" @click="showSettings = true">⚙</button>
+      <button class="ghost icon" title="软件设置" aria-label="软件设置" @click="showSettings = true">⚙</button>
     </nav>
 
     <main class="content">
@@ -80,8 +188,11 @@ function middleClose(e: MouseEvent, id: string): void {
       </template>
     </main>
 
-    <div class="toasts">
-      <div v-for="t in state.toasts" :key="t.id" class="toast" :class="t.type">{{ t.text }}</div>
+    <div class="toasts" role="status" aria-live="polite">
+      <div v-for="t in state.toasts" :key="t.id" class="toast" :class="t.type">
+        <span class="toast-msg">{{ t.text }}</span>
+        <button v-if="t.type === 'error'" class="ghost toast-close" aria-label="关闭提示" @click="dismissToast(t.id)">✕</button>
+      </div>
     </div>
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
   </div>
@@ -89,20 +200,44 @@ function middleClose(e: MouseEvent, id: string): void {
 
 <style scoped>
 .shell { display: flex; flex-direction: column; height: 100%; }
-.tabbar { height: 42px; flex: none; display: flex; align-items: flex-end; gap: 8px; padding: 0 8px; background: #070c18; border-bottom: 1px solid var(--border); }
+.tabbar { height: 42px; flex: none; display: flex; align-items: flex-end; gap: 8px; padding: 0 8px; background: var(--surface-0); border-bottom: 1px solid var(--border); }
 .brand { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 10px 0 4px; font-size: 14px; letter-spacing: .5px; }
-.tabs { flex: 1; display: flex; gap: 2px; overflow-x: auto; overflow-y: hidden; min-width: 0; height: 36px; }
+.tabs-wrap { flex: 1; min-width: 0; position: relative; height: 36px; }
+.tabs-wrap::before,
+.tabs-wrap::after {
+  content: ''; position: absolute; top: 0; bottom: 0; width: 28px; pointer-events: none; z-index: 2;
+  opacity: 0; transition: opacity var(--dur-fast) var(--ease-out);
+}
+.tabs-wrap::before { left: 0; background: linear-gradient(90deg, var(--surface-0), transparent); }
+.tabs-wrap::after { right: 0; background: linear-gradient(270deg, var(--surface-0), transparent); }
+.tabs-wrap.fade-l::before { opacity: 1; }
+.tabs-wrap.fade-r::after { opacity: 1; }
+.tabs { display: flex; gap: 2px; overflow-x: auto; overflow-y: hidden; height: 36px; scroll-behavior: smooth; }
 .tabs::-webkit-scrollbar { height: 0; }
-.tab { display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 8px 0 12px; min-width: 120px; max-width: 220px; border-radius: 9px 9px 0 0; color: var(--muted); cursor: pointer; user-select: none; border: 1px solid transparent; border-bottom: 0; font-size: 13px; }
-.tab:hover { background: #0e1629; color: var(--text); }
-.tab.on { background: var(--bg); color: var(--text); border-color: var(--border); position: relative; top: 1px; }
+.tab {
+  display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 8px 0 12px;
+  min-width: 120px; max-width: 220px; border-radius: 9px 9px 0 0; color: var(--text-2);
+  cursor: pointer; user-select: none; border: 1px solid transparent; border-bottom: 0; font-size: var(--fs-base);
+  flex-shrink: 0;
+}
+.tab:hover { background: #0e1629; color: var(--text-1); }
+.tab.on { background: var(--surface-1); color: var(--text-1); border-color: var(--border); position: relative; top: 1px; }
 .tab .ti { font-size: 13px; }
-.tab .x { margin-left: auto; padding: 1px 5px; font-size: 11px; color: var(--muted); }
+.tab .tab-alert { width: 7px; height: 7px; margin-left: 2px; }
+.tab .x { margin-left: auto; padding: 1px 5px; font-size: 11px; color: var(--text-2); opacity: .55; }
+.tab:hover .x, .tab.on .x, .tab:focus-within .x { opacity: 1; }
 .tabbar > button { margin-bottom: 4px; font-size: 16px; }
 .content { flex: 1; min-height: 0; position: relative; }
 .home { height: 100%; overflow: auto; }
 .toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 200; }
-.toast { padding: 10px 14px; border-radius: 10px; background: #1e293b; border: 1px solid var(--border2); box-shadow: 0 10px 30px #0008; max-width: 420px; font-size: 13px; }
-.toast.error { border-color: #7f1d1d; background: #2a1218; color: #fecaca; }
-.toast.ok { border-color: #14532d; background: #0f2418; color: #bbf7d0; }
+.toast {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 10px 14px; border-radius: 10px; background: #1e293b;
+  border: 1px solid var(--border2); box-shadow: 0 10px 30px #0008; max-width: 440px; font-size: var(--fs-base);
+}
+.toast-msg { flex: 1; line-height: 1.45; }
+.toast-close { padding: 0 4px; font-size: 11px; color: inherit; opacity: .75; }
+.toast-close:hover { opacity: 1; }
+.toast.error { border-color: var(--danger-border); background: var(--danger-bg); color: #fecaca; }
+.toast.ok { border-color: var(--ok-border); background: var(--ok-bg); color: #bbf7d0; }
 </style>

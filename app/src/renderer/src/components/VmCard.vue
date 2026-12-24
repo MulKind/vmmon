@@ -28,7 +28,16 @@ const osI = computed(() => osIcon(info.value?.os))
 </script>
 
 <template>
-  <div class="vmcard card" :class="{ offline: !online, alert: bad.length > 0 }" @click="openVm(vm.id)">
+  <div
+    class="vmcard card num"
+    role="button"
+    tabindex="0"
+    :aria-label="`打开虚拟机 ${vm.name}`"
+    :class="{ offline: !online, alert: bad.length > 0 }"
+    @click="openVm(vm.id)"
+    @keydown.enter.self="openVm(vm.id)"
+    @keydown.space.self.prevent="openVm(vm.id)"
+  >
     <div class="head">
       <span class="os" :style="{ color: osI.color }"><svg viewBox="0 0 24 24" width="20" height="20"><path :d="osI.path" fill="currentColor" /></svg></span>
       <div class="grow">
@@ -109,8 +118,9 @@ const osI = computed(() => osIcon(info.value?.os))
 .name { font-weight: 600; font-size: 15px; }
 .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .badge.demo { font-size: 10px; padding: 0 6px; color: var(--purple); border-color: #4c2a7a; vertical-align: 2px; }
-.menu { display: flex; opacity: 0; transition: opacity .15s; }
-.vmcard:hover .menu { opacity: 1; }
+.menu { display: flex; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
+.vmcard:hover .menu,
+.vmcard:focus-within .menu { opacity: 1; }
 .spark-wrap { position: relative; background: #0b1222; border-radius: 8px; padding: 6px 8px 0; border: 1px solid #16213a; }
 .spark-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
 .spark-label b { font-size: 13px; }

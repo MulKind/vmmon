@@ -320,7 +320,7 @@ onMounted(() => {
 .urlbar .lock { font-size: 11.5px; color: var(--green); margin-right: 8px; white-space: nowrap; }
 .urlbar input { border: 0; background: transparent; padding: 0; font-size: 12.5px; height: 100%; box-shadow: none; }
 .stage { flex: 1; min-height: 0; display: flex; }
-.wv-wrap { flex: 1; position: relative; background: #fff; }
+.wv-wrap { flex: 1; position: relative; background: var(--surface-1); }
 .wv { width: 100%; height: 100%; border: 0; display: inline-flex; }
 .err-overlay { position: absolute; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; }
 .err-card { padding: 28px 36px; text-align: center; max-width: 460px; }

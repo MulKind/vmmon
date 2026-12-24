@@ -189,7 +189,7 @@ function handleOpen(s: Service): void {
       <div class="main-col">
         <!-- Real-time host metrics -->
         <section v-if="m" class="metrics-sec">
-          <div class="kpi-strip">
+          <div class="kpi-strip num">
             <div class="kpi card">
               <div class="kl"><span>CPU</span><b :style="{ color: pctColor(m.cpu.percent) }">{{ fmtPct(m.cpu.percent) }}</b></div>
               <div class="bar"><i :style="{ width: m.cpu.percent + '%', background: pctColor(m.cpu.percent) }" /></div>
@@ -249,20 +249,20 @@ function handleOpen(s: Service): void {
                   unit="rate"
                   :series="[
                     { key: 'rx', name: '下行 RX', color: '#22d3ee' },
-                    { key: 'tx', name: '上行 TX', color: '#3b82f6' }
+                    { key: 'tx', name: '上行 TX', color: '#818cf8' }
                   ]"
                 />
               </div>
             </div>
             <div class="chart-box card">
-              <div class="ct">磁盘读写速率 & 系统负载 ({{ fmtDuration(m.uptime) }})</div>
+              <div class="ct">磁盘读写速率 · 运行时长 {{ fmtDuration(m.uptime) }}</div>
               <div class="cb">
                 <MetricChart
                   :samples="hist"
                   unit="rate"
                   :series="[
-                    { key: 'dr', name: '磁盘读', color: '#22c55e' },
-                    { key: 'dw', name: '磁盘写', color: '#f59e0b' }
+                    { key: 'dr', name: '磁盘读', color: '#10b981' },
+                    { key: 'dw', name: '磁盘写', color: '#38bdf8' }
                   ]"
                 />
               </div>

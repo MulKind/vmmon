@@ -10,8 +10,8 @@ const adding = ref(false)
 const filter = ref('')
 
 const vms = computed(() => {
-  const q = filter.value.toLowerCase()
-  return state.vms.filter((v) => !q || v.name.toLowerCase().includes(q) || v.host.includes(q))
+  const q = filter.value.trim().toLowerCase()
+  return state.vms.filter((v) => !q || v.name.toLowerCase().includes(q) || v.host.toLowerCase().includes(q))
 })
 
 const summary = computed(() => {
@@ -76,7 +76,7 @@ async function addDemo(): Promise<void> {
     <header class="top">
       <div>
         <h1>虚拟机总览</h1>
-        <div class="kpis">
+        <div class="kpis num">
           <span>共 <b>{{ summary.total }}</b> 台</span>
           <span><i class="dot" style="background: var(--green)" /> 在线 <b>{{ summary.online }}</b></span>
           <span>服务 <b>{{ summary.svc }}</b></span>
@@ -91,7 +91,15 @@ async function addDemo(): Promise<void> {
     </header>
 
     <!-- Multi-Cloud Billing & Budget Quick Strip -->
-    <div class="billing-strip card" @click="openBilling">
+    <div
+      class="billing-strip card num"
+      role="button"
+      tabindex="0"
+      aria-label="打开多云账单与预算中心"
+      @click="openBilling"
+      @keydown.enter.self="openBilling"
+      @keydown.space.self.prevent="openBilling"
+    >
       <template v-if="multiCloudByCurrency.length">
         <div class="bs-left">
           <span class="bs-icon">{{ state.budgetAlerts.some((a) => a.level === 'critical') ? '🚨' : state.budgetAlerts.length ? '⚠️' : '💳' }}</span>

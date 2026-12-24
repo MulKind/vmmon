@@ -39,7 +39,7 @@ function render(): void {
     {
       animation: false,
       grid: { left: 8, right: 12, top: 28, bottom: 6, containLabel: true },
-      legend: { top: 0, right: 0, itemWidth: 10, itemHeight: 3, textStyle: { color: '#7d8aa5', fontSize: 11 }, icon: 'rect' },
+      legend: { top: 0, right: 0, itemWidth: 10, itemHeight: 3, textStyle: { color: '#94a3b8', fontSize: 11 }, icon: 'rect' },
       tooltip: {
         trigger: 'axis',
         backgroundColor: '#0f172aee',
@@ -50,7 +50,7 @@ function render(): void {
       xAxis: {
         type: 'time',
         axisLine: { lineStyle: { color: '#1f2c47' } },
-        axisLabel: { color: '#55627e', fontSize: 10, hideOverlap: true, formatter: '{HH}:{mm}:{ss}' },
+        axisLabel: { color: '#94a3b8', fontSize: 11, hideOverlap: true, formatter: '{HH}:{mm}:{ss}' },
         splitLine: { show: false }
       },
       yAxis: {
@@ -58,14 +58,14 @@ function render(): void {
         min: 0,
         max: props.max,
         splitNumber: 3,
-        axisLabel: { color: '#55627e', fontSize: 10, formatter: axisFmt },
+        axisLabel: { color: '#94a3b8', fontSize: 11, formatter: axisFmt },
         splitLine: { lineStyle: { color: '#16213a' } }
       },
       series: props.series.map((s) => ({
         name: s.name,
         type: 'line',
         showSymbol: false,
-        smooth: 0.3,
+        smooth: false,
         lineStyle: { width: 1.6, color: s.color },
         itemStyle: { color: s.color },
         areaStyle: {

@@ -8,7 +8,17 @@ const emit = defineEmits<{ open: []; details: [] }>()
 </script>
 
 <template>
-  <div class="tile" :class="[svc.health, { selected, noweb: !svc.web }]" :title="svc.web ? '点击在内置浏览器中打开后台' : '无 Web 后台，点击查看详情'" @click="svc.web ? emit('open') : emit('details')">
+  <div
+    class="tile num"
+    role="button"
+    tabindex="0"
+    :aria-label="`${svc.display_name}（${HEALTH_LABEL[svc.health]}）`"
+    :class="[svc.health, { selected, noweb: !svc.web }]"
+    :title="svc.web ? '点击在内置浏览器中打开后台' : '无 Web 后台，点击查看详情'"
+    @click="svc.web ? emit('open') : emit('details')"
+    @keydown.enter.self="svc.web ? emit('open') : emit('details')"
+    @keydown.space.self.prevent="svc.web ? emit('open') : emit('details')"
+  >
     <div class="ic">
       <ServiceIcon :kind="svc.kind" :category="svc.category" :name="svc.display_name" :size="44" />
       <i class="hdot" :style="{ background: HEALTH_COLOR[svc.health] }" />
@@ -31,8 +41,8 @@ const emit = defineEmits<{ open: []; details: [] }>()
 </template>
 
 <style scoped>
-.tile { position: relative; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 10px 12px; display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer; transition: all .18s; text-align: center; min-width: 0; }
-.tile:hover { border-color: #3a5a8f; background: #132042; transform: translateY(-2px); box-shadow: 0 10px 24px #0006; }
+.tile { position: relative; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 16px 10px 12px; display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer; transition: border-color var(--dur-base) var(--ease-out), background var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out); text-align: center; min-width: 0; }
+.tile:hover, .tile:focus-visible { border-color: #3a5a8f; background: #132042; transform: translateY(-2px); box-shadow: 0 10px 24px #0006; }
 .tile.selected { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue) inset; }
 .tile.down { border-color: #5a1f27; background: linear-gradient(180deg, #2a121a 0%, var(--panel) 60%); }
 .tile.degraded { border-color: #5a3d12; }
@@ -45,8 +55,8 @@ const emit = defineEmits<{ open: []; details: [] }>()
 .meta { font-size: 11.5px; color: var(--muted); display: flex; gap: 6px; justify-content: center; max-width: 100%; }
 .st { font-size: 12px; }
 .res { font-size: 11px; }
-.det { position: absolute; top: 4px; right: 4px; opacity: 0; color: var(--muted); }
-.tile:hover .det { opacity: 1; }
-.go { position: absolute; top: 7px; left: 10px; font-size: 12px; color: var(--blue); opacity: 0; }
-.tile:hover .go { opacity: 1; }
+.det { position: absolute; top: 4px; right: 4px; opacity: 0; color: var(--text-2); transition: opacity var(--dur-fast) var(--ease-out); }
+.tile:hover .det, .tile:focus-within .det { opacity: 1; }
+.go { position: absolute; top: 7px; left: 10px; font-size: 12px; color: var(--blue); opacity: .65; transition: opacity var(--dur-fast) var(--ease-out); }
+.tile:hover .go, .tile:focus-within .go { opacity: 1; }
 </style>
