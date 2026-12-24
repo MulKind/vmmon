@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { CreditGrant } from '@shared/types'
 import type { Tab } from '../store'
 import { state, openVm, openBilling, errMsg, toast } from '../store'
@@ -30,7 +30,12 @@ const canBack = ref(false)
 const canFwd = ref(false)
 const errText = ref('')
 const showSide = ref(true)
+const showMore = ref(false)
 const syncingCredits = ref(false)
+
+function closeMoreOnClick(): void {
+  if (showMore.value) showMore.value = false
+}
 
 const isGcpBillingPage = computed(() => /^https:\/\/console\.cloud\.google\.com\/billing/i.test(addr.value))
 const isTunnelAddr = computed(() => {
@@ -227,6 +232,7 @@ function openExt(): void {
 }
 
 onMounted(() => {
+  window.addEventListener('click', closeMoreOnClick)
   const el = wv.value
   if (!el) return
   el.addEventListener('did-start-loading', () => {
@@ -257,33 +263,51 @@ onMounted(() => {
     errText.value = `${ev.errorDescription} (${ev.errorCode})`
   })
 })
+
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeMoreOnClick)
+})
 </script>
 
 <template>
   <div class="btab">
     <div class="nav">
-      <button class="ghost icon" :disabled="!canBack" title="后退" aria-label="后退" @click="wv?.goBack()"><Icon name="arrow-left" :size="15" /></button>
-      <button class="ghost icon" :disabled="!canFwd" title="前进" aria-label="前进" @click="wv?.goForward()"><Icon name="arrow-right" :size="15" /></button>
-      <button class="ghost icon" title="刷新" aria-label="刷新" @click="reload">
-        <Icon name="refresh" :size="14" :class="{ spin: loading }" />
-      </button>
-      <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)"><Icon name="monitor" :size="14" /> VM</button>
+      <div class="nav-left">
+        <button class="ghost icon sm" :disabled="!canBack" title="后退" aria-label="后退" @click="wv?.goBack()"><Icon name="arrow-left" :size="14" /></button>
+        <button class="ghost icon sm" :disabled="!canFwd" title="前进" aria-label="前进" @click="wv?.goForward()"><Icon name="arrow-right" :size="14" /></button>
+        <button class="ghost icon sm" title="刷新" aria-label="刷新" @click="reload">
+          <Icon name="refresh" :size="13" :class="{ spin: loading }" />
+        </button>
+        <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)"><Icon name="monitor" :size="13" /> VM</button>
+      </div>
       <form class="urlbar" @submit.prevent="go">
         <span class="lock" :title="isTunnelAddr ? '通过 SSH 本地隧道安全转发' : '外部网络地址'">
-          <Icon :name="isTunnelAddr ? 'lock' : 'globe'" :size="13" />
-          <span v-if="isTunnelAddr">SSH隧道</span>
+          <Icon :name="isTunnelAddr ? 'lock' : 'globe'" :size="12" />
         </span>
         <input v-model="addr" class="mono" spellcheck="false" />
       </form>
-      <button v-if="isGcpBillingPage" class="primary sm" :disabled="syncingCredits" @click="syncGcpCredits">
-        <Icon name="download" :size="14" /> {{ syncingCredits ? '正在读取…' : '同步此页赠金余额' }}
-      </button>
-      <button v-if="isGcpBillingPage" class="ghost sm" @click="openBilling"><Icon name="credit-card" :size="14" /> 返回账单面板</button>
-      <button class="ghost icon" title="在系统浏览器中打开" aria-label="在系统浏览器中打开" @click="openExt"><Icon name="external-link" :size="15" /></button>
-      <button class="ghost icon" title="开发者工具 (DevTools)" aria-label="开发者工具" @click="wv?.openDevTools()"><Icon name="wrench" :size="15" /></button>
-      <button v-if="tab.svcId" :class="{ primary: showSide }" class="sm" @click="showSide = !showSide">
-        {{ showSide ? '隐藏侧栏' : '服务侧栏' }}
-      </button>
+      <div class="nav-right">
+        <button v-if="isGcpBillingPage" class="primary sm" :disabled="syncingCredits" @click="syncGcpCredits">
+          <Icon name="download" :size="13" /> {{ syncingCredits ? '正在读取…' : '同步赠金' }}
+        </button>
+        <button v-if="isGcpBillingPage" class="ghost sm" @click="openBilling"><Icon name="credit-card" :size="13" /> 账单</button>
+        <button v-if="tab.svcId" :class="showSide ? 'sm' : 'ghost sm'" @click="showSide = !showSide">
+          {{ showSide ? '隐藏侧栏' : '服务侧栏' }}
+        </button>
+        <div class="more-wrap" @click.stop>
+          <button class="ghost icon sm" title="更多操作" aria-label="更多操作" @click="showMore = !showMore">
+            <Icon name="more" :size="14" />
+          </button>
+          <div v-if="showMore" class="more-menu card">
+            <button class="mm-item" @click="openExt(); showMore = false">
+              <Icon name="external-link" :size="13" /> 在系统浏览器打开
+            </button>
+            <button class="mm-item" @click="wv?.openDevTools(); showMore = false">
+              <Icon name="wrench" :size="13" /> 开发者工具 (DevTools)
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="stage">
@@ -320,12 +344,21 @@ onMounted(() => {
 
 <style scoped>
 .btab { display: flex; flex-direction: column; height: 100%; }
-.nav { height: 42px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
-.urlbar { flex: 1; display: flex; align-items: center; background: var(--surface-3); border: 1px solid var(--border2); border-radius: var(--radius-md); padding: 0 8px; height: 30px; transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out); }
-.urlbar:focus-within { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
-.urlbar .lock { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ok); margin-right: 8px; white-space: nowrap; }
-.urlbar input { border: 0; background: transparent; padding: 0; font-size: 12.5px; height: 100%; box-shadow: none; }
+.nav { height: 34px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: var(--surface-1); border-bottom: 1px solid var(--border); }
+.nav-left, .nav-right { display: flex; align-items: center; gap: 4px; flex: none; }
+.urlbar { flex: 1; max-width: 720px; margin: 0 auto; display: flex; align-items: center; background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0 8px; height: 24px; transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out); }
+.urlbar:focus-within { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand-soft); }
+.urlbar .lock { display: inline-flex; align-items: center; color: var(--ok); margin-right: 6px; }
+.urlbar input { border: 0; background: transparent; padding: 0; font-size: var(--fs-xs); height: 100%; box-shadow: none; }
 .urlbar input:focus-visible { outline: none; }
+.more-wrap { position: relative; }
+.more-menu {
+  position: absolute; right: 0; top: calc(100% + 6px); width: 196px; padding: 5px; z-index: 150;
+  background: var(--glass-bg); backdrop-filter: var(--glass-blur); box-shadow: var(--edge), var(--shadow-pop);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.mm-item { width: 100%; border: 0; background: transparent; padding: 6px 8px; border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--text-2); justify-content: flex-start; gap: 8px; }
+.mm-item:hover { background: var(--surface-3); color: var(--text-1); }
 .stage { flex: 1; min-height: 0; display: flex; }
 .wv-wrap { flex: 1; position: relative; background: var(--surface-1); }
 .load-bar { position: absolute; top: 0; left: 0; right: 0; height: 2px; z-index: 5; background: linear-gradient(90deg, transparent, var(--blue), var(--cyan), transparent); background-size: 200% 100%; animation: load-slide 1.1s linear infinite; }

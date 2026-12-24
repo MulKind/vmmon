@@ -241,6 +241,7 @@ label { display: block; color: var(--text-2); font-size: var(--fs-sm); margin-bo
   align-items: center;
   justify-content: center;
   z-index: 100;
+  -webkit-app-region: no-drag;
 }
 .modal {
   width: 560px;

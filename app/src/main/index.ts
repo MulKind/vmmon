@@ -259,8 +259,18 @@ function createWindow(startHidden = false): void {
     show: !startHidden,
     title: 'VMMon',
     icon,
-    backgroundColor: '#0c0c0e',
+    backgroundColor: '#08080a',
     autoHideMenuBar: true,
+    ...(process.platform === 'win32'
+      ? {
+          titleBarStyle: 'hidden' as const,
+          titleBarOverlay: {
+            color: '#08080a',
+            symbolColor: '#a1a1aa',
+            height: 40
+          }
+        }
+      : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: true,
@@ -366,6 +376,27 @@ app.on('web-contents-created', (_e, contents: WebContents) => {
         send('webview:new-window', { webContentsId: contents.id, url })
       }
       return { action: 'deny' }
+    })
+    // Forward whitelisted global app shortcuts even when keyboard focus is inside a <webview>
+    contents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown' || !input.control || input.alt || input.meta) return
+      const key = input.key.toLowerCase()
+      if (input.shift && key === 'p') {
+        event.preventDefault()
+        send('app:shortcut', { action: 'command-palette' })
+      } else if (input.shift && key === 'b') {
+        event.preventDefault()
+        send('app:shortcut', { action: 'toggle-sidebar' })
+      } else if (input.key === 'Tab') {
+        event.preventDefault()
+        send('app:shortcut', { action: input.shift ? 'tab-prev' : 'tab-next' })
+      } else if (!input.shift && /^[1-9]$/.test(input.key)) {
+        event.preventDefault()
+        send('app:shortcut', { action: 'goto-index', index: Number(input.key) - 1 })
+      } else if (!input.shift && key === 'w') {
+        event.preventDefault()
+        send('app:shortcut', { action: 'close-tab' })
+      }
     })
   }
 })

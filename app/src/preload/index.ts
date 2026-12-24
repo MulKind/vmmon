@@ -111,6 +111,8 @@ const api = {
   onCloudBillingDeleted: (cb: (accountId: string) => void) => on<[string]>('cloudBilling:deleted', cb),
   onBudgetAlerts: (cb: (alerts: BudgetAlertItem[]) => void) => on<[BudgetAlertItem[]]>('billing:alerts', cb),
   onNavBilling: (cb: () => void) => on<[]>('nav:billing', cb),
+  onShortcut: (cb: (p: { action: string; index?: number }) => void) =>
+    on<[{ action: string; index?: number }]>('app:shortcut', cb),
   onWebviewNewWindow: (cb: (p: { webContentsId: number; url: string }) => void) =>
     on<[{ webContentsId: number; url: string }]>('webview:new-window', cb)
 }

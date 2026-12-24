@@ -16,6 +16,11 @@ const hostEl = ref<HTMLDivElement>()
 const status = ref<'connecting' | 'connected' | 'closed' | 'error'>('connecting')
 const statusMsg = ref('正在连接…')
 const fontSize = ref(14)
+const showMore = ref(false)
+
+function closeMoreOnClick(): void {
+  if (showMore.value) showMore.value = false
+}
 
 watch(
   status,
@@ -240,6 +245,12 @@ onMounted(async () => {
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== 'keydown') return true
     const key = ev.key.toLowerCase()
+    // Let host app handle global shell shortcuts without leaking escape sequences to remote shell
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      if (ev.shiftKey && (key === 'p' || key === 'b')) return false
+      if (ev.key === 'Tab') return false
+      if (!ev.shiftKey && /^[1-9]$/.test(ev.key)) return false
+    }
     if (ev.ctrlKey && ev.shiftKey && key === 'c') {
       ev.preventDefault()
       void copySelection()
@@ -298,6 +309,7 @@ onMounted(async () => {
 
   ro = new ResizeObserver(() => scheduleFit())
   ro.observe(el)
+  window.addEventListener('click', closeMoreOnClick)
 
   await nextTick()
   await connect()
@@ -321,6 +333,7 @@ onBeforeUnmount(() => {
   if (resizeTimer) clearTimeout(resizeTimer)
   if (ackTimer) clearTimeout(ackTimer)
   ro?.disconnect()
+  window.removeEventListener('click', closeMoreOnClick)
   offData?.()
   offExit?.()
   if (termId.value) {
@@ -337,34 +350,45 @@ onBeforeUnmount(() => {
 <template>
   <div class="ttab">
     <div class="bar">
-      <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)"><Icon name="monitor" :size="14" /> VM</button>
-      <span class="badge" :class="status">
-        <i class="dot" :class="{ pulse: status === 'connected' }" />
-        {{ statusMsg }}
-      </span>
-      <span class="mono muted ellipsis target">
+      <button v-if="tab.vmId" class="ghost sm" title="返回该主机详情" @click="openVm(tab.vmId)">
+        <Icon name="monitor" :size="13" />
+        <span>{{ vm?.name || '主机' }}</span>
+      </button>
+      <span class="mono dim ellipsis target">
         <template v-if="tab.containerId">
-          docker exec · {{ tab.containerName || tab.containerId.slice(0, 12) }} @ {{ vm?.name }}
+          docker exec · {{ tab.containerName || tab.containerId.slice(0, 12) }}
         </template>
         <template v-else-if="vm">
           {{ vm.username }}@{{ vm.host }}:{{ vm.port }}
         </template>
       </span>
+      <span v-if="status !== 'connected'" class="t-status" :class="status">{{ statusMsg }}</span>
       <span class="grow" />
-      <span class="dim hint">选中 Ctrl+C 复制 · 右键复制/粘贴</span>
-      <div class="seg font-seg">
-        <button title="缩小字号" @click="adjustFont(-1)">A-</button>
-        <span class="dim mono font-px">{{ fontSize }}</span>
-        <button title="放大字号" @click="adjustFont(1)">A+</button>
-      </div>
-      <button class="ghost sm" title="清屏" @click="clearScreen">清空</button>
       <button
-        :class="status === 'closed' || status === 'error' ? 'primary sm' : 'sm'"
+        :class="status === 'closed' || status === 'error' ? 'primary sm' : 'ghost sm'"
         :disabled="status === 'connecting'"
         @click="connect"
       >
-        <Icon name="refresh" :size="13" :class="{ spin: status === 'connecting' }" /> 重新连接
+        <Icon name="refresh" :size="12" :class="{ spin: status === 'connecting' }" /> 重新连接
       </button>
+      <div class="more-wrap" @click.stop>
+        <button class="ghost icon sm" title="终端选项" aria-label="终端选项" @click="showMore = !showMore">
+          <Icon name="more" :size="14" />
+        </button>
+        <div v-if="showMore" class="more-menu card">
+          <div class="mm-row">
+            <span class="muted">字号</span>
+            <div class="seg font-seg">
+              <button title="缩小字号" @click="adjustFont(-1)">A-</button>
+              <span class="dim mono font-px">{{ fontSize }}</span>
+              <button title="放大字号" @click="adjustFont(1)">A+</button>
+            </div>
+          </div>
+          <button class="mm-item" @click="clearScreen(); showMore = false">清空屏幕</button>
+          <div class="mm-sep" />
+          <div class="mm-hint dim">选中 Ctrl+C 复制 · 右键复制/粘贴</div>
+        </div>
+      </div>
     </div>
 
     <div ref="hostEl" class="term-host" @contextmenu.prevent="handleContextMenu" />
@@ -393,20 +417,26 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .ttab { display: flex; flex-direction: column; height: 100%; background: var(--surface-0); }
-.bar { height: 42px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
-.target { font-size: var(--fs-sm); }
-.hint { font-size: 11.5px; }
+.bar { height: 34px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: var(--surface-0); border-bottom: 1px solid var(--border); }
+.target { font-size: var(--fs-xs); }
+.t-status { font-size: var(--fs-xs); }
+.t-status.connecting { color: var(--idle); }
+.t-status.closed { color: var(--warn); }
+.t-status.error { color: var(--danger); }
+.more-wrap { position: relative; }
+.more-menu {
+  position: absolute; right: 0; top: calc(100% + 6px); width: 210px; padding: 6px; z-index: 150;
+  background: var(--glass-bg); backdrop-filter: var(--glass-blur); box-shadow: var(--edge), var(--shadow-pop);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.mm-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px; font-size: var(--fs-sm); }
+.mm-item { width: 100%; border: 0; background: transparent; padding: 6px 8px; border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--text-2); justify-content: flex-start; }
+.mm-item:hover { background: var(--surface-3); color: var(--text-1); }
+.mm-sep { height: 1px; background: var(--border); margin: 2px 0; }
+.mm-hint { font-size: 11px; padding: 2px 6px; }
 .font-seg { align-items: center; }
 .font-seg button { padding: 2px 7px; font-size: var(--fs-sm); }
 .font-px { font-size: var(--fs-xs); padding: 0 4px; }
-.badge.connected { color: var(--ok); }
-.badge.connected .dot { background: var(--ok); }
-.badge.connecting { color: var(--idle); }
-.badge.connecting .dot { background: var(--idle); }
-.badge.closed { color: var(--warn); }
-.badge.closed .dot { background: var(--warn); }
-.badge.error { color: var(--danger); }
-.badge.error .dot { background: var(--danger); }
 .term-host { flex: 1; min-height: 0; padding: 8px 10px 6px; overflow: hidden; }
 .term-host :deep(.xterm) { height: 100%; }
 .paste-pre { margin: 0; max-height: 240px; overflow: auto; background: var(--surface-0); border: 1px solid var(--border2); border-radius: var(--radius-md); padding: 10px 12px; font-size: var(--fs-sm); line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: var(--text-1); }
