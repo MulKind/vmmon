@@ -1,4 +1,6 @@
+import http from 'http'
 import https from 'https'
+import type net from 'net'
 import tls from 'tls'
 import { createHash, createSign } from 'crypto'
 import { EventEmitter } from 'events'
@@ -45,22 +47,28 @@ function rawHttpsRequest(
 ): Promise<HttpResponse> {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr)
-    const port = Number(u.port) || 443
+    // Plain HTTP is only reachable via user-defined custom billing APIs; built-in providers always use https URLs
+    const isPlainHttp = u.protocol === 'http:'
+    const port = Number(u.port) || (isPlainHttp ? 80 : 443)
     const timeoutMs = opts.timeoutMs ?? 25000
 
-    const agent = new https.Agent({ keepAlive: false })
+    const agent = isPlainHttp ? new http.Agent({ keepAlive: false }) : new https.Agent({ keepAlive: false })
     ;(agent as unknown as { createConnection: unknown }).createConnection = (
       _options: unknown,
-      cb: (err: Error | null, sock?: tls.TLSSocket) => void
+      cb: (err: Error | null, sock?: net.Socket) => void
     ): void => {
       let settled = false
-      const finish = (err: Error | null, sock?: tls.TLSSocket): void => {
+      const finish = (err: Error | null, sock?: net.Socket): void => {
         if (settled) return
         settled = true
         cb(err, sock)
       }
       proxySocket(proxy, u.hostname, port, timeoutMs)
         .then((rawSock) => {
+          if (isPlainHttp) {
+            finish(null, rawSock)
+            return
+          }
           const tlsSock = tls.connect({
             socket: rawSock,
             servername: u.hostname
@@ -84,7 +92,8 @@ function rawHttpsRequest(
     }
 
     const bodyBuf = opts.body ? Buffer.from(opts.body, 'utf8') : undefined
-    const req = https.request(
+    const request = (isPlainHttp ? http.request : https.request) as typeof http.request
+    const req = request(
       {
         protocol: u.protocol,
         hostname: u.hostname,
@@ -106,7 +115,7 @@ function rawHttpsRequest(
         res.on('data', (c: Buffer) => {
           totalBytes += c.length
           if (totalBytes > MAX_HTTPS_RESPONSE_BYTES) {
-            req.destroy(new Error('GCP API 响应体超出 32MB 安全上限'))
+            req.destroy(new Error('API 响应体超出 32MB 安全上限'))
             return
           }
           chunks.push(c)

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'crypto'
 import type {
   CloudBillingAccount,
   CreditGrant,
+  CustomAuthType,
+  CustomBillingFieldMap,
   GcpBillingConfig,
   Metrics,
   Service,
@@ -364,6 +366,155 @@ export function summarizeCreditGrants(
   return { totalCreditGranted, totalCreditUsed, totalCreditRemaining }
 }
 
+// ---------- Custom Cloud Provider (generic JSON API / manual bookkeeping) ----------
+
+const FORBIDDEN_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function parseJsonPath(path?: string): string[] | null {
+  const trimmed = (path || '').trim()
+  if (!trimmed) return null
+  const keys = trimmed.split('.')
+  return keys.some((k) => !k || FORBIDDEN_PATH_KEYS.has(k)) ? null : keys
+}
+
+/** Read a dot path such as `a.b.0.c`. Only own properties are visited; invalid or missing paths give undefined. */
+export function readJsonPath(obj: unknown, path?: string): unknown {
+  const keys = parseJsonPath(path)
+  if (!keys) return undefined
+  let cur: unknown = obj
+  for (const key of keys) {
+    if (cur === null || typeof cur !== 'object') return undefined
+    if (Array.isArray(cur) && !/^\d+$/.test(key)) return undefined
+    if (!Object.prototype.hasOwnProperty.call(cur, key)) return undefined
+    cur = (cur as Record<string, unknown>)[key]
+  }
+  return cur
+}
+
+/** Parse an API amount: a number, or a string like "1234.5", "1,234.50" or "$12.30". Returns null if not an amount. */
+export function parseMoneyValue(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v !== 'string') return null
+  const s = v.trim().replace(/^(-?)\s*[$¥￥€£]\s*/, '$1')
+  if (!/^[+-]?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?(e[+-]?\d+)?$/i.test(s)) return null
+  const n = Number(s.replace(/,/g, ''))
+  return Number.isFinite(n) ? n : null
+}
+
+export function validateCustomHttpUrl(url: string, label: string): string {
+  const raw = url.trim()
+  if (!isSafeHttpUrl(raw)) throw new Error(`${label} 不合法（仅允许 http:// 或 https:// 地址）`)
+  const u = new URL(raw)
+  if (u.username || u.password) throw new Error(`${label} 不能内嵌用户名或密码，请改用鉴权密钥字段`)
+  return raw
+}
+
+const CUSTOM_FIELD_LABELS: Record<keyof CustomBillingFieldMap, string> = {
+  monthGrossPath: '本月消费路径',
+  monthNetPath: '本月净支出路径',
+  cashBalancePath: '现金余额路径',
+  creditRemainingPath: '赠金余额路径',
+  currencyPath: '币种路径'
+}
+
+const CUSTOM_AUTH_TYPES: CustomAuthType[] = ['none', 'bearer', 'header', 'basic']
+const RESERVED_AUTH_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'content-type'])
+
+function optionalAmount(v: unknown, label: string, allowNegative = false): number | undefined {
+  if (v === undefined || v === null || v === '') return undefined
+  const n = Number(v)
+  if (!Number.isFinite(n) || (!allowNegative && n < 0)) throw new Error(`${label} 必须是有效的${allowNegative ? '' : '非负'}数字`)
+  return n
+}
+
+/** Trim, default and validate all custom provider fields. Throws a user-facing error on invalid input. */
+export function normalizeCustomProvider(acc: CloudBillingAccount): CloudBillingAccount {
+  const out: CloudBillingAccount = { ...acc }
+  out.customProviderName = acc.customProviderName?.trim() || undefined
+  out.customProviderColor = acc.customProviderColor?.trim() || undefined
+  if (out.customProviderColor && !isHexColor(out.customProviderColor)) {
+    throw new Error('自定义厂商颜色格式不合法（请使用 #RRGGBB 形式）')
+  }
+  out.customConsoleUrl = acc.customConsoleUrl?.trim()
+    ? validateCustomHttpUrl(acc.customConsoleUrl, '控制台 URL')
+    : undefined
+  out.customFetchMode = acc.customFetchMode === 'api' ? 'api' : 'manual'
+
+  out.customApiUrl = acc.customApiUrl?.trim() ? validateCustomHttpUrl(acc.customApiUrl, 'API URL') : undefined
+  out.customApiMethod = acc.customApiMethod === 'POST' ? 'POST' : 'GET'
+  out.customApiBody = acc.customApiBody?.trim() || undefined
+  out.customAuthType = acc.customAuthType ?? 'none'
+  if (!CUSTOM_AUTH_TYPES.includes(out.customAuthType)) throw new Error('不支持的自定义 API 鉴权方式')
+  out.customAuthHeaderName = acc.customAuthHeaderName?.trim() || undefined
+  if (
+    out.customAuthHeaderName &&
+    (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(out.customAuthHeaderName) ||
+      RESERVED_AUTH_HEADERS.has(out.customAuthHeaderName.toLowerCase()))
+  ) {
+    throw new Error(`鉴权 Header 名称不合法: "${out.customAuthHeaderName}"`)
+  }
+  out.customApiSecret = acc.customApiSecret?.trim() || undefined
+
+  const scale = optionalAmount(acc.customValueScale, '金额缩放系数')
+  if (scale === 0) throw new Error('金额缩放系数必须大于 0')
+  out.customValueScale = scale ?? 1
+
+  const map: CustomBillingFieldMap = {}
+  for (const k of Object.keys(CUSTOM_FIELD_LABELS) as (keyof CustomBillingFieldMap)[]) {
+    const path = acc.customFieldMap?.[k]?.trim()
+    if (!path) continue
+    if (!parseJsonPath(path)) throw new Error(`${CUSTOM_FIELD_LABELS[k]} 格式不合法: "${path}"（示例: data.items.0.amount）`)
+    map[k] = path
+  }
+  out.customFieldMap = map
+
+  out.customManualGross = optionalAmount(acc.customManualGross, '手动记账消费金额')
+  out.customManualNet = optionalAmount(acc.customManualNet, '手动记账净支出')
+  out.customManualCashBalance = optionalAmount(acc.customManualCashBalance, '手动记账现金余额', true)
+  out.customManualNote = acc.customManualNote?.trim() || undefined
+  return out
+}
+
+/** Check that a normalized account has everything the generic JSON API fetch needs. */
+export function assertCustomApiReady(acc: CloudBillingAccount): void {
+  if (!acc.customApiUrl) throw new Error('请填写自定义厂商的 API URL')
+  if (acc.customAuthType !== 'none' && !acc.customApiSecret) {
+    throw new Error('请填写自定义 API 的鉴权密钥（更换 API 域名、协议或端口后，出于安全考虑需重新填写）')
+  }
+  const m = acc.customFieldMap || {}
+  if (!m.monthGrossPath && !m.monthNetPath && !m.cashBalancePath && !m.creditRemainingPath) {
+    throw new Error('请至少配置一个金额字段的 JSON 点路径（本月消费、净支出、现金余额或赠金余额）')
+  }
+  if (acc.customApiMethod === 'POST' && acc.customApiBody) {
+    try {
+      JSON.parse(acc.customApiBody)
+    } catch {
+      throw new Error('自定义 API 请求体不是合法的 JSON')
+    }
+  }
+}
+
+export function buildCustomAuthHeaders(acc: CloudBillingAccount): Record<string, string> {
+  const secret = acc.customApiSecret || ''
+  switch (acc.customAuthType) {
+    case 'bearer':
+      return { Authorization: `Bearer ${secret}` }
+    case 'header':
+      return { [acc.customAuthHeaderName || 'X-API-Key']: secret }
+    case 'basic': {
+      // A secret without ':' is treated as a username with an empty password (common for API keys)
+      const pair = secret.includes(':') ? secret : `${secret}:`
+      return { Authorization: `Basic ${Buffer.from(pair, 'utf8').toString('base64')}` }
+    }
+    default:
+      return {}
+  }
+}
+
+function isHexColor(v: unknown): boolean {
+  return typeof v === 'string' && /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v.trim())
+}
+
 // ---------- Interactive SSH Terminal Helpers ----------
 
 export const MAX_TERMINALS_PER_VM = 6
@@ -537,7 +688,8 @@ const EXPORT_CLOUD_SECRET_KEYS = [
   'azureClientSecret',
   'aliyunAccessKeySecret',
   'tencentSecretKey',
-  'huaweiSecretKey'
+  'huaweiSecretKey',
+  'customApiSecret'
 ] as const
 
 export function buildRedactedExportBundle(
@@ -564,6 +716,7 @@ export function buildRedactedExportBundle(
     delete clean.hasAliyunSecret
     delete clean.hasTencentSecret
     delete clean.hasHuaweiSecret
+    delete clean.hasCustomSecret
     return clean
   })
   return {
@@ -575,6 +728,39 @@ export function buildRedactedExportBundle(
     vms: safeVms,
     cloudBillingAccounts: safeAccounts
   }
+}
+
+const CUSTOM_STRING_KEYS = [
+  'customProviderName',
+  'customProviderColor',
+  'customConsoleUrl',
+  'customApiUrl',
+  'customApiBody',
+  'customAuthHeaderName',
+  'customManualNote'
+] as const
+
+/** Drop malformed or unsafe custom provider fields from an imported account (mutates), keeping the account itself. */
+function sanitizeImportedCustomFields(acc: CloudBillingAccount): void {
+  for (const k of CUSTOM_STRING_KEYS) {
+    if (typeof acc[k] !== 'string') delete acc[k]
+  }
+  for (const k of ['customConsoleUrl', 'customApiUrl'] as const) {
+    const url = acc[k]
+    if (!url) continue
+    try {
+      acc[k] = validateCustomHttpUrl(url, k)
+    } catch {
+      delete acc[k]
+    }
+  }
+  if (!isHexColor(acc.customProviderColor)) delete acc.customProviderColor
+  const map: unknown = acc.customFieldMap
+  if (!map || typeof map !== 'object' || Object.values(map).some((v) => typeof v !== 'string')) {
+    delete acc.customFieldMap
+  }
+  delete acc.hasCustomSecret
+  delete acc.clearCustomSecret
 }
 
 export function parseImportBundle(rawJson: string): {
@@ -611,7 +797,7 @@ export function parseImportBundle(rawJson: string): {
     }
   }
   const cloudBillingAccounts: CloudBillingAccount[] = []
-  const validProviders = new Set(['gcp', 'aws', 'azure', 'aliyun', 'tencent', 'huawei'])
+  const validProviders = new Set(['gcp', 'aws', 'azure', 'aliyun', 'tencent', 'huawei', 'custom'])
   if (Array.isArray(obj.cloudBillingAccounts)) {
     for (const item of obj.cloudBillingAccounts) {
       if (!item || typeof item !== 'object') continue
@@ -622,6 +808,7 @@ export function parseImportBundle(rawJson: string): {
         creditGrants: Array.isArray(a.creditGrants) ? (a.creditGrants as CreditGrant[]) : []
       }
       for (const k of EXPORT_CLOUD_SECRET_KEYS) delete clean[k]
+      sanitizeImportedCustomFields(clean)
       cloudBillingAccounts.push(clean)
     }
   }

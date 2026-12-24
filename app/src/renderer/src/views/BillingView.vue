@@ -15,13 +15,34 @@ import Icon from '../components/Icon.vue'
 
 echarts.use([BarChart, LineChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, CanvasRenderer])
 
-const PROVIDER_META: Record<CloudProvider, { name: string; short: string; color: string; consoleUrl: string }> = {
+interface ProviderMeta {
+  name: string
+  short: string
+  color: string
+  /** Empty when there is no console to open */
+  consoleUrl: string
+}
+
+const PROVIDER_META: Record<CloudProvider, ProviderMeta> = {
   gcp: { name: 'Google Cloud', short: 'GCP', color: '#4285F4', consoleUrl: 'https://console.cloud.google.com/billing' },
   aws: { name: 'AWS', short: 'AWS', color: '#FF9900', consoleUrl: 'https://us-east-1.console.aws.amazon.com/costmanagement/home' },
   azure: { name: 'Azure', short: 'Azure', color: '#0078D4', consoleUrl: 'https://portal.azure.com/#view/Microsoft_Azure_CostManagement/Menu/~/costanalysis' },
   aliyun: { name: '阿里云', short: '阿里云', color: '#FF6A00', consoleUrl: 'https://billing-cost.console.aliyun.com/home' },
   tencent: { name: '腾讯云', short: '腾讯云', color: '#00A4FF', consoleUrl: 'https://console.cloud.tencent.com/expense/rmc/accountinfo' },
-  huawei: { name: '华为云', short: '华为云', color: '#CF0A2C', consoleUrl: 'https://account.huaweicloud.com/usercenter/#/userindex/allview' }
+  huawei: { name: '华为云', short: '华为云', color: '#CF0A2C', consoleUrl: 'https://account.huaweicloud.com/usercenter/#/userindex/allview' },
+  custom: { name: '自定义云厂商', short: '自定义', color: '#8B93A1', consoleUrl: '' }
+}
+
+/** Custom providers carry their own vendor name, color and console URL on the account. */
+function metaOf(acc: CloudBillingAccount): ProviderMeta {
+  const base = PROVIDER_META[acc.provider]
+  if (acc.provider !== 'custom') return base
+  return {
+    name: acc.customProviderName || base.name,
+    short: acc.customProviderName || base.short,
+    color: acc.customProviderColor || base.color,
+    consoleUrl: acc.customConsoleUrl || ''
+  }
 }
 
 const CURRENCY_SYM: Record<string, string> = {
@@ -141,7 +162,8 @@ function openProviderConsole(acc: CloudBillingAccount, creditsOnly = false): voi
     void window.api.openExternal('https://account-intl.huaweicloud.com/usercenter/#/userindex/allview')
     return
   }
-  void window.api.openExternal(PROVIDER_META[acc.provider].consoleUrl)
+  const { consoleUrl } = metaOf(acc)
+  if (consoleUrl) void window.api.openExternal(consoleUrl)
 }
 
 async function refreshAll(): Promise<void> {
@@ -403,7 +425,7 @@ onBeforeUnmount(() => {
       <div class="big"><Icon name="credit-card" :size="40" style="color: var(--text-3)" /></div>
       <h2>统一管理多云账单、赠金余额与月度预算</h2>
       <p class="muted">
-        支持 GCP (BigQuery)、AWS (Cost Explorer)、Azure (Cost Management)、阿里云 (BSSOpenApi)、腾讯云 (Billing v3) 与华为云 (BSS v2)，均使用只读 API 与系统级加密存储。
+        支持 GCP (BigQuery)、AWS (Cost Explorer)、Azure (Cost Management)、阿里云 (BSSOpenApi)、腾讯云 (Billing v3) 与华为云 (BSS v2)，均使用只读 API 与系统级加密存储；其他厂商可通过「自定义云厂商」接入 JSON API 或手动记账。
       </p>
       <div class="row" style="justify-content: center; flex-wrap: wrap; gap: 10px">
         <button class="primary" @click="openAddDialog"><Icon name="plus" :size="14" /> 添加第一个云账户</button>
@@ -444,10 +466,12 @@ onBeforeUnmount(() => {
               :key="acc.id"
               class="sw-btn"
               :class="{ on: acc.id === selectedAccount.id }"
+              :title="metaOf(acc).name"
               @click="activeView = acc.id"
             >
-              <span class="pdot" :style="{ background: PROVIDER_META[acc.provider].color }" />
+              <span class="pdot" :style="{ background: metaOf(acc).color }" />
               <span>{{ acc.name }}</span>
+              <span v-if="acc.provider === 'custom' && metaOf(acc).short !== acc.name" class="dim">{{ metaOf(acc).short }}</span>
             </button>
           </div>
           <span class="grow" />
@@ -455,7 +479,7 @@ onBeforeUnmount(() => {
             <button v-if="selectedAccount.provider === 'gcp'" class="sm" @click="openProviderConsole(selectedAccount, true)">
               <Icon name="gift" :size="12" /> 查赠金页
             </button>
-            <button class="sm" @click="openProviderConsole(selectedAccount)">
+            <button v-if="metaOf(selectedAccount).consoleUrl" class="sm" @click="openProviderConsole(selectedAccount)">
               <Icon name="external-link" :size="12" /> 官方控制台
             </button>
             <button class="sm" :disabled="refreshing" @click="refreshOne(selectedAccount)">

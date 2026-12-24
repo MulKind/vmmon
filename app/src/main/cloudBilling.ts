@@ -9,6 +9,11 @@ import {
 } from './gcpBilling'
 import {
   allocateCreditsWaterfall,
+  assertCustomApiReady,
+  buildCustomAuthHeaders,
+  normalizeCustomProvider,
+  parseMoneyValue,
+  readJsonPath,
   summarizeCreditGrants,
   validateBqIdentifier,
   validateBqProjectId
@@ -1035,6 +1040,177 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
   })
 }
 
+// ---------- 7. Custom Provider (generic JSON API / manual bookkeeping) ----------
+
+interface CustomFigures {
+  gross: number
+  net: number
+  cashBalance: number | null
+  /** Credit balance reported by the API; null = fall back to manually configured creditGrants */
+  creditRemaining: number | null
+  currency: string
+  dailyBurn: number
+  warnings: string[]
+}
+
+function customVendorName(acc: CloudBillingAccount): string {
+  return acc.customProviderName?.trim() || acc.name
+}
+
+function readManualFigures(acc: CloudBillingAccount, now: Date): CustomFigures {
+  const gross = acc.customManualGross ?? acc.customManualNet ?? 0
+  const net = acc.customManualNet ?? gross
+  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate()
+  const warnings = ['手动记账模式：金额来自本地填写的固定月费/账单，不会自动与厂商同步。']
+  if (acc.customManualNote) warnings.push(`备注：${acc.customManualNote}`)
+  return {
+    gross,
+    net,
+    cashBalance: acc.customManualCashBalance ?? null,
+    creditRemaining: null,
+    currency: (acc.currency || 'USD').toUpperCase(),
+    // The manual figure covers the whole month, so spread it over every day of the month
+    dailyBurn: gross / daysInMonth,
+    warnings
+  }
+}
+
+async function fetchCustomApiFigures(acc: CloudBillingAccount, now: Date): Promise<CustomFigures> {
+  assertCustomApiReady(acc)
+  const url = acc.customApiUrl!
+  const vendor = customVendorName(acc)
+  const warnings: string[] = []
+  if (acc.customAuthType !== 'none' && new URL(url).protocol === 'http:') {
+    warnings.push('当前 API 使用明文 HTTP，鉴权密钥会以未加密方式传输，建议改用 HTTPS 地址。')
+  }
+
+  const body = acc.customApiMethod === 'POST' ? acc.customApiBody : undefined
+  const res = await httpsWithFallback(url, {
+    method: acc.customApiMethod,
+    headers: {
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...buildCustomAuthHeaders(acc)
+    },
+    body,
+    timeoutMs: 20000
+  })
+  // Redirects are never followed, so the secret cannot be forwarded to another host
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`${vendor} API 请求失败 (${res.status}): ${res.text.slice(0, 220) || '无响应内容'}`)
+  }
+  if (res.json === null || typeof res.json !== 'object') {
+    throw new Error(`${vendor} API 返回的内容不是 JSON 对象或数组`)
+  }
+
+  const map = acc.customFieldMap || {}
+  const scale = acc.customValueScale ?? 1
+  const readAmount = (path: string | undefined, label: string): number | null => {
+    if (!path) return null
+    const v = parseMoneyValue(readJsonPath(res.json, path))
+    if (v === null) {
+      warnings.push(`未能从路径 "${path}" 读取到有效的${label}，请检查点路径映射。`)
+      return null
+    }
+    return v * scale
+  }
+  const rawGross = readAmount(map.monthGrossPath, '本月消费')
+  const rawNet = readAmount(map.monthNetPath, '本月净支出')
+  const cashBalance = readAmount(map.cashBalancePath, '现金余额')
+  const creditRemaining = readAmount(map.creditRemainingPath, '赠金余额')
+  if (rawGross === null && rawNet === null && cashBalance === null && creditRemaining === null) {
+    throw new Error(`${vendor} API 响应中未找到任何已映射的金额字段，请检查点路径映射`)
+  }
+  if (!map.monthGrossPath && !map.monthNetPath) {
+    warnings.push('未映射本月消费字段，本月消费显示为 0，预算进度不可用作参考。')
+  }
+
+  let currency = (acc.currency || 'USD').toUpperCase()
+  if (map.currencyPath) {
+    const c = readJsonPath(res.json, map.currencyPath)
+    if (typeof c === 'string' && /^[A-Za-z]{3}$/.test(c.trim())) currency = c.trim().toUpperCase()
+    else warnings.push(`未能从路径 "${map.currencyPath}" 读取到三位币种代码，已使用账户币种 ${currency}。`)
+  }
+
+  const gross = Math.max(0, rawGross ?? rawNet ?? 0)
+  return {
+    gross,
+    net: rawNet ?? gross,
+    cashBalance,
+    creditRemaining: creditRemaining === null ? null : Math.max(0, creditRemaining),
+    currency,
+    dailyBurn: gross / Math.max(1, now.getDate()),
+    warnings
+  }
+}
+
+async function fetchCustomBilling(rawAcc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  // Imported accounts bypass saveAccount(), so normalize and validate here as well
+  const acc = normalizeCustomProvider(rawAcc)
+  const now = new Date()
+  const vendor = customVendorName(acc)
+  const isApi = acc.customFetchMode === 'api'
+  const fig = isApi ? await fetchCustomApiFigures(acc, now) : readManualFigures(acc, now)
+  const warnings = [...fig.warnings]
+
+  const monthGross = Number(fig.gross.toFixed(2))
+  const monthNet = Number(fig.net.toFixed(2))
+  const monthPromo = Number(Math.max(0, monthGross - monthNet).toFixed(2))
+
+  let cred = computeManualGrants(acc, monthPromo)
+  if (fig.creditRemaining !== null) {
+    // The API balance is authoritative; adding manual grants on top would double count
+    if (acc.creditGrants?.length) warnings.push('赠金余额以 API 返回值为准，手动配置的赠金未计入。')
+    const remaining = Number(fig.creditRemaining.toFixed(2))
+    cred = {
+      grantsBreakdown:
+        remaining > 0
+          ? [{ id: 'custom-credit', name: `${vendor} 赠金余额`, total: remaining, used: 0, remaining, expired: false }]
+          : [],
+      totalCreditGranted: remaining,
+      totalCreditUsed: 0,
+      totalCreditRemaining: remaining,
+      earliestExpiry: null
+    }
+  }
+
+  const availablePool = cred.totalCreditRemaining + Math.max(0, fig.cashBalance ?? 0)
+  const estimatedRunwayDays =
+    fig.dailyBurn > 0.005 && availablePool > 0 ? Math.floor(availablePool / fig.dailyBurn) : null
+
+  return finalizeSummary(acc, {
+    fetchedAt: Date.now(),
+    mode: 'bigquery',
+    currency: fig.currency,
+    invoiceMonth: currentYearMonth(now),
+    account: {
+      name: `custom/${acc.name}`,
+      displayName: `${vendor} (${isApi ? '自定义 API' : '手动记账'})`,
+      open: true,
+      billingAccountId: isApi ? new URL(acc.customApiUrl!).host : 'MANUAL'
+    },
+    accounts: [],
+    cashBalance: fig.cashBalance === null ? null : Number(fig.cashBalance.toFixed(2)),
+    monthGrossCost: monthGross,
+    monthPromoDeduction: monthPromo,
+    monthOtherDiscounts: 0,
+    monthNetCost: monthNet,
+    prevMonthGrossCost: 0,
+    prevMonthNetCost: 0,
+    ...cred,
+    dailyBurnRate7d: fig.dailyBurn,
+    estimatedRunwayDays,
+    discoveredCredits:
+      monthPromo > 0
+        ? [{ name: `${vendor} 抵扣/优惠`, type: 'PROMOTION', allTimeApplied: monthPromo, monthApplied: monthPromo }]
+        : [],
+    dailyTrend: [],
+    byService: monthGross > 0 ? [{ service: vendor, gross: monthGross, credits: monthPromo, net: monthNet }] : [],
+    byProject: [],
+    topSkus: [],
+    warnings
+  })
+}
+
 // ---------- Multi-Cloud Demo Summary Generator ----------
 
 export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSummary {
@@ -1045,7 +1221,11 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
 
   const now = new Date()
   const ym = currentYearMonth(now)
-  const isCny = acc.provider === 'aliyun' || acc.provider === 'tencent' || (acc.provider === 'huawei' && acc.huaweiSite !== 'intl')
+  const isCny =
+    acc.provider === 'aliyun' ||
+    acc.provider === 'tencent' ||
+    (acc.provider === 'huawei' && acc.huaweiSite !== 'intl') ||
+    (acc.provider === 'custom' && acc.currency?.toUpperCase() === 'CNY')
   const currency = (acc.currency || (isCny ? 'CNY' : 'USD')).toUpperCase()
   const scale = isCny ? 7.2 : 1
 
@@ -1084,6 +1264,13 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
       grantName: '华为云优惠券与代金券',
       grantTotal: 250,
       cash: 210.0
+    },
+    custom: {
+      title: `${customVendorName(acc)} 演示账户`,
+      services: [['云服务器 VPS', 0.62], ['流量/带宽', 0.2], ['快照与备份', 0.12], ['附加 IP', 0.06]],
+      grantName: `${customVendorName(acc)} 新用户赠金`,
+      grantTotal: 100,
+      cash: 50
     }
   }
 
@@ -1199,6 +1386,10 @@ export class CloudBillingManager extends EventEmitter {
     if (acc.provider === 'aliyun') return Boolean(acc.aliyunAccessKeyId && acc.aliyunAccessKeySecret)
     if (acc.provider === 'tencent') return Boolean(acc.tencentSecretId && acc.tencentSecretKey)
     if (acc.provider === 'huawei') return Boolean(acc.huaweiAccessKey && acc.huaweiSecretKey)
+    if (acc.provider === 'custom') {
+      if (acc.customFetchMode !== 'api') return true
+      return Boolean(acc.customApiUrl && ((acc.customAuthType ?? 'none') === 'none' || acc.customApiSecret))
+    }
     return false
   }
 
@@ -1240,8 +1431,13 @@ export class CloudBillingManager extends EventEmitter {
   async saveAccount(incoming: CloudBillingAccount): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> {
     const id = incoming.id || randomUUID()
     const existing = store.getCloudBillingAccount(id)
-    const candidate = mergeCloudBillingSecrets({ ...incoming, id }, existing)
-    candidate.name = (candidate.name || `${candidate.provider.toUpperCase()} 账户`).trim()
+    const merged = mergeCloudBillingSecrets({ ...incoming, id }, existing)
+    const candidate = merged.provider === 'custom' ? normalizeCustomProvider(merged) : merged
+    const defaultName =
+      candidate.provider === 'custom'
+        ? candidate.customProviderName || '自定义云账户'
+        : `${candidate.provider.toUpperCase()} 账户`
+    candidate.name = (candidate.name || defaultName).trim()
     const defaultCny =
       candidate.provider === 'aliyun' ||
       candidate.provider === 'tencent' ||
@@ -1266,6 +1462,8 @@ export class CloudBillingManager extends EventEmitter {
         if (candidate.gcpTableId?.trim()) {
           candidate.gcpTableId = validateBqIdentifier(candidate.gcpTableId, 'BigQuery 表名')
         }
+      } else if (candidate.provider === 'custom') {
+        if (candidate.customFetchMode === 'api') assertCustomApiReady(candidate)
       } else if (!this.hasCredentials(candidate)) {
         throw new Error('请完整填写该云厂商的只读 API 访问密钥')
       }
@@ -1334,6 +1532,7 @@ export class CloudBillingManager extends EventEmitter {
       else if (acc.provider === 'aliyun') summary = await fetchAliyunAccountSummary(acc)
       else if (acc.provider === 'tencent') summary = await fetchTencentAccountSummary(acc)
       else if (acc.provider === 'huawei') summary = await fetchHuaweiAccountSummary(acc)
+      else if (acc.provider === 'custom') summary = await fetchCustomBilling(acc)
       else throw new Error(`不支持的云厂商: ${acc.provider}`)
     } else {
       throw new Error('该云账户尚未配置数据源')

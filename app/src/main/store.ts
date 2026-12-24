@@ -236,7 +236,7 @@ class Store {
           this.configWarnings.push(msg)
         }
         if (failedBillingSecret) {
-          const msg = '已保存的 GCP 服务账号密钥无法被当前系统密钥链解密，请在账单设置中重新导入 JSON 密钥。'
+          const msg = '已保存的云账单密钥无法被当前系统密钥链解密，请在账单设置中为对应账户重新填写或导入密钥。'
           console.warn('[store]', msg)
           this.configWarnings.push(msg)
         }

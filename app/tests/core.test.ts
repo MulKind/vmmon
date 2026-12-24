@@ -21,6 +21,7 @@ import {
   mergeBillingSecrets,
   mergeVmSecrets,
   parseImportBundle,
+  readJsonPath,
   redactBilling,
   redactVm,
   sanitizeVmHost,
@@ -654,5 +655,160 @@ describe('Settings Center: VM/Service anomaly alerts & redacted config export/im
     assert.equal(imported.settings?.historyPoints, 900)
 
     assert.throws(() => parseImportBundle('{"schema":"bad-v0"}'), /不支持的配置导出格式/)
+  })
+})
+
+describe('Custom cloud provider: JSON path mapping, secret handling & config import', () => {
+  const customAccount = (overrides: Partial<CloudBillingAccount> = {}): CloudBillingAccount => ({
+    id: 'custom-1',
+    name: 'Vultr Prod',
+    provider: 'custom',
+    mode: 'api',
+    currency: 'USD',
+    autoRefreshMinutes: 60,
+    creditGrants: [],
+    customProviderName: 'Vultr',
+    customProviderColor: '#007BFC',
+    customConsoleUrl: 'https://my.vultr.com/billing/',
+    customFetchMode: 'api',
+    customApiUrl: 'https://api.example.com/v1/billing',
+    customApiMethod: 'GET',
+    customAuthType: 'bearer',
+    customApiSecret: 'SUPER-SECRET-CUSTOM-KEY',
+    customFieldMap: { monthGrossPath: 'data.items.0.amount', currencyPath: 'data.currency' },
+    ...overrides
+  })
+
+  it('reads nested objects and array indexes by dot path and returns undefined for missing paths', () => {
+    const res = { data: { currency: 'USD', zero: 0, empty: null, items: [{ amount: 12.5 }, { amount: '3.20' }] } }
+    assert.equal(readJsonPath(res, 'data.currency'), 'USD')
+    assert.equal(readJsonPath(res, 'data.items.0.amount'), 12.5)
+    assert.equal(readJsonPath(res, ' data.items.1.amount '), '3.20')
+    assert.equal(readJsonPath([{ a: 1 }], '0.a'), 1)
+    assert.equal(readJsonPath(res, 'data.zero'), 0)
+    assert.equal(readJsonPath(res, 'data.empty'), null)
+
+    for (const path of [undefined, '', '   ', 'data..currency', 'data.missing', 'data.items.9.amount', 'data.empty.x', 'data.currency.x']) {
+      assert.equal(readJsonPath(res, path), undefined, `path: ${String(path)}`)
+    }
+    assert.equal(readJsonPath(null, 'data'), undefined)
+    // Inherited members and array properties are not data
+    assert.equal(readJsonPath(res, 'toString'), undefined)
+    assert.equal(readJsonPath(res, 'data.items.length'), undefined)
+  })
+
+  it('blocks prototype-related keys even when the response defines them as own properties', () => {
+    const hostile: unknown = JSON.parse(
+      '{"__proto__":{"v":1},"constructor":{"v":2},"prototype":{"v":3},"data":{"__proto__":{"v":4},"constructor":{"prototype":{"v":5}}}}'
+    )
+    for (const path of ['__proto__', '__proto__.v', 'constructor.v', 'prototype.v', 'data.__proto__.v', 'data.constructor.prototype.v']) {
+      assert.equal(readJsonPath(hostile, path), undefined, `path: ${path}`)
+    }
+  })
+
+  it('redacts customApiSecret and keeps it on edits that stay on the same origin', () => {
+    const stored = customAccount()
+    const dto = redactCloudBillingAccount(stored)
+    assert.equal(dto.customApiSecret, undefined)
+    assert.equal(dto.hasCustomSecret, true)
+    assert.equal(redactCloudBillingAccount(customAccount({ customApiSecret: undefined })).hasCustomSecret, false)
+
+    const merged = mergeCloudBillingSecrets({ ...dto, customApiUrl: 'https://api.example.com/v2/usage?scope=all' }, stored)
+    assert.equal(merged.customApiSecret, 'SUPER-SECRET-CUSTOM-KEY')
+    assert.equal('hasCustomSecret' in merged, false)
+    assert.equal('clearCustomSecret' in merged, false)
+
+    const replaced = mergeCloudBillingSecrets({ ...dto, customApiSecret: 'NEW-KEY' }, stored)
+    assert.equal(replaced.customApiSecret, 'NEW-KEY')
+  })
+
+  it('never carries the stored secret to a different origin and honours clearCustomSecret', () => {
+    const stored = customAccount()
+    const dto = redactCloudBillingAccount(stored)
+    const changedOrigins = [
+      'http://api.example.com/v1/billing',
+      'https://evil.example.net/v1/billing',
+      'https://api.example.com.evil.net/v1/billing',
+      'https://api.example.com:8443/v1/billing',
+      'not a url'
+    ]
+    for (const customApiUrl of changedOrigins) {
+      const merged = mergeCloudBillingSecrets({ ...dto, customApiUrl }, stored)
+      assert.equal(merged.customApiSecret, undefined, `url: ${customApiUrl}`)
+    }
+
+    // Blanking the URL first must not become a way around the origin check
+    const blanked = mergeCloudBillingSecrets({ ...dto, customApiUrl: '' }, stored)
+    const redirected = mergeCloudBillingSecrets({ ...dto, customApiUrl: 'https://evil.example.net/' }, blanked)
+    assert.equal(redirected.customApiSecret, undefined)
+
+    // A newly typed secret is accepted together with the new origin
+    const moved = mergeCloudBillingSecrets(
+      { ...dto, customApiUrl: 'https://api.other.com/', customApiSecret: 'NEW-KEY' },
+      stored
+    )
+    assert.equal(moved.customApiSecret, 'NEW-KEY')
+
+    const cleared = mergeCloudBillingSecrets({ ...dto, clearCustomSecret: true }, stored)
+    assert.equal(cleared.customApiSecret, undefined)
+    assert.equal('clearCustomSecret' in cleared, false)
+  })
+
+  it('round-trips a valid custom account through export and import without its secret', () => {
+    const settings: Settings = {
+      proxy: { type: 'none', host: '', port: 0 },
+      allowDirectFallback: false,
+      browserUseProxy: false,
+      closeToTray: true,
+      metricsIntervalMs: 1000,
+      servicesIntervalMs: 5000
+    }
+    const bundle = buildRedactedExportBundle(settings, [], [customAccount({ hasCustomSecret: true })], '0.4.2')
+    const serialized = JSON.stringify(bundle)
+    assert.equal(serialized.includes('SUPER-SECRET'), false)
+    assert.equal('hasCustomSecret' in bundle.cloudBillingAccounts[0], false)
+
+    const [acc] = parseImportBundle(serialized).cloudBillingAccounts
+    assert.equal(acc.provider, 'custom')
+    assert.equal(acc.customProviderName, 'Vultr')
+    assert.equal(acc.customProviderColor, '#007BFC')
+    assert.equal(acc.customConsoleUrl, 'https://my.vultr.com/billing/')
+    assert.equal(acc.customApiUrl, 'https://api.example.com/v1/billing')
+    assert.deepEqual(acc.customFieldMap, { monthGrossPath: 'data.items.0.amount', currencyPath: 'data.currency' })
+  })
+
+  it('drops only the unsafe custom fields on import and keeps the account', () => {
+    const raw = JSON.stringify({
+      schema: 'vmmon-export-v1',
+      cloudBillingAccounts: [
+        {
+          ...customAccount(),
+          customProviderColor: 'url(https://evil.example.net/x.png)',
+          customConsoleUrl: 'javascript:alert(1)',
+          customApiUrl: 'file:///etc/passwd',
+          customManualNote: 42,
+          customFieldMap: { monthGrossPath: { nested: true } },
+          hasCustomSecret: true,
+          clearCustomSecret: true
+        }
+      ]
+    })
+    const imported = parseImportBundle(raw).cloudBillingAccounts
+    assert.equal(imported.length, 1)
+    const acc = imported[0]
+    assert.equal(acc.id, 'custom-1')
+    assert.equal(acc.customProviderName, 'Vultr')
+    for (const key of [
+      'customProviderColor',
+      'customConsoleUrl',
+      'customApiUrl',
+      'customManualNote',
+      'customFieldMap',
+      'customApiSecret',
+      'hasCustomSecret',
+      'clearCustomSecret'
+    ]) {
+      assert.equal(key in acc, false, `field should be dropped: ${key}`)
+    }
   })
 })

@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
-import type { CloudBillingAccount, CloudProvider, CreditGrant } from '@shared/types'
+import type {
+  CloudBillingAccount,
+  CloudProvider,
+  CreditGrant,
+  CustomAuthType,
+  CustomBillingFieldMap
+} from '@shared/types'
 import { state, errMsg, toast, askConfirm } from '../store'
 import BaseModal from './BaseModal.vue'
 import Icon from './Icon.vue'
@@ -21,14 +27,43 @@ const PROVIDERS: { id: CloudProvider; label: string; defaultCurrency: string; de
   { id: 'azure', label: 'Microsoft Azure', defaultCurrency: 'USD', defaultInterval: 60, color: '#0078D4' },
   { id: 'aliyun', label: '阿里云 (Aliyun)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#FF6A00' },
   { id: 'tencent', label: '腾讯云 (Tencent)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#00A4FF' },
-  { id: 'huawei', label: '华为云 (Huawei)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#CF0A2C' }
+  { id: 'huawei', label: '华为云 (Huawei)', defaultCurrency: 'CNY', defaultInterval: 60, color: '#CF0A2C' },
+  { id: 'custom', label: '自定义云厂商 (Custom)', defaultCurrency: 'USD', defaultInterval: 60, color: '#8B93A1' }
 ]
+
+const CURRENCIES = ['USD', 'CNY', 'HKD', 'EUR', 'JPY', 'TWD']
+
+const CUSTOM_COLORS = ['#8B93A1', '#007BFC', '#0080FF', '#14B8A6', '#22A06B', '#D97706', '#D50C2D', '#8B5CF6']
+
+const AUTH_OPTIONS: { id: CustomAuthType; label: string }[] = [
+  { id: 'none', label: '无鉴权' },
+  { id: 'bearer', label: 'Bearer Token' },
+  { id: 'header', label: '自定义 Header' },
+  { id: 'basic', label: 'Basic Auth' }
+]
+
+const FIELD_MAP_INPUTS: { key: keyof CustomBillingFieldMap; label: string; placeholder: string }[] = [
+  { key: 'monthGrossPath', label: '本月消费路径', placeholder: 'data.month_to_date_usage' },
+  { key: 'monthNetPath', label: '本月净应付路径', placeholder: 'data.amount_due' },
+  { key: 'cashBalancePath', label: '现金余额路径', placeholder: 'account.balance' },
+  { key: 'creditRemainingPath', label: '赠金余额路径', placeholder: 'account.credits.0.remaining' },
+  { key: 'currencyPath', label: '币种路径', placeholder: 'data.currency' }
+]
+
+function applyCustomDefaults(acc: CloudBillingAccount): void {
+  acc.customProviderColor ||= CUSTOM_COLORS[0]
+  acc.customFetchMode ??= 'manual'
+  acc.customApiMethod ??= 'GET'
+  acc.customAuthType ??= 'none'
+  acc.customValueScale ??= 1
+}
 
 function buildInitial(): CloudBillingAccount {
   if (props.account) {
     const c: CloudBillingAccount = JSON.parse(JSON.stringify(props.account))
     if (!c.creditGrants) c.creditGrants = []
     if (!c.budgetAlertPct) c.budgetAlertPct = 80
+    if (c.provider === 'custom') applyCustomDefaults(c)
     return c
   }
   return {
@@ -46,6 +81,7 @@ function buildInitial(): CloudBillingAccount {
 }
 
 const f = reactive<CloudBillingAccount>(buildInitial())
+const fieldMap = reactive<CustomBillingFieldMap>({ ...props.account?.customFieldMap })
 const saving = ref(false)
 const showGuide = ref(false)
 const showPasteJson = ref(false)
@@ -56,8 +92,10 @@ function switchProvider(p: CloudProvider): void {
   const meta = PROVIDERS.find((x) => x.id === p)!
   f.provider = p
   if (!f.name || PROVIDERS.some((x) => x.label.startsWith(f.name) || f.name === x.label || f.name === 'Google Cloud')) {
-    f.name = meta.label
+    // Custom accounts fall back to the vendor name on save
+    f.name = p === 'custom' ? '' : meta.label
   }
+  if (p === 'custom') applyCustomDefaults(f)
   f.currency = meta.defaultCurrency
   f.autoRefreshMinutes = meta.defaultInterval
   if (p === 'gcp' && !f.gcpDatasetId) f.gcpDatasetId = 'billing_export'
@@ -108,7 +146,56 @@ function removeGrant(idx: number): void {
   f.creditGrants.splice(idx, 1)
 }
 
+function originOf(url?: string): string {
+  try {
+    return new URL((url || '').trim()).origin
+  } catch {
+    return ''
+  }
+}
+
+/** The main process drops the stored secret when the API origin changes, so mirror that in the form. */
+const customSecretKept = computed(
+  () =>
+    Boolean(f.hasCustomSecret) &&
+    (!f.customApiUrl || originOf(f.customApiUrl) === originOf(props.account?.customApiUrl))
+)
+
+const customSecretPlaceholder = computed(() => {
+  if (customSecretKept.value) return '已加密保存（留空保持不变）'
+  if (f.hasCustomSecret) return 'API 地址来源已变更，请重新输入密钥'
+  return f.customAuthType === 'basic' ? '用户名:密码' : '输入 API 密钥'
+})
+
+function isHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url) && originOf(url) !== ''
+}
+
+/** Returns a user-facing error, or null when the custom provider form is complete. */
+function checkCustom(): string | null {
+  if (!f.customProviderName?.trim()) return '请填写厂商名称'
+  if (f.customProviderColor && !/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(f.customProviderColor)) {
+    return '品牌色格式不正确，请使用 #RRGGBB'
+  }
+  if (f.customConsoleUrl && !isHttpUrl(f.customConsoleUrl)) return '控制台 URL 需以 http:// 或 https:// 开头'
+  if (f.mode !== 'api') return null
+  if (f.customFetchMode !== 'api') {
+    return typeof f.customManualGross === 'number' ? null : '请填写本月消费金额'
+  }
+  if (!f.customApiUrl || !isHttpUrl(f.customApiUrl)) return '请填写以 http:// 或 https:// 开头的 API URL'
+  if (f.customAuthType !== 'none' && !f.customApiSecret && !customSecretKept.value) return '请填写 API 鉴权密钥'
+  if (!fieldMap.monthGrossPath && !fieldMap.monthNetPath && !fieldMap.cashBalancePath && !fieldMap.creditRemainingPath) {
+    return '请至少填写一个金额字段的点路径'
+  }
+  return null
+}
+
 async function save(): Promise<void> {
+  if (f.provider === 'custom') {
+    const err = checkCustom()
+    if (err) return toast(err, 'error')
+    if (!f.name.trim()) f.name = f.customProviderName!.trim()
+  }
   if (!f.name.trim()) return toast('请填写账户显示名称', 'error')
   if (f.mode === 'api') {
     if (f.provider === 'gcp') {
@@ -138,6 +225,7 @@ async function save(): Promise<void> {
   saving.value = true
   try {
     const payload: CloudBillingAccount = JSON.parse(JSON.stringify(f))
+    if (payload.provider === 'custom') payload.customFieldMap = { ...fieldMap }
     const res = await window.api.saveCloudBillingAccount(payload)
     const idx = state.cloudBillingAccounts.findIndex((a) => a.id === res.account.id)
     if (idx >= 0) state.cloudBillingAccounts[idx] = res.account
@@ -184,7 +272,8 @@ async function removeAccount(): Promise<void> {
         <span class="grow" />
         <button class="ghost sm" @click="showGuide = !showGuide">
           <Icon name="book-open" :size="13" />
-          {{ showGuide ? '收起权限指引' : '只读 API 权限指引' }}
+          <template v-if="f.provider === 'custom'">{{ showGuide ? '收起配置说明' : '配置说明' }}</template>
+          <template v-else>{{ showGuide ? '收起权限指引' : '只读 API 权限指引' }}</template>
         </button>
       </header>
 
@@ -233,17 +322,59 @@ async function removeAccount(): Promise<void> {
             <b>华为云 BSS 费用中心只读权限</b>
             <p class="muted">在华为云「统一身份认证 IAM → 访问密钥」生成 AK/SK，并为该 IAM 用户授予 <code>BSS ReadOnlyAccess</code> 策略，即可直接读取现金余额、奖励金、可用优惠券及按云服务月度汇总账单（支持中国站与国际站）。</p>
           </template>
+          <template v-else-if="f.provider === 'custom'">
+            <b>自定义云厂商配置说明</b>
+            <p class="muted"><b>手动记账 / 固定月费</b>：适合没有账单 API 的厂商，金额由你填写，仍会参与预算与余量告警。</p>
+            <p class="muted"><b>通用 JSON API</b>：请求你填写的地址，再用点路径从响应中取值。例如响应为 <code v-pre>{"data":{"items":[{"amount":12.5}]}}</code> 时，路径写作 <code>data.items.0.amount</code>。金额以分为单位时，将缩放比例设为 <code>0.01</code>。</p>
+            <p class="muted">请在厂商后台创建仅有账单读取权限的密钥。密钥加密存储且不会导出；API URL 与请求体以明文保存并会随配置导出，请勿在其中写入密钥。</p>
+          </template>
         </div>
+
+        <!-- Custom provider identity -->
+        <template v-if="f.provider === 'custom'">
+          <div class="grid2">
+            <div>
+              <label>厂商名称</label>
+              <input v-model.trim="f.customProviderName" placeholder="例如：Vultr / DigitalOcean / 搬瓦工" />
+            </div>
+            <div>
+              <label>官方控制台 URL（可选）</label>
+              <input v-model.trim="f.customConsoleUrl" class="mono" placeholder="https://my.vultr.com/billing/" />
+            </div>
+          </div>
+          <div>
+            <label>品牌色（用于列表中的圆点标识）</label>
+            <div class="row color-row">
+              <button
+                v-for="c in CUSTOM_COLORS"
+                :key="c"
+                type="button"
+                class="swatch"
+                :class="{ on: f.customProviderColor?.toLowerCase() === c.toLowerCase() }"
+                :title="c"
+                :aria-label="`选择颜色 ${c}`"
+                @click="f.customProviderColor = c"
+              >
+                <span class="pdot" :style="{ background: c }" />
+              </button>
+              <input v-model.trim="f.customProviderColor" class="mono color-hex" aria-label="品牌色 Hex 值" placeholder="#RRGGBB" />
+              <span class="pdot" :style="{ background: f.customProviderColor }" />
+            </div>
+          </div>
+        </template>
 
         <div class="grid2">
           <div>
             <label>账户显示名称</label>
-            <input v-model.trim="f.name" placeholder="例如：AWS 生产账号 / 阿里云个人" />
+            <input
+              v-model.trim="f.name"
+              :placeholder="f.provider === 'custom' ? '留空则使用厂商名称' : '例如：AWS 生产账号 / 阿里云个人'"
+            />
           </div>
           <div>
             <label>数据模式</label>
             <div class="seg">
-              <button :class="{ on: f.mode === 'api' }" @click="f.mode = 'api'">真实 API</button>
+              <button :class="{ on: f.mode === 'api' }" @click="f.mode = 'api'">{{ f.provider === 'custom' ? '真实账单' : '真实 API' }}</button>
               <button :class="{ on: f.mode === 'demo' }" @click="f.mode = 'demo'">演示预览</button>
               <button :class="{ on: f.mode === 'unconfigured' }" @click="f.mode = 'unconfigured'">暂停</button>
             </div>
@@ -425,6 +556,87 @@ async function removeAccount(): Promise<void> {
               </div>
             </div>
           </template>
+
+          <!-- Custom provider -->
+          <template v-else-if="f.provider === 'custom'">
+            <div>
+              <label>数据拉取方式</label>
+              <div class="seg">
+                <button :class="{ on: f.customFetchMode !== 'api' }" @click="f.customFetchMode = 'manual'">手动记账 / 固定月费</button>
+                <button :class="{ on: f.customFetchMode === 'api' }" @click="f.customFetchMode = 'api'">通用 JSON API</button>
+              </div>
+            </div>
+
+            <template v-if="f.customFetchMode !== 'api'">
+              <div class="grid3">
+                <div>
+                  <label>本月消费（{{ f.currency }}）</label>
+                  <input v-model.number="f.customManualGross" type="number" min="0" step="0.01" placeholder="如 12.00" />
+                </div>
+                <div>
+                  <label>净应付（可选）</label>
+                  <input v-model.number="f.customManualNet" type="number" min="0" step="0.01" placeholder="留空则等于本月消费" />
+                </div>
+                <div>
+                  <label>现金余额（可选）</label>
+                  <input v-model.number="f.customManualCashBalance" type="number" step="0.01" placeholder="如 50.00" />
+                </div>
+              </div>
+              <div>
+                <label>备注（可选）</label>
+                <input v-model.trim="f.customManualNote" placeholder="例如：年付套餐折算月费，每年 3 月续费" />
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="api-row">
+                <div>
+                  <label>请求方法</label>
+                  <select v-model="f.customApiMethod">
+                    <option value="GET">GET</option>
+                    <option value="POST">POST</option>
+                  </select>
+                </div>
+                <div>
+                  <label>API URL</label>
+                  <input v-model.trim="f.customApiUrl" class="mono" placeholder="https://api.example.com/v1/billing" />
+                </div>
+              </div>
+              <div v-if="f.customApiMethod === 'POST'">
+                <label>请求体 JSON（可选，明文保存）</label>
+                <textarea v-model="f.customApiBody" rows="3" class="mono" style="font-size: 11.5px" placeholder='{"scope": "month_to_date"}' />
+              </div>
+              <div class="grid3">
+                <div>
+                  <label>鉴权方式</label>
+                  <select v-model="f.customAuthType">
+                    <option v-for="o in AUTH_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option>
+                  </select>
+                </div>
+                <div v-if="f.customAuthType === 'header'">
+                  <label>Header 名称</label>
+                  <input v-model.trim="f.customAuthHeaderName" class="mono" placeholder="X-API-Key" />
+                </div>
+                <div v-if="f.customAuthType !== 'none'">
+                  <label>鉴权密钥（加密存储）</label>
+                  <input v-model.trim="f.customApiSecret" type="password" class="mono" :placeholder="customSecretPlaceholder" />
+                </div>
+              </div>
+              <div>
+                <label>响应字段映射（点路径，至少填写一个金额字段）</label>
+                <div class="grid3">
+                  <div v-for="m in FIELD_MAP_INPUTS" :key="m.key">
+                    <label>{{ m.label }}</label>
+                    <input v-model.trim="fieldMap[m.key]" class="mono" :placeholder="m.placeholder" />
+                  </div>
+                  <div>
+                    <label>数值缩放比例</label>
+                    <input v-model.number="f.customValueScale" type="number" min="0" step="any" placeholder="1（分转元填 0.01）" />
+                  </div>
+                </div>
+              </div>
+            </template>
+          </template>
         </template>
 
         <!-- Budget, Alerts & Refresh -->
@@ -440,6 +652,8 @@ async function removeAccount(): Promise<void> {
                 <option value="EUR">EUR (€)</option>
                 <option value="JPY">JPY (¥)</option>
                 <option value="TWD">TWD</option>
+                <!-- A custom API may report a currency outside the preset list -->
+                <option v-if="!CURRENCIES.includes(f.currency)" :value="f.currency">{{ f.currency }}</option>
               </select>
             </div>
             <div>
@@ -472,7 +686,7 @@ async function removeAccount(): Promise<void> {
             <div class="grow">
               <b style="font-size: 13px">手动/同步赠金池（可选，无赠金请留空）</b>
               <div class="dim" style="font-size: 11.5px">
-                阿里云、腾讯云与华为云会自动从 API 拉取真实代金券/优惠券；GCP/AWS/Azure 如持有赠金可在此手动登记。
+                阿里云、腾讯云与华为云会自动从 API 拉取真实代金券/优惠券；GCP/AWS/Azure 与自定义厂商如持有赠金可在此手动登记（自定义 API 已映射赠金余额时以 API 为准）。
               </div>
             </div>
             <button v-if="f.creditGrants.length" class="sm danger" @click="f.creditGrants = []">清空</button>
@@ -517,7 +731,13 @@ async function removeAccount(): Promise<void> {
 .pbtn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; font-size: 12.5px; }
 .pbtn.on { border-color: var(--brand); background: var(--brand-soft); color: var(--text-1); }
 .pbtn:disabled { opacity: 0.45; cursor: not-allowed; }
-.pdot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.pdot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.color-row { flex-wrap: wrap; gap: 6px; }
+.swatch { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; }
+.swatch.on { border-color: var(--text-2); background: var(--surface-4); }
+.color-hex { width: 110px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.api-row { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 8px; }
 .guide { padding: 10px 14px; background: var(--surface-1); border-color: var(--border2); font-size: 12.5px; line-height: 1.6; }
 .guide p { margin: 4px 0 0; }
 .guide code { background: var(--surface-0); padding: 1px 5px; border-radius: var(--radius-sm); color: var(--brand); }

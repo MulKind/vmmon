@@ -260,8 +260,27 @@ export const CLOUD_SECRET_FIELDS = [
   'azureClientSecret',
   'aliyunAccessKeySecret',
   'tencentSecretKey',
-  'huaweiSecretKey'
+  'huaweiSecretKey',
+  'customApiSecret'
 ] as const
+
+function urlOrigin(url?: string): string {
+  try {
+    return new URL((url || '').trim()).origin
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Unlike built-in providers, a custom API's host is user/import controlled. Only carry the stored secret over
+ * while the origin is unchanged (or blank), so an edited or imported URL can never receive the old credential.
+ */
+function canKeepCustomSecret(incoming: CloudBillingAccount, existing: CloudBillingAccount): boolean {
+  if (!incoming.customApiUrl?.trim()) return true
+  const origin = urlOrigin(incoming.customApiUrl)
+  return origin !== '' && origin === urlOrigin(existing.customApiUrl)
+}
 
 export function redactCloudBillingAccount(acc: CloudBillingAccount): CloudBillingAccount {
   return {
@@ -273,12 +292,14 @@ export function redactCloudBillingAccount(acc: CloudBillingAccount): CloudBillin
     aliyunAccessKeySecret: undefined,
     tencentSecretKey: undefined,
     huaweiSecretKey: undefined,
+    customApiSecret: undefined,
     hasGcpKey: Boolean(acc.gcpServiceAccountJson),
     hasAwsSecret: Boolean(acc.awsSecretAccessKey),
     hasAzureSecret: Boolean(acc.azureClientSecret),
     hasAliyunSecret: Boolean(acc.aliyunAccessKeySecret),
     hasTencentSecret: Boolean(acc.tencentSecretKey),
-    hasHuaweiSecret: Boolean(acc.huaweiSecretKey)
+    hasHuaweiSecret: Boolean(acc.huaweiSecretKey),
+    hasCustomSecret: Boolean(acc.customApiSecret)
   }
 }
 
@@ -310,6 +331,14 @@ export function mergeCloudBillingSecrets(
     if (!merged.huaweiSecretKey && !merged.clearHuaweiSecret && existing.huaweiSecretKey) {
       merged.huaweiSecretKey = existing.huaweiSecretKey
     }
+    if (
+      !merged.customApiSecret &&
+      !merged.clearCustomSecret &&
+      existing.customApiSecret &&
+      canKeepCustomSecret(merged, existing)
+    ) {
+      merged.customApiSecret = existing.customApiSecret
+    }
   }
   delete merged.hasGcpKey
   delete merged.clearGcpKey
@@ -323,6 +352,8 @@ export function mergeCloudBillingSecrets(
   delete merged.clearTencentSecret
   delete merged.hasHuaweiSecret
   delete merged.clearHuaweiSecret
+  delete merged.hasCustomSecret
+  delete merged.clearCustomSecret
   return merged
 }
 
@@ -338,7 +369,7 @@ export function computeBudgetStatus(account: CloudBillingAccount, monthGrossCost
   return { budget, used, pct, level }
 }
 
-const PROVIDER_LABELS: Record<CloudProvider, string> = {
+const PROVIDER_LABELS: Record<Exclude<CloudProvider, 'custom'>, string> = {
   gcp: 'GCP',
   aws: 'AWS',
   azure: 'Azure',
@@ -347,13 +378,19 @@ const PROVIDER_LABELS: Record<CloudProvider, string> = {
   huawei: '华为云'
 }
 
+function alertLabel(account: CloudBillingAccount): string {
+  if (account.provider !== 'custom') return `${PROVIDER_LABELS[account.provider]} · ${account.name}`
+  const vendor = account.customProviderName?.trim() || account.name
+  return vendor === account.name ? vendor : `${vendor} · ${account.name}`
+}
+
 export function evaluateBillingAlerts(
   account: CloudBillingAccount,
   summary: CloudBillingSummary,
   nowTs = Date.now()
 ): BudgetAlertItem[] {
   const alerts: BudgetAlertItem[] = []
-  const label = `${PROVIDER_LABELS[account.provider]} · ${account.name}`
+  const label = alertLabel(account)
   const cur = summary.currency || account.currency || 'USD'
 
   const bs = computeBudgetStatus(account, summary.monthGrossCost)

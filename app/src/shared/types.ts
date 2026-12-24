@@ -376,7 +376,19 @@ export interface GcpBillingSummary {
 
 // ---------- Multi-Cloud Billing Center & Budget Alerts ----------
 
-export type CloudProvider = 'gcp' | 'aws' | 'azure' | 'aliyun' | 'tencent' | 'huawei'
+export type CloudProvider = 'gcp' | 'aws' | 'azure' | 'aliyun' | 'tencent' | 'huawei' | 'custom'
+
+export type CustomFetchMode = 'api' | 'manual'
+export type CustomAuthType = 'none' | 'bearer' | 'header' | 'basic'
+
+/** Dot paths (e.g. `data.items.0.amount`) into the custom billing API's JSON response */
+export interface CustomBillingFieldMap {
+  monthGrossPath?: string
+  monthNetPath?: string
+  cashBalancePath?: string
+  creditRemainingPath?: string
+  currencyPath?: string
+}
 
 export interface CloudBillingAccount {
   id: string
@@ -441,6 +453,36 @@ export interface CloudBillingAccount {
   huaweiSite?: 'cn' | 'intl'
   hasHuaweiSecret?: boolean
   clearHuaweiSecret?: boolean
+
+  // Custom provider: metadata
+  customProviderName?: string
+  /** Hex color, e.g. #6366f1 */
+  customProviderColor?: string
+  customConsoleUrl?: string
+  /** Data source when mode === 'api': generic JSON API or manual bookkeeping (default 'manual') */
+  customFetchMode?: CustomFetchMode
+
+  // Custom provider: generic JSON API
+  customApiUrl?: string
+  customApiMethod?: 'GET' | 'POST'
+  /** JSON request body, only sent with POST */
+  customApiBody?: string
+  customAuthType?: CustomAuthType
+  /** Header carrying the secret when customAuthType === 'header' (default X-API-Key) */
+  customAuthHeaderName?: string
+  /** Bearer token / header value / `user:password` for basic auth (encrypted at rest; redacted over IPC) */
+  customApiSecret?: string
+  hasCustomSecret?: boolean
+  clearCustomSecret?: boolean
+  /** Multiplier applied to every amount returned by the API (default 1; use 0.01 for cents) */
+  customValueScale?: number
+  customFieldMap?: CustomBillingFieldMap
+
+  // Custom provider: manual bookkeeping / fixed monthly fee
+  customManualGross?: number
+  customManualNet?: number
+  customManualCashBalance?: number
+  customManualNote?: string
 }
 
 export interface BudgetStatus {

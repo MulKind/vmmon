@@ -3,7 +3,7 @@ import type { BudgetAlertItem, CloudBillingAccount, CloudBillingSummary, CloudPr
 import { fmtMoney } from '../util'
 import Icon from './Icon.vue'
 
-defineProps<{
+const props = defineProps<{
   accounts: CloudBillingAccount[]
   summaries: Record<string, CloudBillingSummary>
   alerts: BudgetAlertItem[]
@@ -15,6 +15,19 @@ const emit = defineEmits<{
   refresh: [account: CloudBillingAccount]
   edit: [account: CloudBillingAccount]
 }>()
+
+/** Custom providers carry their own vendor name and color on the account. */
+function metaOf(acc: CloudBillingAccount): { name: string; short: string; color: string } {
+  const base = props.providerMeta[acc.provider]
+  if (acc.provider !== 'custom') return base
+  const vendor = acc.customProviderName || base.name
+  return {
+    name: vendor,
+    // The account name defaults to the vendor name; don't print it twice
+    short: vendor === acc.name ? '' : acc.customProviderName || base.short,
+    color: acc.customProviderColor || base.color
+  }
+}
 
 function hasAlert(alerts: BudgetAlertItem[], id: string): 'critical' | 'warn' | null {
   const list = alerts.filter((a) => a.accountId === id)
@@ -48,9 +61,9 @@ function hasAlert(alerts: BudgetAlertItem[], id: string): 'critical' | 'warn' | 
         >
           <td>
             <div class="acct-cell">
-              <span class="pdot" :style="{ background: providerMeta[acc.provider].color }" :title="providerMeta[acc.provider].name" />
+              <span class="pdot" :style="{ background: metaOf(acc).color }" :title="metaOf(acc).name" />
               <span class="acct-name ellipsis">{{ acc.name }}</span>
-              <span class="dim mono prov-tag">{{ providerMeta[acc.provider].short }}</span>
+              <span v-if="metaOf(acc).short" class="dim mono prov-tag">{{ metaOf(acc).short }}</span>
               <span v-if="acc.mode === 'demo'" class="badge demo">演示</span>
               <span
                 v-if="hasAlert(alerts, acc.id)"
