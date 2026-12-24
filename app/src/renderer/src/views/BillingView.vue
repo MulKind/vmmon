@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, nextTick } from 'vue'
 import * as echarts from 'echarts/core'
 import { BarChart, LineChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
+import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { CloudBillingAccount, CloudBillingSummary, CloudProvider } from '@shared/types'
 import { state, goHome, openGcpConsoleTab, errMsg, toast } from '../store'
@@ -10,7 +10,7 @@ import { fmtMoney, readCssVar } from '../util'
 import CloudBillingDialog from '../components/CloudBillingDialog.vue'
 import Icon from '../components/Icon.vue'
 
-echarts.use([BarChart, LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
+echarts.use([BarChart, LineChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, CanvasRenderer])
 
 const PROVIDER_META: Record<CloudProvider, { name: string; short: string; color: string; consoleUrl: string }> = {
   gcp: { name: 'Google Cloud', short: 'GCP', color: '#4285F4', consoleUrl: 'https://console.cloud.google.com/billing' },
@@ -35,9 +35,25 @@ const activeView = ref<'all' | string>('all')
 const editingAccount = ref<CloudBillingAccount | null>(null)
 const showDialog = ref(false)
 const refreshing = ref(false)
+const alertsExpanded = ref(false)
 const chartEl = ref<HTMLDivElement>()
 const chart = shallowRef<echarts.ECharts>()
 let ro: ResizeObserver | null = null
+
+const displayedAlerts = computed(() => {
+  if (state.budgetAlerts.length <= 2 || alertsExpanded.value) return state.budgetAlerts
+  return []
+})
+
+const sortedByService = computed(() => {
+  if (!bs.value?.byService?.length) return []
+  const list = [...bs.value.byService].sort((a, b) => b.net - a.net || b.gross - a.gross)
+  const totalGross = list.reduce((s, r) => s + Math.max(0, r.gross), 0)
+  return list.map((r) => ({
+    ...r,
+    sharePct: totalGross > 0 ? Math.round((Math.max(0, r.gross) / totalGross) * 1000) / 10 : 0
+  }))
+})
 
 const accounts = computed(() => state.cloudBillingAccounts)
 const summariesMap = computed(() => state.cloudBillingSummaries)
@@ -265,7 +281,12 @@ function renderChart(): void {
   const cGross = readCssVar('--chart-1', '#3b82f6')
   const cPromo = readCssVar('--chart-5', '#10b981')
   const cNet = readCssVar('--chart-2', '#a855f7')
+  const cWarn = readCssVar('--warn', '#fbbf24')
   const numFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
+  const dailyBudget =
+    selectedAccount.value?.monthlyBudget && selectedAccount.value.monthlyBudget > 0
+      ? Number((selectedAccount.value.monthlyBudget / 30).toFixed(2))
+      : null
   chart.value.setOption(
     {
       backgroundColor: 'transparent',
@@ -298,7 +319,31 @@ function renderChart(): void {
       series: [
         { name: '原始消费', type: 'bar', barMaxWidth: 16, itemStyle: { color: cGross, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
         { name: '赠金/优惠抵扣', type: 'bar', barMaxWidth: 16, itemStyle: { color: cPromo, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
-        { name: '实际净应付', type: 'line', smooth: false, symbolSize: 5, lineStyle: { width: 2, color: cNet }, itemStyle: { color: cNet }, data: trend.map((d) => Number(d.net.toFixed(2))) }
+        {
+          name: '实际净应付',
+          type: 'line',
+          smooth: false,
+          symbolSize: 5,
+          lineStyle: { width: 2, color: cNet },
+          itemStyle: { color: cNet },
+          data: trend.map((d) => Number(d.net.toFixed(2))),
+          ...(dailyBudget
+            ? {
+                markLine: {
+                  silent: true,
+                  symbol: 'none',
+                  lineStyle: { color: cWarn, type: 'dashed', width: 1.5 },
+                  label: {
+                    formatter: `日均预算 ${money(dailyBudget, cur)}`,
+                    color: cWarn,
+                    fontSize: 11,
+                    position: 'insideEndTop'
+                  },
+                  data: [{ yAxis: dailyBudget }]
+                }
+              }
+            : {})
+        }
       ]
     },
     true
@@ -353,10 +398,30 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- Active Budget / Low-Balance Alerts Banner -->
+    <!-- Active Budget / Low-Balance Alerts Banner (auto-collapses when > 2) -->
     <div v-if="state.budgetAlerts.length" class="alerts-stack">
       <div
-        v-for="a in state.budgetAlerts"
+        v-if="state.budgetAlerts.length > 2"
+        class="alert-banner card"
+        :class="state.budgetAlerts.some((a) => a.level === 'critical') ? 'critical' : 'warn'"
+      >
+        <Icon
+          name="alert"
+          :size="17"
+          :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--danger)' : 'var(--warn)' }"
+        />
+        <div class="grow">
+          <b>共有 {{ state.budgetAlerts.length }} 条预算与余量告警</b>
+          <div class="muted" style="font-size: 12.5px">
+            {{ state.budgetAlerts[0].title }} 等 {{ state.budgetAlerts.length }} 项需要关注
+          </div>
+        </div>
+        <button class="sm" @click="alertsExpanded = !alertsExpanded">
+          {{ alertsExpanded ? '收起告警' : '展开全部' }}
+        </button>
+      </div>
+      <div
+        v-for="a in displayedAlerts"
         :key="a.id"
         class="alert-banner card"
         :class="a.level"
@@ -625,16 +690,22 @@ onBeforeUnmount(() => {
                 <b>按云服务 / 产品拆分</b>
                 <span class="dim">{{ bs.byService.length }} 项</span>
               </div>
-              <table v-if="bs.byService.length" class="tbl">
+              <table v-if="sortedByService.length" class="tbl">
                 <thead>
-                  <tr><th>服务/产品</th><th class="r">原始消费</th><th class="r">抵扣/优惠</th><th class="r">净应付</th></tr>
+                  <tr><th>服务/产品</th><th class="r">占比</th><th class="r">原始消费</th><th class="r">抵扣/优惠</th><th class="r">净应付</th></tr>
                 </thead>
                 <tbody>
-                  <tr v-for="s in bs.byService" :key="s.service">
+                  <tr v-for="s in sortedByService" :key="s.service">
                     <td class="ellipsis">{{ s.service }}</td>
-                    <td class="r mono">{{ money(s.gross, bs.currency) }}</td>
-                    <td class="r mono" style="color: var(--green)">-{{ money(s.credits, bs.currency) }}</td>
-                    <td class="r mono">{{ money(s.net, bs.currency) }}</td>
+                    <td class="r" style="width: 96px">
+                      <div class="share-cell">
+                        <div class="share-bar"><i :style="{ width: Math.min(100, s.sharePct) + '%' }" /></div>
+                        <span class="muted">{{ s.sharePct.toFixed(1) }}%</span>
+                      </div>
+                    </td>
+                    <td class="r">{{ money(s.gross, bs.currency) }}</td>
+                    <td class="r" style="color: var(--green)">-{{ money(s.credits, bs.currency) }}</td>
+                    <td class="r">{{ money(s.net, bs.currency) }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -727,6 +798,9 @@ onBeforeUnmount(() => {
 .panel { padding: 14px 16px; }
 .ph { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 13.5px; }
 .tbl .r { text-align: right; }
+.share-cell { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; font-size: 11.5px; }
+.share-bar { width: 42px; height: 5px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+.share-bar > i { display: block; height: 100%; border-radius: 99px; background: var(--chart-1); }
 .empty { text-align: center; padding: 48px 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .empty p { max-width: 620px; line-height: 1.65; }
 @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }

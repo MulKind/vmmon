@@ -231,10 +231,12 @@ onMounted(() => {
   if (!el) return
   el.addEventListener('did-start-loading', () => {
     loading.value = true
+    props.tab.loading = true
     errText.value = ''
   })
   el.addEventListener('did-stop-loading', () => {
     loading.value = false
+    props.tab.loading = false
     syncNav()
   })
   el.addEventListener('did-navigate', syncNav)
@@ -251,6 +253,7 @@ onMounted(() => {
     const ev = e as unknown as { errorCode: number; errorDescription: string; isMainFrame: boolean }
     if (ev.errorCode === -3 || !ev.isMainFrame) return // -3 = ERR_ABORTED
     loading.value = false
+    props.tab.loading = false
     errText.value = `${ev.errorDescription} (${ev.errorCode})`
   })
 })

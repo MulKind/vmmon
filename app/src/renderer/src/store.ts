@@ -41,6 +41,9 @@ export interface Tab {
   /** Optional hex Docker container ID for docker exec PTY tabs */
   containerId?: string
   containerName?: string
+  /** Live status indicators shown in the top tab bar */
+  loading?: boolean
+  termStatus?: 'connecting' | 'connected' | 'closed' | 'error'
 }
 
 export const state = reactive({

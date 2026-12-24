@@ -12,10 +12,67 @@ import ConfirmDialog from './components/ConfirmDialog.vue'
 import Icon from './components/Icon.vue'
 
 const showSettings = ref(false)
+const showTabMenu = ref(false)
 const tabsEl = ref<HTMLDivElement | null>(null)
 const canScrollLeft = ref(false)
 const canScrollRight = ref(false)
 let tabsRo: ResizeObserver | null = null
+
+function termDotColor(st?: string): string {
+  if (st === 'connected') return 'var(--green)'
+  if (st === 'connecting') return 'var(--blue)'
+  if (st === 'closed') return 'var(--yellow)'
+  if (st === 'error') return 'var(--red)'
+  return 'var(--gray)'
+}
+
+function activateTabIndex(idx: number): void {
+  if (idx === 0) {
+    clickVmNav()
+  } else if (idx === 1) {
+    openBilling()
+  } else {
+    const dyn = state.tabs[idx - 2]
+    if (dyn) state.activeTab = dyn.id
+  }
+}
+
+function currentTabIndex(): number {
+  if (state.activeTab === 'home') return state.view === 'billing' ? 1 : 0
+  const i = state.tabs.findIndex((t) => t.id === state.activeTab)
+  return i >= 0 ? i + 2 : 0
+}
+
+function onGlobalKeydown(e: KeyboardEvent): void {
+  if (!e.ctrlKey || e.altKey || e.metaKey) return
+  const total = 2 + state.tabs.length
+  if (e.key === 'Tab') {
+    e.preventDefault()
+    const cur = currentTabIndex()
+    const next = e.shiftKey ? (cur - 1 + total) % total : (cur + 1) % total
+    activateTabIndex(next)
+    return
+  }
+  if (/^[1-9]$/.test(e.key)) {
+    const idx = Number(e.key) - 1
+    if (idx < total) {
+      e.preventDefault()
+      activateTabIndex(idx)
+    }
+    return
+  }
+  if (e.key.toLowerCase() === 'w' && state.activeTab !== 'home') {
+    const activeObj = state.tabs.find((t) => t.id === state.activeTab)
+    // Preserve Ctrl+W word-delete inside active interactive SSH terminals
+    if (activeObj?.tabType === 'terminal') return
+    e.preventDefault()
+    closeTab(state.activeTab)
+  }
+}
+
+function closeTabMenuOnClick(): void {
+  if (showTabMenu.value) showTabMenu.value = false
+}
 
 const homeTitle = computed(() => (state.view === 'vm' && state.selectedVm ? vmById(state.selectedVm)?.name || '虚拟机' : '虚拟机'))
 
@@ -90,10 +147,14 @@ onMounted(() => {
     tabsRo = new ResizeObserver(updateTabScroll)
     tabsRo.observe(tabsEl.value)
   }
+  window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener('click', closeTabMenuOnClick)
 })
 
 onBeforeUnmount(() => {
   tabsRo?.disconnect()
+  window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener('click', closeTabMenuOnClick)
 })
 
 watch(
@@ -169,8 +230,56 @@ watch(
             @keydown.space.prevent="state.activeTab = t.id"
             @keydown="onTabKeydown($event, t.id)"
           >
-            <ServiceIcon :kind="t.kind" category="app" :name="t.title" :size="16" />
+            <Icon v-if="t.tabType === 'browser' && t.loading" name="refresh" :size="14" class="spin" style="color: var(--info)" />
+            <ServiceIcon v-else :kind="t.kind" category="app" :name="t.title" :size="16" />
+            <i
+              v-if="t.tabType === 'terminal'"
+              class="dot tab-term-dot"
+              :style="{ background: termDotColor(t.termStatus) }"
+              :title="t.termStatus || ''"
+            />
             <span class="ellipsis">{{ t.title }}</span>
+            <button class="ghost x" :aria-label="`关闭 ${t.title}`" @click.stop="closeTab(t.id)"><Icon name="x" :size="12" /></button>
+          </div>
+        </div>
+      </div>
+      <div v-if="state.tabs.length" class="all-tabs-wrap" @click.stop>
+        <button
+          class="ghost icon sm"
+          title="全部标签页 (Ctrl+Tab / Ctrl+1..9)"
+          aria-label="全部标签页"
+          @click="showTabMenu = !showTabMenu"
+        >
+          <Icon name="chevron-down" :size="15" />
+        </button>
+        <div v-if="showTabMenu" class="tab-dropdown card">
+          <div class="td-head muted">打开的标签页 ({{ 2 + state.tabs.length }})</div>
+          <button
+            class="td-item"
+            :class="{ on: state.activeTab === 'home' && state.view !== 'billing' }"
+            @click="clickVmNav(); showTabMenu = false"
+          >
+            <Icon name="monitor" :size="14" />
+            <span class="ellipsis grow">{{ homeTitle }}</span>
+          </button>
+          <button
+            class="td-item"
+            :class="{ on: state.activeTab === 'home' && state.view === 'billing' }"
+            @click="openBilling(); showTabMenu = false"
+          >
+            <Icon name="credit-card" :size="14" />
+            <span class="ellipsis grow">多云账单</span>
+          </button>
+          <div class="td-sep" />
+          <div
+            v-for="t in state.tabs"
+            :key="t.id"
+            class="td-item"
+            :class="{ on: state.activeTab === t.id }"
+            @click="state.activeTab = t.id; showTabMenu = false"
+          >
+            <ServiceIcon :kind="t.kind" category="app" :name="t.title" :size="14" />
+            <span class="ellipsis grow">{{ t.title }}</span>
             <button class="ghost x" :aria-label="`关闭 ${t.title}`" @click.stop="closeTab(t.id)"><Icon name="x" :size="12" /></button>
           </div>
         </div>
@@ -227,8 +336,22 @@ watch(
 .tab.on { background: var(--surface-1); color: var(--text-1); border-color: var(--border); position: relative; top: 1px; }
 .tab .ti { font-size: 13px; }
 .tab .tab-alert { width: 7px; height: 7px; margin-left: 2px; }
+.tab .tab-term-dot { width: 6px; height: 6px; }
 .tab .x { margin-left: auto; padding: 1px 5px; font-size: 11px; color: var(--text-2); opacity: .55; }
 .tab:hover .x, .tab.on .x, .tab:focus-within .x { opacity: 1; }
+.all-tabs-wrap { position: relative; margin-bottom: 5px; }
+.tab-dropdown {
+  position: absolute; right: 0; top: calc(100% + 6px); width: 260px; max-height: 360px; overflow-y: auto;
+  padding: 6px; z-index: 150; box-shadow: 0 16px 40px #000a; display: flex; flex-direction: column; gap: 2px;
+}
+.td-head { font-size: 11px; padding: 4px 8px 6px; }
+.td-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+.td-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border-radius: 6px;
+  border: 0; background: transparent; color: var(--text-2); font-size: 12.5px; cursor: pointer; text-align: left;
+}
+.td-item:hover { background: var(--surface-3); color: var(--text-1); }
+.td-item.on { background: rgba(59, 130, 246, 0.16); color: var(--text-1); }
 .tabbar > button { margin-bottom: 4px; font-size: 16px; }
 .content { flex: 1; min-height: 0; position: relative; }
 .home { height: 100%; overflow: auto; }

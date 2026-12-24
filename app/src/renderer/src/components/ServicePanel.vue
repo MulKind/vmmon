@@ -16,7 +16,18 @@ const busy = ref('')
 const logs = ref<string[]>([])
 const logBox = ref<HTMLDivElement>()
 const autoLogs = ref(false)
+const logQuery = ref('')
+const logErrorsOnly = ref(false)
 let logTimer: ReturnType<typeof setInterval> | null = null
+
+const filteredLogs = computed(() => {
+  const q = logQuery.value.trim().toLowerCase()
+  return logs.value.filter((line) => {
+    if (logErrorsOnly.value && !/error|fatal|panic|fail|warn|exception/i.test(line)) return false
+    if (q && !line.toLowerCase().includes(q)) return false
+    return true
+  })
+})
 
 const ov = reactive<ServiceOverride>({})
 function resetOv(): void {
@@ -53,18 +64,22 @@ async function act(a: 'start' | 'stop' | 'restart'): Promise<void> {
   }
 }
 
-async function loadLogs(): Promise<void> {
+async function loadLogs(forceScroll = false): Promise<void> {
+  const box = logBox.value
+  const wasNearBottom = forceScroll || !box || box.scrollHeight - box.scrollTop - box.clientHeight < 40
   try {
     logs.value = await window.api.logs(props.vmId, props.svcId, 300)
     await nextTick()
-    if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
+    if (wasNearBottom && logBox.value) {
+      logBox.value.scrollTop = logBox.value.scrollHeight
+    }
   } catch (e) {
     logs.value = ['加载日志失败: ' + errMsg(e)]
   }
 }
 
 watch(tab, (t) => {
-  if (t === 'logs') void loadLogs()
+  if (t === 'logs') void loadLogs(true)
 })
 watch(autoLogs, (on) => {
   if (logTimer) clearInterval(logTimer)
@@ -167,15 +182,20 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
       </div>
 
       <div v-else-if="tab === 'logs'" class="logs-wrap">
-        <div class="row" style="margin-bottom: 6px">
-          <button class="sm" @click="loadLogs"><Icon name="refresh" :size="12" /> 刷新</button>
+        <div class="row" style="margin-bottom: 6px; flex-wrap: wrap">
+          <button class="sm" @click="loadLogs(true)"><Icon name="refresh" :size="12" /> 刷新</button>
           <label class="row" style="margin: 0; cursor: pointer"><input v-model="autoLogs" type="checkbox" style="width: auto" /> 自动刷新</label>
+          <label class="row" style="margin: 0; cursor: pointer"><input v-model="logErrorsOnly" type="checkbox" style="width: auto" /> 仅看错误</label>
           <span class="grow" />
-          <span class="dim" style="font-size: 12px">{{ logs.length }} 行</span>
+          <span class="dim num" style="font-size: 12px">{{ filteredLogs.length }} / {{ logs.length }} 行</span>
+        </div>
+        <div class="log-search">
+          <Icon name="search" :size="13" class="muted" />
+          <input v-model="logQuery" placeholder="搜索日志关键字…" />
         </div>
         <div ref="logBox" class="logs mono">
-          <div v-for="(l, i) in logs" :key="i" :class="{ err: /error|fatal|panic/i.test(l), warn: /warn/i.test(l) }">{{ l }}</div>
-          <div v-if="!logs.length" class="dim">暂无日志（进程类服务不支持读取日志）</div>
+          <div v-for="(l, i) in filteredLogs" :key="i" :class="{ err: /error|fatal|panic/i.test(l), warn: /warn/i.test(l) }">{{ l }}</div>
+          <div v-if="!filteredLogs.length" class="dim">{{ logs.length ? '没有匹配的日志行' : '暂无日志（进程类服务不支持读取日志）' }}</div>
         </div>
       </div>
 
@@ -236,6 +256,8 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
 .kv b { font-weight: 500; word-break: break-all; }
 .cmd { font-size: 11.5px; color: #93c5fd; }
 .logs-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.log-search { display: flex; align-items: center; gap: 6px; padding: 0 8px; margin-bottom: 6px; background: var(--bg2); border: 1px solid var(--border2); border-radius: var(--radius-sm); }
+.log-search input { border: 0; background: transparent; padding: 5px 0; font-size: 12px; box-shadow: none; }
 .logs { flex: 1; min-height: 200px; overflow: auto; background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }
 .logs .err { color: #fca5a5; }
 .logs .warn { color: #fcd34d; }

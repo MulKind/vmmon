@@ -15,6 +15,14 @@ const hostEl = ref<HTMLDivElement>()
 const status = ref<'connecting' | 'connected' | 'closed' | 'error'>('connecting')
 const statusMsg = ref('正在连接…')
 const fontSize = ref(14)
+
+watch(
+  status,
+  (s) => {
+    props.tab.termStatus = s
+  },
+  { immediate: true }
+)
 const termId = ref<string | null>(null)
 const pasteConfirmText = ref<string | null>(null)
 

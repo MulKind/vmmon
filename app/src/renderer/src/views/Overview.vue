@@ -10,10 +10,39 @@ import Icon from '../components/Icon.vue'
 const editing = ref<VmConfig | null>(null)
 const adding = ref(false)
 const filter = ref('')
+const statusFilter = ref<'all' | 'online' | 'offline' | 'alert'>('all')
+const sortBy = ref<'default' | 'name' | 'status' | 'cpu'>('default')
 
 const vms = computed(() => {
   const q = filter.value.trim().toLowerCase()
-  return state.vms.filter((v) => !q || v.name.toLowerCase().includes(q) || v.host.toLowerCase().includes(q))
+  const list = state.vms.filter((v) => {
+    if (q && !v.name.toLowerCase().includes(q) && !v.host.toLowerCase().includes(q)) return false
+    const st = state.statuses[v.id]?.state
+    const c = healthCounts(v.id)
+    const hasBad = c.down + c.degraded > 0
+    if (statusFilter.value === 'online' && st !== 'connected') return false
+    if (statusFilter.value === 'offline' && st === 'connected') return false
+    if (statusFilter.value === 'alert' && !hasBad && st !== 'error' && st !== 'no-agent') return false
+    return true
+  })
+  if (sortBy.value === 'name') {
+    return [...list].sort((a, b) => a.name.localeCompare(b.name))
+  }
+  if (sortBy.value === 'status') {
+    const rank = (id: string): number => {
+      const s = state.statuses[id]?.state
+      if (s === 'error') return 0
+      if (s === 'no-agent') return 1
+      if (s === 'connected') return 2
+      if (s === 'connecting') return 3
+      return 4
+    }
+    return [...list].sort((a, b) => rank(a.id) - rank(b.id))
+  }
+  if (sortBy.value === 'cpu') {
+    return [...list].sort((a, b) => (state.metrics[b.id]?.cpu.percent ?? -1) - (state.metrics[a.id]?.cpu.percent ?? -1))
+  }
+  return list
 })
 
 const summary = computed(() => {
@@ -85,15 +114,45 @@ async function addDemo(): Promise<void> {
     <header class="top">
       <div>
         <h1>虚拟机总览</h1>
-        <div class="kpis num">
-          <span>共 <b>{{ summary.total }}</b> 台</span>
-          <span><i class="dot" style="background: var(--green)" /> 在线 <b>{{ summary.online }}</b></span>
-          <span>服务 <b>{{ summary.svc }}</b></span>
-          <span v-if="summary.bad" style="color: var(--red)"><i class="dot" style="background: var(--red)" /> 异常 <b>{{ summary.bad }}</b></span>
+        <div class="kpi-pills num">
+          <button class="kpill" :class="{ on: statusFilter === 'all' }" @click="statusFilter = 'all'">
+            <span class="muted">全部主机</span><b>{{ summary.total }}</b>
+          </button>
+          <button
+            class="kpill"
+            :class="{ on: statusFilter === 'online' }"
+            @click="statusFilter = statusFilter === 'online' ? 'all' : 'online'"
+          >
+            <i class="dot" style="background: var(--green)" /><span class="muted">在线</span><b>{{ summary.online }}</b>
+          </button>
+          <div class="kpill static">
+            <span class="muted">监控服务</span><b>{{ summary.svc }}</b>
+          </div>
+          <button
+            class="kpill"
+            :class="{ on: statusFilter === 'alert', hasbad: summary.bad > 0 }"
+            @click="statusFilter = statusFilter === 'alert' ? 'all' : 'alert'"
+          >
+            <i class="dot" :style="{ background: summary.bad > 0 ? 'var(--red)' : 'var(--gray)' }" />
+            <span class="muted">异常</span>
+            <b :style="{ color: summary.bad > 0 ? 'var(--danger)' : '' }">{{ summary.bad }}</b>
+          </button>
         </div>
       </div>
-      <div class="row">
-        <input v-model="filter" placeholder="搜索名称 / IP" style="width: 200px" />
+      <div class="row" style="flex-wrap: wrap">
+        <input v-model="filter" placeholder="搜索名称 / IP" style="width: 180px" />
+        <select v-model="statusFilter" aria-label="按状态筛选" style="width: 112px">
+          <option value="all">全部状态</option>
+          <option value="online">仅在线</option>
+          <option value="offline">离线/异常</option>
+          <option value="alert">有异常告警</option>
+        </select>
+        <select v-model="sortBy" aria-label="排序方式" style="width: 116px">
+          <option value="default">默认排序</option>
+          <option value="name">按名称</option>
+          <option value="status">按状态</option>
+          <option value="cpu">按 CPU 降序</option>
+        </select>
         <button @click="addDemo">＋ 演示 VM</button>
         <button class="primary" @click="adding = true">＋ 添加虚拟机</button>
       </div>
@@ -189,9 +248,16 @@ async function addDemo(): Promise<void> {
 .overview { padding: 22px 26px 40px; max-width: 1800px; margin: 0 auto; }
 .top { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 20px; gap: 16px; flex-wrap: wrap; }
 h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; }
-.kpis { display: flex; gap: 18px; color: var(--muted); font-size: 13px; align-items: center; }
-.kpis span { display: inline-flex; align-items: center; gap: 6px; }
-.kpis b { color: var(--text); }
+.kpi-pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.kpill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border-radius: var(--radius-md); background: var(--surface-2); border: 1px solid var(--border);
+  font-size: var(--fs-sm); color: var(--text-1);
+}
+.kpill.static { cursor: default; }
+.kpill.on { border-color: var(--blue); background: var(--info-bg); }
+.kpill.hasbad { border-color: var(--danger-border); }
+.kpill b { font-size: var(--fs-md); }
 .billing-strip { padding: 10px 16px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 16px; cursor: pointer; transition: border-color var(--dur-base) var(--ease-out), background var(--dur-base) var(--ease-out); flex-wrap: wrap; }
 .billing-strip:hover { border-color: var(--border2); background: var(--surface-3); }
 .billing-strip.strip-warn { border-color: var(--warn-border); background: var(--warn-bg); }

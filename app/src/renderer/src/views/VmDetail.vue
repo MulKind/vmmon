@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { Service, TopProc } from '@shared/types'
 import { EXPECTED_AGENT_VERSION, isAgentOutdated } from '@shared/agentVersion'
-import { state, vmById, goHome, openServiceTab, openTerminalTab, visibleServices, healthCounts, errMsg, toast } from '../store'
+import { state, vmById, goHome, openServiceTab, openTerminalTab, visibleServices, healthCounts, errMsg, toast, type Sample } from '../store'
 import {
   CATEGORY_LABEL,
   CONN_COLOR,
@@ -47,6 +47,65 @@ const editing = ref(false)
 const showTop = ref(false)
 const topProcs = ref<TopProc[]>([])
 const loadingTop = ref(false)
+
+// Chart time window (minutes) & pause toggle
+const chartWindowMin = ref<1 | 5 | 15>(5)
+const chartPaused = ref(false)
+const frozenHist = ref<Sample[]>([])
+
+function toggleChartPause(): void {
+  if (!chartPaused.value) {
+    frozenHist.value = hist.value.slice()
+    chartPaused.value = true
+  } else {
+    chartPaused.value = false
+  }
+}
+
+const displayedHist = computed(() => {
+  const src = chartPaused.value ? frozenHist.value : hist.value
+  const intervalMs = Math.max(500, state.settings?.metricsIntervalMs || 1000)
+  const maxPts = Math.max(30, Math.round((chartWindowMin.value * 60_000) / intervalMs))
+  return src.length > maxPts ? src.slice(src.length - maxPts) : src
+})
+
+// Resizable service drawer with persisted width
+const drawerWidth = ref(Math.min(680, Math.max(320, Number(localStorage.getItem('vmmon:drawerWidth')) || 400)))
+let resizingDrawer = false
+let resizeStartX = 0
+let resizeStartW = 400
+
+function onDrawerMouseMove(e: MouseEvent): void {
+  if (!resizingDrawer) return
+  const next = Math.min(680, Math.max(320, resizeStartW + (resizeStartX - e.clientX)))
+  drawerWidth.value = next
+}
+
+function onDrawerMouseUp(): void {
+  if (!resizingDrawer) return
+  resizingDrawer = false
+  window.removeEventListener('mousemove', onDrawerMouseMove)
+  window.removeEventListener('mouseup', onDrawerMouseUp)
+  try {
+    localStorage.setItem('vmmon:drawerWidth', String(Math.round(drawerWidth.value)))
+  } catch {
+    /* ignore */
+  }
+}
+
+function startResizeDrawer(e: MouseEvent): void {
+  e.preventDefault()
+  resizingDrawer = true
+  resizeStartX = e.clientX
+  resizeStartW = drawerWidth.value
+  window.addEventListener('mousemove', onDrawerMouseMove)
+  window.addEventListener('mouseup', onDrawerMouseUp)
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('mousemove', onDrawerMouseMove)
+  window.removeEventListener('mouseup', onDrawerMouseUp)
+})
 
 watch(
   () => props.vmId,
@@ -222,12 +281,26 @@ function handleOpen(s: Service): void {
             </div>
           </div>
 
+          <div class="chart-controls">
+            <span class="muted" style="font-size: 12px">实时趋势</span>
+            <div class="grow" />
+            <div class="seg num">
+              <button :class="{ on: chartWindowMin === 1 }" @click="chartWindowMin = 1">1 分钟</button>
+              <button :class="{ on: chartWindowMin === 5 }" @click="chartWindowMin = 5">5 分钟</button>
+              <button :class="{ on: chartWindowMin === 15 }" @click="chartWindowMin = 15">15 分钟</button>
+            </div>
+            <button class="sm" :class="{ primary: chartPaused }" @click="toggleChartPause">
+              <Icon :name="chartPaused ? 'play' : 'pause'" :size="12" />
+              {{ chartPaused ? '恢复实时' : '暂停刷新' }}
+            </button>
+          </div>
+
           <div class="charts-grid">
             <div class="chart-box card">
-              <div class="ct">CPU & 内存使用率 (实时)</div>
+              <div class="ct">CPU & 内存使用率{{ chartPaused ? ' (已暂停)' : ' (实时)' }}</div>
               <div class="cb">
                 <MetricChart
-                  :samples="hist"
+                  :samples="displayedHist"
                   unit="pct"
                   :max="100"
                   :series="[
@@ -241,7 +314,7 @@ function handleOpen(s: Service): void {
               <div class="ct">网络上下行速率</div>
               <div class="cb">
                 <MetricChart
-                  :samples="hist"
+                  :samples="displayedHist"
                   unit="rate"
                   :series="[
                     { key: 'rx', name: '下行 RX', color: '#22d3ee' },
@@ -254,7 +327,7 @@ function handleOpen(s: Service): void {
               <div class="ct">磁盘读写速率 · 运行时长 {{ fmtDuration(m.uptime) }}</div>
               <div class="cb">
                 <MetricChart
-                  :samples="hist"
+                  :samples="displayedHist"
                   unit="rate"
                   :series="[
                     { key: 'dr', name: '磁盘读', color: '#10b981' },
@@ -328,7 +401,8 @@ function handleOpen(s: Service): void {
       </div>
 
       <!-- Right drawer for selected service details / logs / actions -->
-      <aside v-if="activeSvcId" class="drawer card">
+      <aside v-if="activeSvcId" class="drawer card" :style="{ width: drawerWidth + 'px' }">
+        <div class="drawer-resizer" title="拖拽调整宽度" @mousedown="startResizeDrawer" />
         <ServicePanel :vm-id="vmId" :svc-id="activeSvcId" @close="activeSvcId = null" />
       </aside>
     </div>
@@ -388,9 +462,13 @@ function handleOpen(s: Service): void {
 .banner.err { border-color: var(--danger-border); background: var(--danger-bg); }
 .banner p { margin: 4px 0 0; font-size: 12.5px; }
 
-.workspace { flex: 1; min-height: 0; display: flex; gap: 14px; }
+.workspace { flex: 1; min-height: 0; display: flex; gap: 14px; position: relative; }
 .main-col { flex: 1; min-width: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding-right: 4px; }
-.drawer { width: 400px; flex: none; height: 100%; overflow: hidden; }
+.drawer { width: 400px; flex: none; height: 100%; overflow: hidden; position: relative; }
+.drawer-resizer { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 4; }
+.drawer-resizer:hover { background: rgba(59, 130, 246, 0.35); }
+.chart-controls { display: flex; align-items: center; gap: 8px; }
+.chart-controls .seg button { padding: 2px 9px; font-size: 12px; }
 
 .metrics-sec { display: flex; flex-direction: column; gap: 12px; }
 .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
