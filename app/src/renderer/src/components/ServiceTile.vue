@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Service } from '@shared/types'
 import ServiceIcon from './ServiceIcon.vue'
+import Icon from './Icon.vue'
 import { HEALTH_COLOR, HEALTH_LABEL, SOURCE_LABEL, fmtBytes, fmtPct } from '../util'
 
 defineProps<{ svc: Service; selected?: boolean }>()
@@ -35,8 +36,8 @@ const emit = defineEmits<{ open: []; details: [] }>()
     <div v-if="svc.container && svc.container.cpu_percent != null" class="res dim">
       CPU {{ fmtPct(svc.container.cpu_percent) }} · {{ fmtBytes(svc.container.mem_bytes) }}
     </div>
-    <button class="ghost icon sm det" title="详情 / 日志 / 设置" @click.stop="emit('details')">ⓘ</button>
-    <span v-if="svc.web" class="go">↗</span>
+    <button class="ghost icon sm det" title="详情 / 日志 / 设置" aria-label="详情、日志与设置" @click.stop="emit('details')"><Icon name="info" :size="13" /></button>
+    <span v-if="svc.web" class="go" title="可在内置浏览器打开"><Icon name="external-link" :size="12" /></span>
   </div>
 </template>
 

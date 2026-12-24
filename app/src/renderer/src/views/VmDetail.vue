@@ -20,6 +20,9 @@ import ServiceTile from '../components/ServiceTile.vue'
 import ServicePanel from '../components/ServicePanel.vue'
 import InstallDialog from '../components/InstallDialog.vue'
 import VmDialog from '../components/VmDialog.vue'
+import Icon from '../components/Icon.vue'
+import StatusDot from '../components/StatusDot.vue'
+import BaseModal from '../components/BaseModal.vue'
 
 const props = defineProps<{ vmId: string }>()
 
@@ -112,7 +115,7 @@ function handleOpen(s: Service): void {
   <div v-if="vm" class="detail">
     <!-- Top header & breadcrumb -->
     <header class="bar-top">
-      <button class="ghost" @click="goHome">← 返回总览</button>
+      <button class="ghost" @click="goHome"><Icon name="arrow-left" :size="15" /> 返回总览</button>
       <span class="os" :style="{ color: osI.color }">
         <svg viewBox="0 0 24 24" width="18" height="18"><path :d="osI.path" fill="currentColor" /></svg>
       </span>
@@ -124,7 +127,7 @@ function handleOpen(s: Service): void {
         <div class="sub mono">
           {{ vm.kind === 'demo' ? 'demo-host' : `${vm.username}@${vm.host}:${vm.port}` }}
           <template v-if="info">
-            · {{ info.os }} · {{ info.cpu_model }} ({{ info.cpu_count }} 核) · Agent v{{ info.agent_version }}
+            · {{ info.os }} · {{ info.cpu_count }} 核 · Agent v{{ info.agent_version }}
           </template>
         </div>
       </div>
@@ -134,25 +137,19 @@ function handleOpen(s: Service): void {
       </span>
       <div class="grow" />
       <button
-        class="primary"
+        :class="{ primary: st?.state !== 'no-agent' && !agentOutdated }"
         :disabled="vm.kind === 'demo'"
         :title="vm.kind === 'demo' ? '演示虚拟机不支持 SSH 终端' : '通过独立 SSH 连接打开交互式服务器控制台'"
         @click="openTerminalTab(vmId)"
       >
-        <span class="mono">&gt;_</span> SSH 终端
+        <Icon name="terminal" :size="14" /> SSH 终端
       </button>
-      <button v-if="online" @click="openTop">进程 Top</button>
-      <button v-if="vm.kind === 'ssh'" :class="{ primary: st?.state === 'no-agent' || agentOutdated }" @click="installing = true">
-        {{
-          st?.state === 'no-agent'
-            ? '⚡ 一键安装 Agent'
-            : agentOutdated
-              ? `⬆ 升级 Agent (v${EXPECTED_AGENT_VERSION})`
-              : '重装 Agent'
-        }}
+      <button v-if="online" @click="openTop"><Icon name="activity" :size="14" /> 进程 Top</button>
+      <button v-if="vm.kind === 'ssh' && st?.state !== 'no-agent' && !agentOutdated" @click="installing = true">
+        <Icon name="zap" :size="14" /> 重装 Agent
       </button>
-      <button @click="reconnect">⟳ 重连</button>
-      <button @click="editing = true">✎ 编辑</button>
+      <button @click="reconnect"><Icon name="refresh" :size="14" /> 重连</button>
+      <button @click="editing = true"><Icon name="pencil" :size="14" /> 编辑</button>
     </header>
 
     <!-- No-agent / error / outdated-agent banner -->
@@ -160,21 +157,20 @@ function handleOpen(s: Service): void {
       <div>
         <b>该虚拟机尚未运行 VMMon Agent</b>
         <p class="muted">
-          SSH 已连接成功！点击右侧「一键安装 Agent」，软件会自动上传单文件 Python Agent（仅使用标准库，只监听
-          <span class="mono">127.0.0.1:9527</span>）并启动 systemd 服务。
+          SSH 已就绪，安装单文件 Python Agent（仅监听 <span class="mono">127.0.0.1:9527</span>）后即可采集指标与发现服务。
         </p>
       </div>
-      <button class="primary" @click="installing = true">⚡ 一键安装 Agent</button>
+      <button class="primary" @click="installing = true"><Icon name="zap" :size="14" /> 一键安装 Agent</button>
     </div>
 
     <div v-else-if="agentOutdated" class="banner warn card">
       <div>
-        <b>发现新版监控 Agent（当前 v{{ info?.agent_version }} → 最新 v{{ EXPECTED_AGENT_VERSION }}）</b>
+        <b>发现新版监控 Agent（v{{ info?.agent_version }} → v{{ EXPECTED_AGENT_VERSION }}）</b>
         <p class="muted">
-          新版 Agent 支持线程池并发容器统计与健康探测、<span class="mono">/proc/net/sockstat</span> 低开销采样、UDP 服务（如 WireGuard）自动发现以及 systemd 资源与权限加固，覆盖升级不会重置现有配置或中断业务。
+          覆盖升级不会重置配置或中断业务，包含并发采集、低开销 sockstat 与 UDP 服务发现。
         </p>
       </div>
-      <button class="primary" @click="installing = true">⬆ 一键升级 Agent</button>
+      <button class="primary" @click="installing = true"><Icon name="arrow-up-circle" :size="14" /> 一键升级 Agent</button>
     </div>
 
     <div v-else-if="st?.state === 'error'" class="banner err card">
@@ -182,7 +178,7 @@ function handleOpen(s: Service): void {
         <b>连接异常</b>
         <p class="muted">{{ st.message }}</p>
       </div>
-      <button @click="reconnect">⟳ 立即重试</button>
+      <button @click="reconnect"><Icon name="refresh" :size="14" /> 立即重试</button>
     </div>
 
     <div class="workspace">
@@ -284,24 +280,23 @@ function handleOpen(s: Service): void {
         <!-- Level 2: Service Icon Wall -->
         <section class="services-sec">
           <div class="svc-toolbar">
-            <div class="row" style="gap: 12px">
+            <div class="row" style="gap: 10px">
               <h3 style="margin: 0; font-size: 16px">部署的云服务 ({{ filteredServices.length }})</h3>
-              <span class="hint muted">点击有 ↗ 标记的服务图标即可在软件内置浏览器中打开后台，点击右上角 ⓘ 查看日志与控制</span>
             </div>
             <div class="row" style="flex-wrap: wrap">
-              <div class="seg">
+              <div class="seg num">
                 <button :class="{ on: healthFilter === 'all' }" @click="healthFilter = 'all'">全部</button>
                 <button :class="{ on: healthFilter === 'healthy' }" @click="healthFilter = 'healthy'">
-                  🟢 正常 ({{ counts.healthy || 0 }})
+                  <StatusDot color="var(--green)" :label="`正常 (${counts.healthy || 0})`" :size="7" />
                 </button>
                 <button v-if="counts.degraded" :class="{ on: healthFilter === 'degraded' }" @click="healthFilter = 'degraded'">
-                  🟡 缓慢 ({{ counts.degraded }})
+                  <StatusDot color="var(--yellow)" :label="`缓慢 (${counts.degraded})`" :size="7" />
                 </button>
                 <button v-if="counts.down" :class="{ on: healthFilter === 'down' }" @click="healthFilter = 'down'">
-                  🔴 宕机 ({{ counts.down }})
+                  <StatusDot color="var(--red)" :label="`宕机 (${counts.down})`" :size="7" />
                 </button>
                 <button v-if="counts.stopped" :class="{ on: healthFilter === 'stopped' }" @click="healthFilter = 'stopped'">
-                  ⚪ 已停止 ({{ counts.stopped }})
+                  <StatusDot color="var(--gray)" :label="`已停止 (${counts.stopped})`" :size="7" />
                 </button>
               </div>
               <select v-model="catFilter" style="width: 130px">
@@ -339,12 +334,12 @@ function handleOpen(s: Service): void {
     </div>
 
     <!-- Top processes modal -->
-    <div v-if="showTop" class="modal-mask" @mousedown.self="showTop = false">
-      <div class="modal" style="width: 720px">
-        <header>
+    <BaseModal v-if="showTop" title="进程资源占用 Top 15" width="720px" @close="showTop = false">
+      <template #default="{ titleId }">
+        <header :id="titleId">
           进程资源占用 Top 15 · {{ vm.name }}
           <span class="grow" />
-          <button class="sm" :disabled="loadingTop" @click="openTop">⟳ 刷新</button>
+          <button class="sm" :disabled="loadingTop" @click="openTop"><Icon name="refresh" :size="12" :class="{ spin: loadingTop }" /> 刷新</button>
         </header>
         <div class="body">
           <table class="tbl">
@@ -353,8 +348,8 @@ function handleOpen(s: Service): void {
                 <th>PID</th>
                 <th>进程</th>
                 <th>用户</th>
-                <th>CPU</th>
-                <th>内存</th>
+                <th style="text-align: right">CPU</th>
+                <th style="text-align: right">内存</th>
                 <th>命令行</th>
               </tr>
             </thead>
@@ -363,8 +358,8 @@ function handleOpen(s: Service): void {
                 <td class="mono">{{ p.pid }}</td>
                 <td><b>{{ p.name }}</b></td>
                 <td class="muted">{{ p.user }}</td>
-                <td :style="{ color: pctColor(p.cpu_percent) }">{{ fmtPct(p.cpu_percent) }}</td>
-                <td>{{ fmtBytes(p.mem_bytes) }}</td>
+                <td style="text-align: right" :style="{ color: pctColor(p.cpu_percent) }">{{ fmtPct(p.cpu_percent) }}</td>
+                <td style="text-align: right">{{ fmtBytes(p.mem_bytes) }}</td>
                 <td class="mono muted ellipsis" style="max-width: 280px" :title="p.cmdline">{{ p.cmdline }}</td>
               </tr>
             </tbody>
@@ -373,8 +368,8 @@ function handleOpen(s: Service): void {
         <footer>
           <button @click="showTop = false">关闭</button>
         </footer>
-      </div>
-    </div>
+      </template>
+    </BaseModal>
 
     <InstallDialog v-if="installing" :vm-id="vmId" :vm-name="vm.name" @close="installing = false" />
     <VmDialog v-if="editing" :vm="vm" @close="editing = false" />
@@ -388,9 +383,9 @@ function handleOpen(s: Service): void {
 .title h2 { margin: 0; font-size: 17px; font-weight: 600; }
 .title .sub { font-size: 12px; color: var(--muted); }
 .badge.demo { font-size: 10px; padding: 0 6px; color: var(--purple); border-color: #4c2a7a; }
-.banner { padding: 14px 18px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex: none; }
-.banner.warn { border-color: #854d0e; background: #1c1608; }
-.banner.err { border-color: #7f1d1d; background: #220f14; }
+.banner { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex: none; }
+.banner.warn { border-color: var(--warn-border); background: var(--warn-bg); }
+.banner.err { border-color: var(--danger-border); background: var(--danger-bg); }
 .banner p { margin: 4px 0 0; font-size: 12.5px; }
 
 .workspace { flex: 1; min-height: 0; display: flex; gap: 14px; }
@@ -398,13 +393,13 @@ function handleOpen(s: Service): void {
 .drawer { width: 400px; flex: none; height: 100%; overflow: hidden; }
 
 .metrics-sec { display: flex; flex-direction: column; gap: 12px; }
-.kpi-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
 .kpi { padding: 11px 14px; display: flex; flex-direction: column; gap: 6px; }
-.kl { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; color: var(--muted); }
-.kl b { font-size: 16px; color: var(--text); }
+.kl { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; color: var(--text-2); }
+.kl b { font-size: 16px; color: var(--text-1); }
 .ks { font-size: 11.5px; }
 
-.charts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
 .chart-box { padding: 10px 12px; display: flex; flex-direction: column; height: 185px; }
 .ct { font-size: 12px; color: var(--muted); font-weight: 600; }
 .cb { flex: 1; min-height: 0; }

@@ -6,6 +6,8 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import type { Tab } from '../store'
 import { errMsg, openVm, toast, vmById } from '../store'
+import Icon from './Icon.vue'
+import BaseModal from './BaseModal.vue'
 
 const props = defineProps<{ tab: Tab; active: boolean }>()
 
@@ -348,7 +350,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="ttab">
     <div class="bar">
-      <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)">🖥️ VM</button>
+      <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)"><Icon name="monitor" :size="14" /> VM</button>
       <span class="badge" :class="status">
         <i class="dot" :class="{ pulse: status === 'connected' }" />
         {{ statusMsg }}
@@ -363,25 +365,30 @@ onBeforeUnmount(() => {
       </span>
       <span class="grow" />
       <span class="dim hint">选中 Ctrl+C 复制 · 右键复制/粘贴</span>
-      <button class="ghost sm" title="缩小字号" @click="adjustFont(-1)">A-</button>
-      <span class="dim mono" style="font-size: 11.5px">{{ fontSize }}px</span>
-      <button class="ghost sm" title="放大字号" @click="adjustFont(1)">A+</button>
+      <div class="seg font-seg">
+        <button title="缩小字号" @click="adjustFont(-1)">A-</button>
+        <span class="dim mono font-px">{{ fontSize }}</span>
+        <button title="放大字号" @click="adjustFont(1)">A+</button>
+      </div>
       <button class="ghost sm" title="清屏" @click="clearScreen">清空</button>
       <button
         :class="status === 'closed' || status === 'error' ? 'primary sm' : 'sm'"
         :disabled="status === 'connecting'"
         @click="connect"
       >
-        <span :class="{ spin: status === 'connecting' }">⟳</span> 重新连接
+        <Icon name="refresh" :size="13" :class="{ spin: status === 'connecting' }" /> 重新连接
       </button>
     </div>
 
     <div ref="hostEl" class="term-host" @contextmenu.prevent="handleContextMenu" />
 
     <!-- Multi-line paste safety confirmation modal -->
-    <div v-if="pasteConfirmText !== null" class="modal-mask" @mousedown.self="cancelPaste">
-      <div class="modal" style="width: 560px">
-        <header>⚠️ 确认粘贴多行文本（共 {{ pasteLineCount }} 行）</header>
+    <BaseModal v-if="pasteConfirmText !== null" title="确认粘贴多行文本" width="560px" @close="cancelPaste">
+      <template #default="{ titleId }">
+        <header :id="titleId" class="row">
+          <Icon name="alert" :size="17" style="color: var(--warn)" />
+          <span>确认粘贴多行文本（共 {{ pasteLineCount }} 行）</span>
+        </header>
         <div class="body">
           <div class="muted" style="font-size: 12.5px">
             剪贴板包含换行符，直接粘贴到终端可能会立即依次执行其中的命令。请确认内容无误后再粘贴：
@@ -392,8 +399,8 @@ onBeforeUnmount(() => {
           <button @click="cancelPaste">取消</button>
           <button class="primary" @click="confirmPaste">确认粘贴</button>
         </footer>
-      </div>
-    </div>
+      </template>
+    </BaseModal>
   </div>
 </template>
 
@@ -402,6 +409,9 @@ onBeforeUnmount(() => {
 .bar { height: 42px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .target { font-size: 12px; }
 .hint { font-size: 11.5px; }
+.font-seg { align-items: center; }
+.font-seg button { padding: 2px 7px; font-size: 12px; }
+.font-px { font-size: 11px; padding: 0 4px; }
 .badge.connected { color: var(--green); }
 .badge.connected .dot { background: var(--green); }
 .badge.connecting { color: var(--blue); }

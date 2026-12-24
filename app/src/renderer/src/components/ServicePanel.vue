@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch, nextTick } from 'vue'
 import type { ServiceOverride } from '@shared/types'
-import { state, vmById, openServiceTab, openTerminalTab, errMsg, toast } from '../store'
+import { state, vmById, openServiceTab, openTerminalTab, errMsg, toast, askConfirm } from '../store'
 import ServiceIcon from './ServiceIcon.vue'
+import Icon from './Icon.vue'
 import { CATEGORY_LABEL, HEALTH_COLOR, HEALTH_LABEL, SOURCE_LABEL, fmtBytes, fmtDuration, fmtPct } from '../util'
 
 const props = withDefaults(defineProps<{ vmId: string; svcId: string; compact?: boolean; hideOpen?: boolean }>(), { compact: false, hideOpen: false })
@@ -32,7 +33,15 @@ watch(() => props.svcId, () => {
 
 async function act(a: 'start' | 'stop' | 'restart'): Promise<void> {
   const label = { start: '启动', stop: '停止', restart: '重启' }[a]
-  if (a !== 'start' && !confirm(`确定要${label}「${svc.value?.display_name}」吗？`)) return
+  if (a !== 'start') {
+    const ok = await askConfirm({
+      title: `${label}服务「${svc.value?.display_name}」`,
+      message: a === 'stop' ? '停止后该服务将暂时不可访问，确定要继续吗？' : '重启期间服务会有短暂中断，确定要继续吗？',
+      confirmText: `确认${label}`,
+      danger: a === 'stop'
+    })
+    if (!ok) return
+  }
   busy.value = a
   try {
     const r = await window.api.action(props.vmId, props.svcId, a)
@@ -97,11 +106,11 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
             <span class="badge">{{ CATEGORY_LABEL[svc.category] || svc.category }}</span>
           </div>
         </div>
-        <button v-if="!compact" class="ghost icon" @click="emit('close')">✕</button>
+        <button v-if="!compact" class="ghost icon" aria-label="关闭详情面板" @click="emit('close')"><Icon name="x" :size="15" /></button>
       </div>
 
       <div class="actions">
-        <button v-if="svc.web && !hideOpen" class="primary sm" @click="openServiceTab(vmId, svc)">↗ 打开后台</button>
+        <button v-if="svc.web && !hideOpen" class="primary sm" @click="openServiceTab(vmId, svc)"><Icon name="external-link" :size="13" /> 打开后台</button>
         <button
           v-if="svc.source === 'docker' && svc.status === 'running' && svc.container?.id"
           class="sm"
@@ -109,12 +118,12 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
           :title="vm?.kind === 'demo' ? '演示虚拟机不支持容器终端' : '通过独立 SSH 通道进入容器交互 Shell'"
           @click="openTerminalTab(vmId, { containerId: svc.container.id, containerName: svc.display_name })"
         >
-          <span class="mono">&gt;_</span> 进入容器
+          <Icon name="terminal" :size="13" /> 进入容器
         </button>
         <template v-if="canControl">
-          <button class="sm" :disabled="!!busy || svc.status === 'running'" @click="act('start')">▶ 启动</button>
-          <button class="sm" :disabled="!!busy" @click="act('restart')"><span :class="{ spin: busy === 'restart' }">⟳</span> 重启</button>
-          <button class="sm danger" :disabled="!!busy || svc.status === 'stopped'" @click="act('stop')">■ 停止</button>
+          <button class="sm" :disabled="!!busy || svc.status === 'running'" @click="act('start')"><Icon name="play" :size="12" /> 启动</button>
+          <button class="sm" :disabled="!!busy" @click="act('restart')"><Icon name="refresh" :size="12" :class="{ spin: busy === 'restart' }" /> 重启</button>
+          <button class="sm danger" :disabled="!!busy || svc.status === 'stopped'" @click="act('stop')"><Icon name="square" :size="11" /> 停止</button>
         </template>
       </div>
 
@@ -159,7 +168,7 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
 
       <div v-else-if="tab === 'logs'" class="logs-wrap">
         <div class="row" style="margin-bottom: 6px">
-          <button class="sm" @click="loadLogs">⟳ 刷新</button>
+          <button class="sm" @click="loadLogs"><Icon name="refresh" :size="12" /> 刷新</button>
           <label class="row" style="margin: 0; cursor: pointer"><input v-model="autoLogs" type="checkbox" style="width: auto" /> 自动刷新</label>
           <span class="grow" />
           <span class="dim" style="font-size: 12px">{{ logs.length }} 行</span>

@@ -6,7 +6,9 @@ import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/compon
 import { CanvasRenderer } from 'echarts/renderers'
 import type { CloudBillingAccount, CloudBillingSummary, CloudProvider } from '@shared/types'
 import { state, goHome, openGcpConsoleTab, errMsg, toast } from '../store'
+import { fmtMoney, readCssVar } from '../util'
 import CloudBillingDialog from '../components/CloudBillingDialog.vue'
+import Icon from '../components/Icon.vue'
 
 echarts.use([BarChart, LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 
@@ -87,11 +89,7 @@ const currencyGroups = computed(() => {
 })
 
 function money(val: number | null | undefined, cur?: string): string {
-  if (val == null || isNaN(val)) return '—'
-  const c = (cur || bs.value?.currency || 'USD').toUpperCase()
-  const sym = CURRENCY_SYM[c] || c + ' '
-  const sign = val < -0.004 ? '-' : ''
-  return `${sign}${sym}${Math.abs(val).toFixed(2)}`
+  return fmtMoney(val, cur || bs.value?.currency || 'USD')
 }
 
 function fmtYm(ym: string | undefined): string {
@@ -261,39 +259,46 @@ function renderChart(): void {
   }
   const trend = bs.value.dailyTrend
   const cur = bs.value.currency || 'USD'
+  const cText = readCssVar('--text-2', '#94a3b8')
+  const cBorder = readCssVar('--border', '#1f2c47')
+  const cGrid = readCssVar('--surface-3', '#16213a')
+  const cGross = readCssVar('--chart-1', '#3b82f6')
+  const cPromo = readCssVar('--chart-5', '#10b981')
+  const cNet = readCssVar('--chart-2', '#a855f7')
+  const numFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
   chart.value.setOption(
     {
       backgroundColor: 'transparent',
       tooltip: {
         trigger: 'axis',
         backgroundColor: '#0f172aee',
-        borderColor: '#334155',
+        borderColor: cBorder,
         textStyle: { color: '#e2e8f0', fontSize: 12 },
         valueFormatter: (v: unknown) => money(Number(v), cur)
       },
       legend: {
         top: 0,
         right: 8,
-        textStyle: { color: '#94a3b8', fontSize: 11.5 },
+        textStyle: { color: cText, fontSize: 11.5 },
         itemWidth: 12,
         itemHeight: 8
       },
-      grid: { top: 32, left: 56, right: 16, bottom: 26 },
+      grid: { top: 32, left: 64, right: 16, bottom: 26 },
       xAxis: {
         type: 'category',
         data: trend.map((d) => d.date.slice(5)),
-        axisLine: { lineStyle: { color: '#334155' } },
-        axisLabel: { color: '#94a3b8', fontSize: 11 }
+        axisLine: { lineStyle: { color: cBorder } },
+        axisLabel: { color: cText, fontSize: 11 }
       },
       yAxis: {
         type: 'value',
-        splitLine: { lineStyle: { color: '#1e293b' } },
-        axisLabel: { color: '#94a3b8', fontSize: 11, formatter: (v: number) => `${CURRENCY_SYM[cur] || ''}${v}` }
+        splitLine: { lineStyle: { color: cGrid } },
+        axisLabel: { color: cText, fontSize: 11, formatter: (v: number) => `${CURRENCY_SYM[cur] || ''}${numFmt.format(v)}` }
       },
       series: [
-        { name: '原始消费', type: 'bar', barMaxWidth: 16, itemStyle: { color: '#3b82f6aa', borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
-        { name: '赠金/优惠抵扣', type: 'bar', barMaxWidth: 16, itemStyle: { color: '#22c55eaa', borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
-        { name: '实际净应付', type: 'line', smooth: true, symbolSize: 5, lineStyle: { width: 2, color: '#f59e0b' }, itemStyle: { color: '#f59e0b' }, data: trend.map((d) => Number(d.net.toFixed(2))) }
+        { name: '原始消费', type: 'bar', barMaxWidth: 16, itemStyle: { color: cGross, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
+        { name: '赠金/优惠抵扣', type: 'bar', barMaxWidth: 16, itemStyle: { color: cPromo, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
+        { name: '实际净应付', type: 'line', smooth: false, symbolSize: 5, lineStyle: { width: 2, color: cNet }, itemStyle: { color: cNet }, data: trend.map((d) => Number(d.net.toFixed(2))) }
       ]
     },
     true
@@ -327,24 +332,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="billing">
+  <div class="billing num">
     <header class="bar-top">
-      <button class="ghost" @click="goHome">← 返回虚拟机</button>
+      <button class="ghost" @click="goHome"><Icon name="arrow-left" :size="15" /> 返回虚拟机</button>
       <div class="title">
         <h2>
-          💳 多云账单与预算中心
+          <Icon name="credit-card" :size="20" style="color: var(--info)" /> 多云账单与预算中心
           <span v-if="accounts.length" class="badge">{{ accounts.length }} 个云账户</span>
         </h2>
         <div class="sub muted">
-          统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云 消费、赠金/代金券余额与月度预算告警（按币种精确分列）
+          支持 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云，按币种精确分列
         </div>
       </div>
       <div class="grow" />
       <div class="row">
         <button v-if="accounts.length" :disabled="refreshing" @click="refreshAll">
-          <span :class="{ spin: refreshing }">⟳</span> 刷新全部
+          <Icon name="refresh" :size="14" :class="{ spin: refreshing }" /> 刷新全部
         </button>
-        <button class="primary" @click="openAddDialog">＋ 添加云账户</button>
+        <button class="primary" @click="openAddDialog"><Icon name="plus" :size="14" /> 添加云账户</button>
       </div>
     </header>
 
@@ -356,7 +361,7 @@ onBeforeUnmount(() => {
         class="alert-banner card"
         :class="a.level"
       >
-        <span class="alert-ico">{{ a.level === 'critical' ? '🚨' : '⚠️' }}</span>
+        <Icon name="alert" :size="17" :style="{ color: a.level === 'critical' ? 'var(--danger)' : 'var(--warn)' }" />
         <div class="grow">
           <b>{{ a.title }}</b>
           <div class="muted" style="font-size: 12.5px">{{ a.message }}</div>
@@ -367,14 +372,14 @@ onBeforeUnmount(() => {
 
     <!-- Empty Onboarding -->
     <div v-if="!accounts.length" class="empty card">
-      <div class="big">☁️</div>
+      <div class="big"><Icon name="credit-card" :size="44" style="color: var(--text-3)" /></div>
       <h2>统一管理你的多云账单、赠金余额与月度预算告警</h2>
       <p class="muted">
         原生支持 <b>GCP (BigQuery)</b>、<b>AWS (Cost Explorer)</b>、<b>Azure (Cost Management)</b>、<b>阿里云 (BSSOpenApi)</b>、<b>腾讯云 (Billing v3)</b> 与 <b>华为云 (BSS v2)</b>，全部采用只读 API 与系统级加密存储，支持月度预算超支桌面通知告警。
       </p>
       <div class="row" style="justify-content: center; flex-wrap: wrap; gap: 10px">
-        <button class="primary" @click="openAddDialog">＋ 添加第一个云账户</button>
-        <button @click="addDemoSuite">👀 一键生成多云演示效果</button>
+        <button class="primary" @click="openAddDialog"><Icon name="plus" :size="14" /> 添加第一个云账户</button>
+        <button @click="addDemoSuite">一键生成多云演示效果</button>
       </div>
     </div>
 
@@ -382,7 +387,7 @@ onBeforeUnmount(() => {
       <!-- Account Switcher Bar -->
       <div class="acct-tabs">
         <button class="atab" :class="{ on: activeView === 'all' }" @click="activeView = 'all'">
-          🌐 全部云总览 ({{ accounts.length }})
+          <Icon name="globe" :size="14" /> 全部云总览 ({{ accounts.length }})
         </button>
         <button
           v-for="acc in accounts"
@@ -450,8 +455,8 @@ onBeforeUnmount(() => {
               <b class="ellipsis" style="font-size: 14.5px">{{ acc.name }}</b>
               <span v-if="acc.mode === 'demo'" class="badge demo">演示</span>
               <span class="grow" />
-              <button class="ghost sm" title="刷新" @click="refreshOne(acc)">⟳</button>
-              <button class="ghost sm" title="配置" @click="openEditDialog(acc)">⚙</button>
+              <button class="ghost sm icon" title="刷新" aria-label="刷新账单" @click="refreshOne(acc)"><Icon name="refresh" :size="13" /></button>
+              <button class="ghost sm icon" title="配置" aria-label="配置账单账户" @click="openEditDialog(acc)"><Icon name="settings" :size="13" /></button>
             </div>
 
             <template v-if="summariesMap[acc.id]">
@@ -511,9 +516,9 @@ onBeforeUnmount(() => {
             <div v-else class="dim" style="padding: 16px 0; font-size: 12.5px">尚未拉取账单数据，点击 ⟳ 立即刷新或 ⚙ 配置密钥。</div>
 
             <div class="row" style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border)">
-              <button class="sm" @click="activeView = acc.id">查看详情 →</button>
+              <button class="sm" @click="activeView = acc.id">查看详情 <Icon name="arrow-right" :size="13" /></button>
               <span class="grow" />
-              <button class="ghost sm" @click="openProviderConsole(acc)">🌐 官方控制台</button>
+              <button class="ghost sm" @click="openProviderConsole(acc)"><Icon name="external-link" :size="13" /> 官方控制台</button>
             </div>
           </div>
         </div>
@@ -531,30 +536,30 @@ onBeforeUnmount(() => {
           </span>
           <span class="grow" />
           <button v-if="selectedAccount.provider === 'gcp'" class="sm" @click="openProviderConsole(selectedAccount, true)">
-            🎁 内置浏览器查赠金页
+            <Icon name="gift" :size="13" /> 内置浏览器查赠金页
           </button>
-          <button class="sm" @click="openProviderConsole(selectedAccount)">🌐 官方账单控制台</button>
-          <button class="sm" :disabled="refreshing" @click="refreshOne(selectedAccount)">⟳ 刷新</button>
-          <button class="sm primary" @click="openEditDialog(selectedAccount)">⚙ 账户与预算设置</button>
+          <button class="sm" @click="openProviderConsole(selectedAccount)"><Icon name="external-link" :size="13" /> 官方账单控制台</button>
+          <button class="sm" :disabled="refreshing" @click="refreshOne(selectedAccount)"><Icon name="refresh" :size="13" :class="{ spin: refreshing }" /> 刷新</button>
+          <button class="sm" @click="openEditDialog(selectedAccount)"><Icon name="settings" :size="13" /> 账户与预算设置</button>
         </div>
 
         <template v-if="bs">
           <div v-for="(w, i) in bs.warnings" :key="i" class="warn-strip card">
-            <span>ℹ️ {{ w }}</span>
+            <span class="row"><Icon name="info" :size="14" style="color: var(--info)" /> {{ w }}</span>
             <button
               v-if="selectedAccount.provider === 'gcp' && extractUrl(w)"
               class="sm"
               @click="openGcpConsoleTab(extractUrl(w)!, '启用 GCP API')"
             >
-              🌐 内置浏览器打开
+              <Icon name="external-link" :size="13" /> 内置浏览器打开
             </button>
           </div>
 
           <!-- 4 KPI Cards -->
           <div class="kpi-grid">
             <div class="kpi card highlight">
-              <div class="kl">🎁 剩余可用赠金 / 代金券</div>
-              <div class="kv mono" style="color: var(--green)">{{ money(bs.totalCreditRemaining, bs.currency) }}</div>
+              <div class="kl"><Icon name="gift" :size="14" style="color: var(--ok)" /> 剩余可用赠金 / 代金券</div>
+              <div class="kv" style="color: var(--green)">{{ money(bs.totalCreditRemaining, bs.currency) }}</div>
               <div class="ks muted">
                 <template v-if="bs.cashBalance != null">账户现金余额: <b style="color: var(--cyan)">{{ money(bs.cashBalance, bs.currency) }}</b></template>
                 <template v-else-if="bs.estimatedRunwayDays != null">按近 7 天日均预计可用 <b>{{ bs.estimatedRunwayDays }} 天</b></template>
@@ -563,21 +568,21 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="kpi card">
-              <div class="kl">📊 {{ fmtYm(bs.invoiceMonth) }} 原始消费</div>
-              <div class="kv mono" style="color: #60a5fa">{{ money(bs.monthGrossCost, bs.currency) }}</div>
+              <div class="kl"><Icon name="bar-chart" :size="14" style="color: var(--info)" /> {{ fmtYm(bs.invoiceMonth) }} 原始消费</div>
+              <div class="kv" style="color: var(--info)">{{ money(bs.monthGrossCost, bs.currency) }}</div>
               <div class="ks muted">上月消费 {{ money(bs.prevMonthGrossCost, bs.currency) }}</div>
             </div>
 
             <div class="kpi card">
-              <div class="kl">💸 本月实际净应付</div>
-              <div class="kv mono" :style="{ color: bs.monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--text)' }">
+              <div class="kl"><Icon name="wallet" :size="14" style="color: var(--warn)" /> 本月实际净应付</div>
+              <div class="kv" :style="{ color: bs.monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--text)' }">
                 {{ money(bs.monthNetCost, bs.currency) }}
               </div>
               <div class="ks muted">本月赠金/优惠抵扣 -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts, bs.currency) }}</div>
             </div>
 
             <div class="kpi card">
-              <div class="kl">🎯 月度预算状态</div>
+              <div class="kl"><Icon name="target" :size="14" style="color: var(--purple)" /> 月度预算状态</div>
               <template v-if="bs.budgetStatus">
                 <div
                   class="kv mono"
@@ -683,9 +688,8 @@ onBeforeUnmount(() => {
 .bar-top .sub { font-size: 12.5px; margin-top: 2px; }
 .alerts-stack { display: flex; flex-direction: column; gap: 8px; }
 .alert-banner { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
-.alert-banner.critical { background: #3b1219; border-color: #ef4444; }
-.alert-banner.warn { background: #33240d; border-color: #f59e0b; }
-.alert-ico { font-size: 18px; }
+.alert-banner.critical { background: var(--danger-bg); border-color: var(--danger-border); }
+.alert-banner.warn { background: var(--warn-bg); border-color: var(--warn-border); }
 .acct-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
 .atab { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); font-size: 13px; }
 .atab.on { border-color: var(--blue); background: #1e3a5f55; color: #fff; }
@@ -713,23 +717,17 @@ onBeforeUnmount(() => {
 .bar-fill.warn { background: var(--yellow); }
 .bar-fill.over { background: var(--red); }
 .detail-head { padding: 10px 14px; }
-.warn-strip { padding: 10px 14px; background: #17255466; border-color: #1d4ed8; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
+.warn-strip { padding: 10px 14px; background: var(--info-bg); border-color: var(--info-border); display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
 .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
 .kpi { padding: 14px 16px; }
-.kpi.highlight { border-color: #22c55e55; }
-.kl { font-size: 12.5px; color: var(--muted); }
-.kv { font-size: 24px; font-weight: 700; margin: 6px 0 4px; }
+.kpi.highlight { border-color: var(--ok-border); }
+.kl { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); }
+.kv { font-size: var(--fs-kpi); font-weight: 700; margin: 6px 0 4px; }
 .ks { font-size: 12px; }
 .panel { padding: 14px 16px; }
 .ph { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 13.5px; }
-.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-.tbl th, .tbl td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; }
-.tbl th { color: var(--muted); font-weight: 500; }
 .tbl .r { text-align: right; }
 .empty { text-align: center; padding: 48px 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
-.empty .big { font-size: 46px; }
 .empty p { max-width: 620px; line-height: 1.65; }
-.spin { display: inline-block; animation: spin 1s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
 </style>

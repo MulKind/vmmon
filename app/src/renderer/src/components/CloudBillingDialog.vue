@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
 import type { CloudBillingAccount, CloudProvider, CreditGrant } from '@shared/types'
-import { state, errMsg, toast } from '../store'
+import { state, errMsg, toast, askConfirm } from '../store'
+import BaseModal from './BaseModal.vue'
+import Icon from './Icon.vue'
 
 const props = defineProps<{
   account?: CloudBillingAccount | null
@@ -154,7 +156,13 @@ async function save(): Promise<void> {
 
 async function removeAccount(): Promise<void> {
   if (!f.id) return
-  if (!confirm(`确定移除云账单账户「${f.name}」吗？（不会影响云端任何资源）`)) return
+  const ok = await askConfirm({
+    title: `移除云账单账户「${f.name}」`,
+    message: '仅从本地移除此账单配置与加密凭据，不会影响云端任何资源或计费状态。',
+    confirmText: '确认移除',
+    danger: true
+  })
+  if (!ok) return
   try {
     await window.api.deleteCloudBillingAccount(f.id)
     state.cloudBillingAccounts = state.cloudBillingAccounts.filter((a) => a.id !== f.id)
@@ -169,9 +177,9 @@ async function removeAccount(): Promise<void> {
 </script>
 
 <template>
-  <div class="modal-mask" @mousedown.self="emit('close')">
-    <div class="modal" style="width: 720px">
-      <header>
+  <BaseModal title="云账单账户配置" width="720px" @close="emit('close')">
+    <template #default="{ titleId }">
+      <header :id="titleId">
         {{ isEditing ? `编辑云账单账户 · ${f.name}` : '添加云账单账户' }}
         <span class="grow" />
         <button class="ghost sm" @click="showGuide = !showGuide">
@@ -486,7 +494,7 @@ async function removeAccount(): Promise<void> {
               <label>校准起始日</label>
               <input v-model="g.baselineDate" type="date" />
             </div>
-            <button class="ghost icon danger" style="margin-top: 18px" @click="removeGrant(i)">🗑</button>
+            <button class="ghost icon danger" style="margin-top: 18px" aria-label="删除此赠金项" @click="removeGrant(i)"><Icon name="trash" :size="14" /></button>
           </div>
         </div>
       </div>
@@ -499,8 +507,8 @@ async function removeAccount(): Promise<void> {
           {{ saving ? '正在连接并同步…' : '保存并同步账单' }}
         </button>
       </footer>
-    </div>
-  </div>
+    </template>
+  </BaseModal>
 </template>
 
 <style scoped>

@@ -6,6 +6,8 @@ import { CONN_COLOR, CONN_LABEL, fmtBytes, fmtDuration, fmtPct, fmtRate, pctColo
 import { osIcon } from '../icons'
 import Sparkline from './Sparkline.vue'
 import ServiceIcon from './ServiceIcon.vue'
+import Icon from './Icon.vue'
+import StatusDot from './StatusDot.vue'
 
 const props = defineProps<{ vm: VmConfig }>()
 const emit = defineEmits<{ edit: []; remove: [] }>()
@@ -50,15 +52,16 @@ const osI = computed(() => osIcon(info.value?.os))
       </span>
       <div class="menu" @click.stop>
         <button
-          class="ghost icon sm mono"
+          class="ghost icon sm"
           :disabled="vm.kind === 'demo'"
           :title="vm.kind === 'demo' ? '演示虚拟机不支持 SSH 终端' : '打开 SSH 终端'"
+          aria-label="打开 SSH 终端"
           @click="openTerminalTab(vm.id)"
         >
-          &gt;_
+          <Icon name="terminal" :size="14" />
         </button>
-        <button class="ghost icon sm" title="编辑" @click="emit('edit')">✎</button>
-        <button class="ghost icon sm" title="删除" @click="emit('remove')">🗑</button>
+        <button class="ghost icon sm" title="编辑" aria-label="编辑虚拟机" @click="emit('edit')"><Icon name="pencil" :size="14" /></button>
+        <button class="ghost icon sm" title="删除" aria-label="删除虚拟机" @click="emit('remove')"><Icon name="trash" :size="14" /></button>
       </div>
     </div>
 
@@ -78,14 +81,14 @@ const osI = computed(() => osIcon(info.value?.os))
         </div>
       </div>
       <div class="stats">
-        <span title="下行">↓ {{ fmtRate(m.net.rx_bps) }}</span>
-        <span title="上行">↑ {{ fmtRate(m.net.tx_bps) }}</span>
-        <span title="负载">⚖ {{ m.load[0].toFixed(2) }}</span>
-        <span title="运行时间">⏱ {{ fmtDuration(m.uptime) }}</span>
+        <span class="stat-i" title="网络下行速率"><Icon name="arrow-down" :size="12" />{{ fmtRate(m.net.rx_bps) }}</span>
+        <span class="stat-i" title="网络上行速率"><Icon name="arrow-up" :size="12" />{{ fmtRate(m.net.tx_bps) }}</span>
+        <span class="stat-i" title="1 分钟系统负载"><Icon name="gauge" :size="12" />{{ m.load[0].toFixed(2) }}</span>
+        <span class="stat-i" title="运行时长"><Icon name="clock" :size="12" />{{ fmtDuration(m.uptime) }}</span>
       </div>
     </template>
     <div v-else class="offline-msg">
-      <span v-if="st?.state === 'connecting'" class="spin">◌</span>
+      <Icon v-if="st?.state === 'connecting'" name="refresh" :size="14" class="spin" />
       {{ st?.message || CONN_LABEL[st?.state || 'disconnected'] }}
     </div>
 
@@ -99,10 +102,10 @@ const osI = computed(() => osIcon(info.value?.os))
         <span v-if="!svcs.length" class="dim" style="font-size: 12px">暂无服务数据</span>
       </div>
       <div class="hc">
-        <span v-if="counts.healthy" style="color: var(--green)">● {{ counts.healthy }}</span>
-        <span v-if="counts.degraded" style="color: var(--yellow)">● {{ counts.degraded }}</span>
-        <span v-if="counts.down" style="color: var(--red)">● {{ counts.down }}</span>
-        <span v-if="counts.stopped" style="color: var(--gray)">● {{ counts.stopped }}</span>
+        <StatusDot v-if="counts.healthy" color="var(--green)" :label="`${counts.healthy} 正常`" :size="7" style="color: var(--green)" />
+        <StatusDot v-if="counts.degraded" color="var(--yellow)" :label="`${counts.degraded} 缓慢`" :size="7" style="color: var(--yellow)" />
+        <StatusDot v-if="counts.down" color="var(--red)" :label="`${counts.down} 宕机`" :size="7" style="color: var(--red)" />
+        <StatusDot v-if="counts.stopped" color="var(--gray)" :label="`${counts.stopped} 停`" :size="7" style="color: var(--gray)" />
       </div>
     </div>
   </div>
@@ -126,7 +129,8 @@ const osI = computed(() => osIcon(info.value?.os))
 .spark-label b { font-size: 13px; }
 .meters { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .ml { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-bottom: 5px; }
-.stats { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.stats { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); }
+.stat-i { display: inline-flex; align-items: center; gap: 3px; }
 .offline-msg { min-height: 112px; display: flex; align-items: center; justify-content: center; gap: 6px; text-align: center; color: var(--muted); font-size: 13px; padding: 0 10px; background: #0b1222; border-radius: 8px; border: 1px dashed var(--border); }
 .svcs { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; }
 .icons { flex: 1; display: flex; gap: 6px; align-items: center; min-width: 0; overflow: hidden; }

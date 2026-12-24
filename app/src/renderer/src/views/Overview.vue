@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { VmConfig } from '@shared/types'
-import { state, healthCounts, openBilling, refreshVms, errMsg, toast } from '../store'
+import { state, healthCounts, openBilling, refreshVms, errMsg, toast, askConfirm } from '../store'
+import { fmtMoney } from '../util'
 import VmCard from '../components/VmCard.vue'
 import VmDialog from '../components/VmDialog.vue'
+import Icon from '../components/Icon.vue'
 
 const editing = ref<VmConfig | null>(null)
 const adding = ref(false)
@@ -44,10 +46,17 @@ const multiCloudByCurrency = computed(() => {
 })
 
 async function remove(vm: VmConfig): Promise<void> {
-  if (!confirm(`确定删除「${vm.name}」吗？（不会影响 VM 本身和上面的 Agent）`)) return
+  const ok = await askConfirm({
+    title: `删除虚拟机「${vm.name}」`,
+    message: '仅从本地监控列表移除，不会影响远程云服务器本身及已安装的 Agent。',
+    confirmText: '确认删除',
+    danger: true
+  })
+  if (!ok) return
   try {
     await window.api.deleteVm(vm.id)
     await refreshVms()
+    toast(`已移除「${vm.name}」`, 'ok')
   } catch (e) {
     toast(errMsg(e), 'error')
   }
@@ -93,6 +102,10 @@ async function addDemo(): Promise<void> {
     <!-- Multi-Cloud Billing & Budget Quick Strip -->
     <div
       class="billing-strip card num"
+      :class="{
+        'strip-crit': state.budgetAlerts.some((a) => a.level === 'critical'),
+        'strip-warn': !state.budgetAlerts.some((a) => a.level === 'critical') && state.budgetAlerts.length > 0
+      }"
       role="button"
       tabindex="0"
       aria-label="打开多云账单与预算中心"
@@ -102,50 +115,59 @@ async function addDemo(): Promise<void> {
     >
       <template v-if="multiCloudByCurrency.length">
         <div class="bs-left">
-          <span class="bs-icon">{{ state.budgetAlerts.some((a) => a.level === 'critical') ? '🚨' : state.budgetAlerts.length ? '⚠️' : '💳' }}</span>
+          <span class="bs-ico">
+            <Icon
+              v-if="state.budgetAlerts.length"
+              name="alert"
+              :size="18"
+              :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--danger)' : 'var(--warn)' }"
+            />
+            <Icon v-else name="credit-card" :size="18" style="color: var(--info)" />
+          </span>
           <div>
-            <b>多云账单与预算中心</b>
-            <span class="badge" style="margin-left: 6px">{{ state.cloudBillingAccounts.length }} 个云账户</span>
-            <div class="muted" style="font-size: 12px">
-              <template v-if="state.budgetAlerts.length">
-                <span :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--red)' : 'var(--yellow)' }">
-                  {{ state.budgetAlerts[0].title }}
-                </span>
-              </template>
-              <template v-else>按币种汇总 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云</template>
+            <div class="row" style="gap: 6px">
+              <b>多云账单</b>
+              <span class="badge">{{ state.cloudBillingAccounts.length }} 个云账户</span>
+              <span
+                v-if="state.budgetAlerts.length"
+                class="bs-alert-txt"
+                :style="{ color: state.budgetAlerts.some((a) => a.level === 'critical') ? 'var(--danger)' : 'var(--warn)' }"
+              >
+                · {{ state.budgetAlerts[0].title }}
+              </span>
             </div>
           </div>
         </div>
         <div class="bs-metrics">
           <template v-for="g in multiCloudByCurrency" :key="g.currency">
-            <div>
-              <span class="muted">{{ g.currency }} 本月消费</span>
-              <b style="color: #60a5fa">{{ g.currency }} {{ g.gross.toFixed(2) }}</b>
+            <div class="bs-pair">
+              <span class="muted">{{ g.currency }} 本月</span>
+              <b style="color: var(--info)">{{ fmtMoney(g.gross, g.currency) }}</b>
             </div>
-            <div>
-              <span class="muted">{{ g.currency }} 可用赠金/余额</span>
-              <b style="color: var(--green)">{{ g.currency }} {{ (g.credit + g.cash).toFixed(2) }}</b>
+            <div class="bs-pair">
+              <span class="muted">{{ g.currency }} 余/赠</span>
+              <b style="color: var(--ok)">{{ fmtMoney(g.credit + g.cash, g.currency) }}</b>
             </div>
           </template>
         </div>
-        <button class="sm" @click.stop="openBilling">打开账单中心 →</button>
+        <span class="muted bs-go">账单中心 <Icon name="arrow-right" :size="14" /></span>
       </template>
       <template v-else>
         <div class="bs-left">
-          <span class="bs-icon">💳</span>
+          <span class="bs-ico"><Icon name="credit-card" :size="18" style="color: var(--info)" /></span>
           <div>
-            <b>多云账单与预算告警中心</b>
-            <div class="muted" style="font-size: 12px">
-              统一监控 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云 消费、赠金/代金券余额与月度预算超支告警
-            </div>
+            <b>多云账单与预算中心</b>
+            <span class="muted" style="font-size: 12px; margin-left: 8px">
+              支持 GCP / AWS / Azure / 阿里云 / 腾讯云 / 华为云
+            </span>
           </div>
         </div>
-        <button class="sm primary" @click.stop="openBilling">立即配置 / 查看 →</button>
+        <span class="muted bs-go">配置 / 查看 <Icon name="arrow-right" :size="14" /></span>
       </template>
     </div>
 
     <div v-if="!state.vms.length" class="empty card">
-      <div class="big">🖥️</div>
+      <div class="big"><Icon name="monitor" :size="44" style="color: var(--text-3)" /></div>
       <h2>还没有服务器</h2>
       <p class="muted">通过 SSH 添加任意 Linux 云服务器（GCP / AWS / VPS 等）。软件支持经代理连接，在主机上安装轻量 Agent 采集指标与发现服务，并内置浏览器与 SSH 终端。</p>
       <div class="row" style="justify-content: center">
@@ -170,13 +192,17 @@ h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; }
 .kpis { display: flex; gap: 18px; color: var(--muted); font-size: 13px; align-items: center; }
 .kpis span { display: inline-flex; align-items: center; gap: 6px; }
 .kpis b { color: var(--text); }
-.billing-strip { padding: 12px 18px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 18px; cursor: pointer; transition: border-color .18s, background .18s; flex-wrap: wrap; border-color: #1f3356; background: linear-gradient(90deg, #0e1a32 0%, var(--panel) 65%); }
-.billing-strip:hover { border-color: #3b82f6; }
-.bs-left { display: flex; align-items: center; gap: 12px; }
-.bs-icon { font-size: 24px; }
-.bs-metrics { display: flex; gap: 28px; flex-wrap: wrap; }
-.bs-metrics > div { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
-.bs-metrics b { font-size: 15px; }
+.billing-strip { padding: 10px 16px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 16px; cursor: pointer; transition: border-color var(--dur-base) var(--ease-out), background var(--dur-base) var(--ease-out); flex-wrap: wrap; }
+.billing-strip:hover { border-color: var(--border2); background: var(--surface-3); }
+.billing-strip.strip-warn { border-color: var(--warn-border); background: var(--warn-bg); }
+.billing-strip.strip-crit { border-color: var(--danger-border); background: var(--danger-bg); }
+.bs-left { display: flex; align-items: center; gap: 10px; }
+.bs-ico { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border); }
+.bs-alert-txt { font-size: var(--fs-sm); font-weight: 500; }
+.bs-metrics { display: flex; gap: 20px; flex-wrap: wrap; }
+.bs-pair { display: flex; align-items: baseline; gap: 6px; font-size: var(--fs-sm); }
+.bs-pair b { font-size: var(--fs-md); }
+.bs-go { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); }
 .badge.demo { font-size: 10px; padding: 0 6px; color: var(--purple); border-color: #4c2a7a; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
 .empty { padding: 60px 20px; text-align: center; max-width: 620px; margin: 60px auto; }

@@ -8,6 +8,8 @@ import BrowserTab from './components/BrowserTab.vue'
 import TerminalTab from './components/TerminalTab.vue'
 import ServiceIcon from './components/ServiceIcon.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
+import ConfirmDialog from './components/ConfirmDialog.vue'
+import Icon from './components/Icon.vue'
 
 const showSettings = ref(false)
 const tabsEl = ref<HTMLDivElement | null>(null)
@@ -128,7 +130,7 @@ watch(
             @keydown.space.prevent="clickVmNav"
             @keydown="onTabKeydown($event)"
           >
-            <span class="ti" aria-hidden="true">🖥️</span><span class="ellipsis">{{ homeTitle }}</span>
+            <Icon name="monitor" :size="14" /><span class="ellipsis">{{ homeTitle }}</span>
           </div>
           <div
             class="tab"
@@ -142,7 +144,7 @@ watch(
             @keydown.space.prevent="openBilling"
             @keydown="onTabKeydown($event)"
           >
-            <span class="ti" aria-hidden="true">💳</span>
+            <Icon name="credit-card" :size="14" />
             <span class="ellipsis">
               多云账单<template v-if="state.cloudBillingAccounts.length"> · {{ state.cloudBillingAccounts.length }}云</template>
             </span>
@@ -169,11 +171,11 @@ watch(
           >
             <ServiceIcon :kind="t.kind" category="app" :name="t.title" :size="16" />
             <span class="ellipsis">{{ t.title }}</span>
-            <button class="ghost x" :aria-label="`关闭 ${t.title}`" @click.stop="closeTab(t.id)">✕</button>
+            <button class="ghost x" :aria-label="`关闭 ${t.title}`" @click.stop="closeTab(t.id)"><Icon name="x" :size="12" /></button>
           </div>
         </div>
       </div>
-      <button class="ghost icon" title="软件设置" aria-label="软件设置" @click="showSettings = true">⚙</button>
+      <button class="ghost icon" title="软件设置" aria-label="软件设置" @click="showSettings = true"><Icon name="settings" :size="16" /></button>
     </nav>
 
     <main class="content">
@@ -195,6 +197,7 @@ watch(
       </div>
     </div>
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
+    <ConfirmDialog />
   </div>
 </template>
 

@@ -4,6 +4,7 @@ import type { CreditGrant } from '@shared/types'
 import type { Tab } from '../store'
 import { state, openVm, openBilling, errMsg, toast } from '../store'
 import ServicePanel from './ServicePanel.vue'
+import Icon from './Icon.vue'
 
 const props = defineProps<{ tab: Tab; active: boolean }>()
 
@@ -258,24 +259,25 @@ onMounted(() => {
 <template>
   <div class="btab">
     <div class="nav">
-      <button class="ghost icon" :disabled="!canBack" title="后退" @click="wv?.goBack()">←</button>
-      <button class="ghost icon" :disabled="!canFwd" title="前进" @click="wv?.goForward()">→</button>
-      <button class="ghost icon" title="刷新" @click="reload">
-        <span :class="{ spin: loading }">⟳</span>
+      <button class="ghost icon" :disabled="!canBack" title="后退" aria-label="后退" @click="wv?.goBack()"><Icon name="arrow-left" :size="15" /></button>
+      <button class="ghost icon" :disabled="!canFwd" title="前进" aria-label="前进" @click="wv?.goForward()"><Icon name="arrow-right" :size="15" /></button>
+      <button class="ghost icon" title="刷新" aria-label="刷新" @click="reload">
+        <Icon name="refresh" :size="14" :class="{ spin: loading }" />
       </button>
-      <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)">🖥️ VM</button>
+      <button v-if="tab.vmId" class="ghost sm" title="返回该 VM 详情" @click="openVm(tab.vmId)"><Icon name="monitor" :size="14" /> VM</button>
       <form class="urlbar" @submit.prevent="go">
-        <span class="lock" :title="isTunnelAddr ? '通过 SSH 本地隧道安全转发' : ''">
-          {{ isTunnelAddr ? '🔒 SSH隧道' : '🌐' }}
+        <span class="lock" :title="isTunnelAddr ? '通过 SSH 本地隧道安全转发' : '外部网络地址'">
+          <Icon :name="isTunnelAddr ? 'lock' : 'globe'" :size="13" />
+          <span v-if="isTunnelAddr">SSH隧道</span>
         </span>
         <input v-model="addr" class="mono" spellcheck="false" />
       </form>
       <button v-if="isGcpBillingPage" class="primary sm" :disabled="syncingCredits" @click="syncGcpCredits">
-        📥 {{ syncingCredits ? '正在读取…' : '同步此页赠金余额' }}
+        <Icon name="download" :size="14" /> {{ syncingCredits ? '正在读取…' : '同步此页赠金余额' }}
       </button>
-      <button v-if="isGcpBillingPage" class="ghost sm" @click="openBilling">💳 返回账单面板</button>
-      <button class="ghost icon" title="在系统浏览器中打开" @click="openExt">↗</button>
-      <button class="ghost icon" title="开发者工具 (DevTools)" @click="wv?.openDevTools()">🛠</button>
+      <button v-if="isGcpBillingPage" class="ghost sm" @click="openBilling"><Icon name="credit-card" :size="14" /> 返回账单面板</button>
+      <button class="ghost icon" title="在系统浏览器中打开" aria-label="在系统浏览器中打开" @click="openExt"><Icon name="external-link" :size="15" /></button>
+      <button class="ghost icon" title="开发者工具 (DevTools)" aria-label="开发者工具" @click="wv?.openDevTools()"><Icon name="wrench" :size="15" /></button>
       <button v-if="tab.svcId" :class="{ primary: showSide }" class="sm" @click="showSide = !showSide">
         {{ showSide ? '隐藏侧栏' : '服务侧栏' }}
       </button>
@@ -283,6 +285,7 @@ onMounted(() => {
 
     <div class="stage">
       <div class="wv-wrap">
+        <div v-if="loading" class="load-bar" aria-hidden="true" />
         <webview
           ref="wv"
           class="wv"
@@ -317,10 +320,12 @@ onMounted(() => {
 .nav { height: 42px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .urlbar { flex: 1; display: flex; align-items: center; background: var(--bg2); border: 1px solid var(--border2); border-radius: 8px; padding: 0 8px; height: 30px; }
 .urlbar:focus-within { border-color: var(--blue); }
-.urlbar .lock { font-size: 11.5px; color: var(--green); margin-right: 8px; white-space: nowrap; }
+.urlbar .lock { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ok); margin-right: 8px; white-space: nowrap; }
 .urlbar input { border: 0; background: transparent; padding: 0; font-size: 12.5px; height: 100%; box-shadow: none; }
 .stage { flex: 1; min-height: 0; display: flex; }
 .wv-wrap { flex: 1; position: relative; background: var(--surface-1); }
+.load-bar { position: absolute; top: 0; left: 0; right: 0; height: 2px; z-index: 5; background: linear-gradient(90deg, transparent, var(--blue), var(--cyan), transparent); background-size: 200% 100%; animation: load-slide 1.1s linear infinite; }
+@keyframes load-slide { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .wv { width: 100%; height: 100%; border: 0; display: inline-flex; }
 .err-overlay { position: absolute; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; }
 .err-card { padding: 28px 36px; text-align: center; max-width: 460px; }

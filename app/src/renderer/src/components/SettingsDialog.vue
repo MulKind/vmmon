@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import type { SecurityStatusInfo, Settings, UpdateCheckResult, VmAlertRules } from '@shared/types'
 import { state, errMsg, refreshVms, toast } from '../store'
+import BaseModal from './BaseModal.vue'
+import Icon, { type IconName } from './Icon.vue'
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -43,6 +45,8 @@ function buildInitialSettings(): Settings {
 }
 
 const f = reactive<Settings>(buildInitialSettings())
+const initialSnapshot = ref(JSON.stringify(f))
+const isDirty = computed(() => JSON.stringify(f) !== initialSnapshot.value)
 const rules = computed(() => f.vmAlertRules!)
 
 const saving = ref(false)
@@ -58,12 +62,12 @@ const updateError = ref<string | null>(null)
 
 const pinnedVms = computed(() => state.vms.filter((v) => v.kind === 'ssh' && Boolean(v.hostFingerprint)))
 
-const NAV_ITEMS: { id: SettingsTab; icon: string; label: string }[] = [
-  { id: 'general', icon: '⚙️', label: '常规与启动' },
-  { id: 'network', icon: '🌐', label: '网络与代理' },
-  { id: 'alerts', icon: '🔔', label: '监控与告警' },
-  { id: 'security', icon: '🔐', label: '数据与安全' },
-  { id: 'about', icon: 'ℹ️', label: '关于与更新' }
+const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string }[] = [
+  { id: 'general', icon: 'settings', label: '常规与启动' },
+  { id: 'network', icon: 'globe', label: '网络与代理' },
+  { id: 'alerts', icon: 'bell', label: '监控与告警' },
+  { id: 'security', icon: 'shield', label: '数据与安全' },
+  { id: 'about', icon: 'info', label: '关于与更新' }
 ]
 
 const HISTORY_PRESETS = [
@@ -84,6 +88,7 @@ async function save(): Promise<void> {
   saving.value = true
   try {
     state.settings = await window.api.saveSettings(JSON.parse(JSON.stringify(f)))
+    initialSnapshot.value = JSON.stringify(f)
     toast('设置已保存', 'ok')
     emit('close')
   } catch (e) {
@@ -145,6 +150,7 @@ async function doImport(): Promise<void> {
     if (res.canceled) return
     await refreshVms()
     Object.assign(f, buildInitialSettings())
+    initialSnapshot.value = JSON.stringify(f)
     toast(`已导入 ${res.vmCount ?? 0} 台主机与 ${res.billingCount ?? 0} 个账单账号（未覆盖现有加密凭据）`, 'ok')
   } catch (e) {
     toast('导入失败: ' + errMsg(e), 'error')
@@ -171,11 +177,11 @@ function openExternal(url: string): void {
 </script>
 
 <template>
-  <div class="modal-mask" @mousedown.self="emit('close')">
-    <div class="modal settings-modal">
-      <header class="settings-header">
+  <BaseModal title="软件设置" :dirty="isDirty" modal-class="settings-modal" @close="emit('close')">
+    <template #default="{ titleId, requestClose }">
+      <header :id="titleId" class="settings-header">
         <span>软件设置</span>
-        <button class="icon-close" title="关闭" @click="emit('close')">✕</button>
+        <button class="ghost icon" title="关闭" aria-label="关闭设置" @click="requestClose"><Icon name="x" :size="15" /></button>
       </header>
 
       <div class="settings-layout">
@@ -188,7 +194,7 @@ function openExternal(url: string): void {
             :class="{ active: activeTab === item.id }"
             @click="activeTab = item.id"
           >
-            <span class="nav-ico">{{ item.icon }}</span>
+            <Icon :name="item.icon" :size="15" />
             <span>{{ item.label }}</span>
           </button>
         </aside>
@@ -306,8 +312,8 @@ function openExternal(url: string): void {
                 <input v-model="f.notificationsEnabled" type="checkbox" style="width: auto" />
                 启用系统桌面通知（主机告警 + 多云预算告警共用通道）
               </label>
-              <button class="btn-sm" :disabled="testingNotify" @click="sendTestNotification">
-                {{ testingNotify ? '发送中…' : '🔔 发送测试通知' }}
+              <button class="sm" :disabled="testingNotify" @click="sendTestNotification">
+                <Icon name="bell" :size="13" /> {{ testingNotify ? '发送中…' : '发送测试通知' }}
               </button>
             </div>
 
@@ -362,13 +368,13 @@ function openExternal(url: string): void {
                 <div>
                   <div class="info-label">凭据加密后端</div>
                   <div class="info-val">
-                    <span class="badge" :class="secInfo?.encryptionSecure ? 'ok' : 'err'">
+                    <span class="badge" :class="secInfo?.encryptionSecure ? 'status-ok' : 'status-err'">
                       {{ secInfo?.encryptionSecure ? '已启用硬件/系统级加密' : '未启用安全加密' }}
                     </span>
                     <span class="mono muted" style="margin-left: 8px">{{ secInfo?.storageBackend || '检测中…' }}</span>
                   </div>
                 </div>
-                <button class="btn-sm" @click="openConfigDir">📂 打开配置目录</button>
+                <button class="sm" @click="openConfigDir"><Icon name="folder-open" :size="13" /> 打开配置目录</button>
               </div>
               <div class="mono muted path-line">{{ secInfo?.configFile || '—' }}</div>
             </div>
@@ -379,11 +385,11 @@ function openExternal(url: string): void {
                 导出文件仅包含主机列表、监控设置与多云账单账号结构，<strong>自动剔除所有 SSH 密码、私钥、Agent Token 与云厂商密钥</strong>；导入时不会覆盖本机已保存的加密凭据。
               </div>
               <div class="row" style="gap: 10px">
-                <button class="btn-sm" :disabled="exporting" @click="doExport">
-                  {{ exporting ? '导出中…' : '📤 导出脱敏配置 (.json)' }}
+                <button class="sm" :disabled="exporting" @click="doExport">
+                  <Icon name="upload" :size="13" /> {{ exporting ? '导出中…' : '导出脱敏配置 (.json)' }}
                 </button>
-                <button class="btn-sm" :disabled="importing" @click="doImport">
-                  {{ importing ? '导入中…' : '📥 导入配置文件 (.json)' }}
+                <button class="sm" :disabled="importing" @click="doImport">
+                  <Icon name="download" :size="13" /> {{ importing ? '导入中…' : '导入配置文件 (.json)' }}
                 </button>
               </div>
             </div>
@@ -403,7 +409,7 @@ function openExternal(url: string): void {
                     <div class="mono fp-hash" :title="vm.hostFingerprint">{{ vm.hostFingerprint }}</div>
                   </div>
                   <button
-                    class="btn-sm danger-outline"
+                    class="sm danger"
                     :disabled="resettingVmId === vm.id"
                     @click="resetHostKey(vm.id, vm.name)"
                   >
@@ -444,8 +450,8 @@ function openExternal(url: string): void {
                   <div class="info-label">检查 GitHub 新版本</div>
                   <div class="check-desc">通过已配置的代理访问 GitHub Releases 检查最新桌面端发布。</div>
                 </div>
-                <button class="btn-sm primary" :disabled="checkingUpdate" @click="checkUpdate">
-                  {{ checkingUpdate ? '检查中…' : '🔄 检查更新' }}
+                <button class="sm primary" :disabled="checkingUpdate" @click="checkUpdate">
+                  <Icon name="refresh" :size="13" :class="{ spin: checkingUpdate }" /> {{ checkingUpdate ? '检查中…' : '检查更新' }}
                 </button>
               </div>
 
@@ -455,17 +461,17 @@ function openExternal(url: string): void {
               <div v-else-if="updateResult" class="update-box" :class="updateResult.hasUpdate ? 'has-update' : 'up-to-date'">
                 <div class="row-between">
                   <strong v-if="updateResult.hasUpdate">
-                    🎉 发现新版本 v{{ updateResult.latestVersion }}（当前 v{{ updateResult.currentVersion }}）
+                    发现新版本 v{{ updateResult.latestVersion }}（当前 v{{ updateResult.currentVersion }}）
                   </strong>
                   <strong v-else>
-                    ✅ 当前已是最新版本（v{{ updateResult.currentVersion }}）
+                    当前已是最新版本（v{{ updateResult.currentVersion }}）
                   </strong>
                   <button
                     v-if="updateResult.hasUpdate"
-                    class="btn-sm primary"
+                    class="sm primary"
                     @click="openExternal(updateResult.releaseUrl)"
                   >
-                    前往下载 →
+                    <Icon name="external-link" :size="13" /> 前往下载
                   </button>
                 </div>
                 <pre v-if="updateResult.hasUpdate && updateResult.notes" class="release-notes">{{ updateResult.notes }}</pre>
@@ -473,11 +479,11 @@ function openExternal(url: string): void {
             </div>
 
             <div class="row" style="gap: 10px">
-              <button class="btn-sm" @click="openExternal('https://github.com/MulKind/vmmon')">
-                GitHub 仓库
+              <button class="sm" @click="openExternal('https://github.com/MulKind/vmmon')">
+                <Icon name="external-link" :size="13" /> GitHub 仓库
               </button>
-              <button class="btn-sm" @click="openExternal('https://github.com/MulKind/vmmon/releases')">
-                历史发布版本
+              <button class="sm" @click="openExternal('https://github.com/MulKind/vmmon/releases')">
+                <Icon name="external-link" :size="13" /> 历史发布版本
               </button>
             </div>
           </div>
@@ -485,12 +491,13 @@ function openExternal(url: string): void {
       </div>
 
       <footer>
-        <span class="muted" style="font-size: 12px; margin-right: auto">修改常规、网络或告警设置后请点击右侧“保存”生效</span>
-        <button @click="emit('close')">取消</button>
+        <span v-if="isDirty" class="dirty-hint">有未保存的更改</span>
+        <span class="grow" />
+        <button @click="requestClose">取消</button>
         <button class="primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
       </footer>
-    </div>
-  </div>
+    </template>
+  </BaseModal>
 </template>
 
 <style scoped>
@@ -668,32 +675,19 @@ function openExternal(url: string): void {
   font-size: 11px;
   word-break: break-all;
 }
-.badge {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
+.status-ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok);
 }
-.badge.ok {
-  background: rgba(16, 185, 129, 0.16);
-  color: #34d399;
+.status-err {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
 }
-.badge.err {
-  background: rgba(239, 68, 68, 0.16);
-  color: #f87171;
-}
-.btn-sm {
-  padding: 5px 10px;
-  font-size: 12px;
-  border-radius: 6px;
-}
-.danger-outline {
-  border-color: rgba(239, 68, 68, 0.45);
-  color: #fca5a5;
-}
-.danger-outline:hover {
-  background: rgba(239, 68, 68, 0.15);
+.dirty-hint {
+  font-size: var(--fs-sm);
+  color: var(--warn);
 }
 .fp-list {
   display: flex;

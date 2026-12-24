@@ -22,6 +22,35 @@ export function fmtPct(n: number | null | undefined, d = 1): string {
   return n.toFixed(d) + '%'
 }
 
+export function fmtMoney(val: number | null | undefined, currency = 'USD', digits = 2): string {
+  if (val == null || isNaN(val)) return '—'
+  const cur = (currency || 'USD').toUpperCase()
+  const sign = val < 0 ? '-' : ''
+  const abs = Math.abs(val)
+  const formatted = new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits
+  }).format(abs)
+  const symMap: Record<string, string> = {
+    USD: '$',
+    CNY: '¥',
+    RMB: '¥',
+    EUR: '€',
+    GBP: '£',
+    JPY: '¥',
+    HKD: 'HK$',
+    TWD: 'NT$'
+  }
+  const sym = symMap[cur]
+  return sym ? `${sign}${sym}${formatted}` : `${sign}${cur} ${formatted}`
+}
+
+export function readCssVar(name: string, fallback: string): string {
+  if (typeof document === 'undefined') return fallback
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+  return v || fallback
+}
+
 export function fmtDuration(sec: number | null | undefined): string {
   if (sec == null || isNaN(sec) || sec < 0) return '—'
   const d = Math.floor(sec / 86400)

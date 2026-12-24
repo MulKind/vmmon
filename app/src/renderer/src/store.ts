@@ -71,7 +71,51 @@ export function toast(text: string, type: 'info' | 'error' | 'ok' = 'info'): voi
   setTimeout(() => {
     const i = state.toasts.findIndex((t) => t.id === id)
     if (i >= 0) state.toasts.splice(i, 1)
-  }, type === 'error' ? 6000 : 3000)
+  }, type === 'error' ? 7500 : 3000)
+}
+
+// ---------- Global Styled Confirm Dialog ----------
+
+export interface ConfirmOptions {
+  title: string
+  message: string
+  confirmText?: string
+  cancelText?: string
+  danger?: boolean
+}
+
+export const confirmState = reactive({
+  open: false,
+  title: '',
+  message: '',
+  confirmText: '确定',
+  cancelText: '取消',
+  danger: false
+})
+
+let confirmResolver: ((ok: boolean) => void) | null = null
+
+export function askConfirm(opts: ConfirmOptions): Promise<boolean> {
+  if (confirmResolver) {
+    confirmResolver(false)
+    confirmResolver = null
+  }
+  confirmState.title = opts.title
+  confirmState.message = opts.message
+  confirmState.confirmText = opts.confirmText || '确定'
+  confirmState.cancelText = opts.cancelText || '取消'
+  confirmState.danger = Boolean(opts.danger)
+  confirmState.open = true
+  return new Promise<boolean>((resolve) => {
+    confirmResolver = resolve
+  })
+}
+
+export function resolveConfirm(ok: boolean): void {
+  confirmState.open = false
+  const r = confirmResolver
+  confirmResolver = null
+  r?.(ok)
 }
 
 export function vmById(id: string | null): VmConfig | undefined {
