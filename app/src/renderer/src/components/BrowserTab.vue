@@ -321,10 +321,11 @@ onMounted(() => {
 <style scoped>
 .btab { display: flex; flex-direction: column; height: 100%; }
 .nav { height: 42px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
-.urlbar { flex: 1; display: flex; align-items: center; background: var(--bg2); border: 1px solid var(--border2); border-radius: 8px; padding: 0 8px; height: 30px; }
-.urlbar:focus-within { border-color: var(--blue); }
+.urlbar { flex: 1; display: flex; align-items: center; background: var(--surface-3); border: 1px solid var(--border2); border-radius: var(--radius-md); padding: 0 8px; height: 30px; transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out); }
+.urlbar:focus-within { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
 .urlbar .lock { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ok); margin-right: 8px; white-space: nowrap; }
 .urlbar input { border: 0; background: transparent; padding: 0; font-size: 12.5px; height: 100%; box-shadow: none; }
+.urlbar input:focus-visible { outline: none; }
 .stage { flex: 1; min-height: 0; display: flex; }
 .wv-wrap { flex: 1; position: relative; background: var(--surface-1); }
 .load-bar { position: absolute; top: 0; left: 0; right: 0; height: 2px; z-index: 5; background: linear-gradient(90deg, transparent, var(--blue), var(--cyan), transparent); background-size: 200% 100%; animation: load-slide 1.1s linear infinite; }

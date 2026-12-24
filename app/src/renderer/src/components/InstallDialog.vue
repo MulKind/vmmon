@@ -52,5 +52,5 @@ onBeforeUnmount(() => off?.())
 </template>
 
 <style scoped>
-.log { height: 320px; overflow: auto; background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
+.log { height: 320px; overflow: auto; background: var(--surface-0); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px; font-size: var(--fs-sm); line-height: 1.6; white-space: pre-wrap; }
 </style>

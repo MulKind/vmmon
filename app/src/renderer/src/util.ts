@@ -62,11 +62,22 @@ export function fmtDuration(sec: number | null | undefined): string {
   return `${Math.floor(sec)}秒`
 }
 
+export function pctTextColor(p: number | null | undefined): string {
+  if (p == null) return 'var(--text-2)'
+  if (p >= 90) return 'var(--danger)'
+  if (p >= 75) return 'var(--warn)'
+  return 'var(--text-1)'
+}
+
+export function pctBarColor(p: number | null | undefined): string {
+  if (p == null) return 'var(--idle)'
+  if (p >= 90) return 'var(--danger)'
+  if (p >= 75) return 'var(--warn)'
+  return 'var(--meter)'
+}
+
 export function pctColor(p: number | null | undefined): string {
-  if (p == null) return 'var(--muted)'
-  if (p >= 90) return 'var(--red)'
-  if (p >= 75) return 'var(--yellow)'
-  return 'var(--green)'
+  return pctTextColor(p)
 }
 
 export const HEALTH_LABEL: Record<ServiceHealth, string> = {
@@ -78,11 +89,11 @@ export const HEALTH_LABEL: Record<ServiceHealth, string> = {
 }
 
 export const HEALTH_COLOR: Record<ServiceHealth, string> = {
-  healthy: 'var(--green)',
-  degraded: 'var(--yellow)',
-  down: 'var(--red)',
-  stopped: 'var(--gray)',
-  unknown: 'var(--muted)'
+  healthy: 'var(--ok)',
+  degraded: 'var(--warn)',
+  down: 'var(--danger)',
+  stopped: 'var(--idle)',
+  unknown: 'var(--text-3)'
 }
 
 export const CONN_LABEL: Record<ConnState, string> = {
@@ -94,11 +105,11 @@ export const CONN_LABEL: Record<ConnState, string> = {
 }
 
 export const CONN_COLOR: Record<ConnState, string> = {
-  disconnected: 'var(--gray)',
-  connecting: 'var(--blue)',
-  connected: 'var(--green)',
-  'no-agent': 'var(--yellow)',
-  error: 'var(--red)'
+  disconnected: 'var(--idle)',
+  connecting: 'var(--idle)',
+  connected: 'var(--ok)',
+  'no-agent': 'var(--warn)',
+  error: 'var(--danger)'
 }
 
 export const CATEGORY_LABEL: Record<string, string> = {

@@ -6,7 +6,8 @@ import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent } f
 import { CanvasRenderer } from 'echarts/renderers'
 import type { CloudBillingAccount, CloudBillingSummary, CloudProvider } from '@shared/types'
 import { state, goHome, openGcpConsoleTab, errMsg, toast } from '../store'
-import { fmtMoney, readCssVar } from '../util'
+import { fmtMoney } from '../util'
+import { readChartTheme } from '../theme/chart'
 import CloudBillingDialog from '../components/CloudBillingDialog.vue'
 import Icon from '../components/Icon.vue'
 
@@ -275,13 +276,7 @@ function renderChart(): void {
   }
   const trend = bs.value.dailyTrend
   const cur = bs.value.currency || 'USD'
-  const cText = readCssVar('--text-2', '#94a3b8')
-  const cBorder = readCssVar('--border', '#1f2c47')
-  const cGrid = readCssVar('--surface-3', '#16213a')
-  const cGross = readCssVar('--chart-1', '#3b82f6')
-  const cPromo = readCssVar('--chart-5', '#10b981')
-  const cNet = readCssVar('--chart-2', '#a855f7')
-  const cWarn = readCssVar('--warn', '#fbbf24')
+  const theme = readChartTheme()
   const numFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
   const dailyBudget =
     selectedAccount.value?.monthlyBudget && selectedAccount.value.monthlyBudget > 0
@@ -292,15 +287,15 @@ function renderChart(): void {
       backgroundColor: 'transparent',
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#0f172aee',
-        borderColor: cBorder,
-        textStyle: { color: '#e2e8f0', fontSize: 12 },
+        backgroundColor: theme.tooltipBg,
+        borderColor: theme.border,
+        textStyle: { color: theme.text, fontSize: 12 },
         valueFormatter: (v: unknown) => money(Number(v), cur)
       },
       legend: {
         top: 0,
         right: 8,
-        textStyle: { color: cText, fontSize: 11.5 },
+        textStyle: { color: theme.axis, fontSize: 11.5 },
         itemWidth: 12,
         itemHeight: 8
       },
@@ -308,34 +303,34 @@ function renderChart(): void {
       xAxis: {
         type: 'category',
         data: trend.map((d) => d.date.slice(5)),
-        axisLine: { lineStyle: { color: cBorder } },
-        axisLabel: { color: cText, fontSize: 11 }
+        axisLine: { lineStyle: { color: theme.grid } },
+        axisLabel: { color: theme.axis, fontSize: 11 }
       },
       yAxis: {
         type: 'value',
-        splitLine: { lineStyle: { color: cGrid } },
-        axisLabel: { color: cText, fontSize: 11, formatter: (v: number) => `${CURRENCY_SYM[cur] || ''}${numFmt.format(v)}` }
+        splitLine: { lineStyle: { color: theme.grid } },
+        axisLabel: { color: theme.axis, fontSize: 11, formatter: (v: number) => `${CURRENCY_SYM[cur] || ''}${numFmt.format(v)}` }
       },
       series: [
-        { name: '原始消费', type: 'bar', barMaxWidth: 16, itemStyle: { color: cGross, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
-        { name: '赠金/优惠抵扣', type: 'bar', barMaxWidth: 16, itemStyle: { color: cPromo, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
+        { name: '原始消费', type: 'bar', barMaxWidth: 16, itemStyle: { color: theme.series1, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.gross.toFixed(2))) },
+        { name: '赠金/优惠抵扣', type: 'bar', barMaxWidth: 16, itemStyle: { color: theme.series5, borderRadius: [4, 4, 0, 0] }, data: trend.map((d) => Number(d.promo.toFixed(2))) },
         {
           name: '实际净应付',
           type: 'line',
           smooth: false,
           symbolSize: 5,
-          lineStyle: { width: 2, color: cNet },
-          itemStyle: { color: cNet },
+          lineStyle: { width: 2, color: theme.series2 },
+          itemStyle: { color: theme.series2 },
           data: trend.map((d) => Number(d.net.toFixed(2))),
           ...(dailyBudget
             ? {
                 markLine: {
                   silent: true,
                   symbol: 'none',
-                  lineStyle: { color: cWarn, type: 'dashed', width: 1.5 },
+                  lineStyle: { color: theme.warn, type: 'dashed', width: 1.5 },
                   label: {
                     formatter: `日均预算 ${money(dailyBudget, cur)}`,
-                    color: cWarn,
+                    color: theme.warn,
                     fontSize: 11,
                     position: 'insideEndTop'
                   },
@@ -492,19 +487,19 @@ onBeforeUnmount(() => {
             <div class="cur-kpis">
               <div>
                 <span class="dim">本月总消费</span>
-                <b style="color: #60a5fa">{{ money(g.monthGross, g.currency) }}</b>
+                <b>{{ money(g.monthGross, g.currency) }}</b>
               </div>
               <div>
                 <span class="dim">本月净应付</span>
-                <b :style="{ color: g.monthNet > 0.01 ? 'var(--yellow)' : 'var(--text)' }">{{ money(g.monthNet, g.currency) }}</b>
+                <b>{{ money(g.monthNet, g.currency) }}</b>
               </div>
               <div>
                 <span class="dim">可用赠金/券</span>
-                <b style="color: var(--green)">{{ money(g.creditRemaining, g.currency) }}</b>
+                <b>{{ money(g.creditRemaining, g.currency) }}</b>
               </div>
               <div>
                 <span class="dim">账户现金余额</span>
-                <b style="color: var(--cyan)">{{ g.cashBalance > 0 ? money(g.cashBalance, g.currency) : '—' }}</b>
+                <b>{{ g.cashBalance > 0 ? money(g.cashBalance, g.currency) : '—' }}</b>
               </div>
             </div>
           </div>
@@ -622,32 +617,30 @@ onBeforeUnmount(() => {
 
           <!-- 4 KPI Cards -->
           <div class="kpi-grid">
-            <div class="kpi card highlight">
-              <div class="kl"><Icon name="gift" :size="14" style="color: var(--ok)" /> 剩余可用赠金 / 代金券</div>
-              <div class="kv" style="color: var(--green)">{{ money(bs.totalCreditRemaining, bs.currency) }}</div>
+            <div class="kpi card">
+              <div class="kl"><Icon name="gift" :size="14" class="muted" /> 剩余可用赠金 / 代金券</div>
+              <div class="kv display-num">{{ money(bs.totalCreditRemaining, bs.currency) }}</div>
               <div class="ks muted">
-                <template v-if="bs.cashBalance != null">账户现金余额: <b style="color: var(--cyan)">{{ money(bs.cashBalance, bs.currency) }}</b></template>
+                <template v-if="bs.cashBalance != null">账户现金余额: <b>{{ money(bs.cashBalance, bs.currency) }}</b></template>
                 <template v-else-if="bs.estimatedRunwayDays != null">按近 7 天日均预计可用 <b>{{ bs.estimatedRunwayDays }} 天</b></template>
                 <template v-else>总登记 {{ money(bs.totalCreditGranted, bs.currency) }} · 已用 {{ money(bs.totalCreditUsed, bs.currency) }}</template>
               </div>
             </div>
 
             <div class="kpi card">
-              <div class="kl"><Icon name="bar-chart" :size="14" style="color: var(--info)" /> {{ fmtYm(bs.invoiceMonth) }} 原始消费</div>
-              <div class="kv" style="color: var(--info)">{{ money(bs.monthGrossCost, bs.currency) }}</div>
+              <div class="kl"><Icon name="bar-chart" :size="14" class="muted" /> {{ fmtYm(bs.invoiceMonth) }} 原始消费</div>
+              <div class="kv display-num">{{ money(bs.monthGrossCost, bs.currency) }}</div>
               <div class="ks muted">上月消费 {{ money(bs.prevMonthGrossCost, bs.currency) }}</div>
             </div>
 
             <div class="kpi card">
-              <div class="kl"><Icon name="wallet" :size="14" style="color: var(--warn)" /> 本月实际净应付</div>
-              <div class="kv" :style="{ color: bs.monthNetCost > 0.01 ? 'var(--yellow)' : 'var(--text)' }">
-                {{ money(bs.monthNetCost, bs.currency) }}
-              </div>
+              <div class="kl"><Icon name="wallet" :size="14" class="muted" /> 本月实际净应付</div>
+              <div class="kv display-num">{{ money(bs.monthNetCost, bs.currency) }}</div>
               <div class="ks muted">本月赠金/优惠抵扣 -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts, bs.currency) }}</div>
             </div>
 
             <div class="kpi card">
-              <div class="kl"><Icon name="target" :size="14" style="color: var(--purple)" /> 月度预算状态</div>
+              <div class="kl"><Icon name="target" :size="14" class="muted" /> 月度预算状态</div>
               <template v-if="bs.budgetStatus">
                 <div
                   class="kv mono"
@@ -762,31 +755,31 @@ onBeforeUnmount(() => {
 .alert-banner.critical { background: var(--danger-bg); border-color: var(--danger-border); }
 .alert-banner.warn { background: var(--warn-bg); border-color: var(--warn-border); }
 .acct-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
-.atab { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); font-size: 13px; }
-.atab.on { border-color: var(--blue); background: #1e3a5f55; color: #fff; }
-.pdot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.atab { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: var(--radius-md); background: var(--surface-2); border: 1px solid var(--border); font-size: var(--fs-base); color: var(--text-2); }
+.atab.on { border-color: var(--border-hover); background: var(--surface-4); color: var(--text-1); }
+.pdot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .alert-dot { width: 7px; height: 7px; border-radius: 50%; }
-.alert-dot.red { background: var(--red); }
-.alert-dot.yellow { background: var(--yellow); }
+.alert-dot.red { background: var(--danger); }
+.alert-dot.yellow { background: var(--warn); }
 .cur-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
-.cur-card { padding: 14px 16px; background: linear-gradient(135deg, #111c34, #0f172a); }
-.cur-badge { padding: 2px 8px; border-radius: 6px; background: #1e3a5f; color: #7dd3fc; font-size: 12px; font-weight: 700; }
-.badge.over { background: #7f1d1d; color: #fecaca; }
+.cur-card { padding: 14px 16px; }
+.cur-badge { padding: 2px 8px; border-radius: var(--radius-sm); background: var(--surface-3); border: 1px solid var(--border2); color: var(--text-1); font-size: var(--fs-sm); font-weight: 600; }
+.badge.over { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
 .cur-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.cur-kpis > div { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
-.cur-kpis b { font-size: 15px; font-family: var(--mono); }
+.cur-kpis > div { display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-sm); }
+.cur-kpis b { font-size: 16px; font-family: var(--font-display); }
 .acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
 .acct-card { padding: 14px 16px; display: flex; flex-direction: column; }
-.ptag { padding: 1px 7px; border: 1px solid; border-radius: 6px; font-size: 11px; font-weight: 600; flex: none; }
+.ptag { padding: 1px 7px; border: 1px solid; border-radius: var(--radius-sm); font-size: var(--fs-xs); font-weight: 600; flex: none; }
 .acct-nums { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
-.acct-nums > div { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.acct-nums > div { display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-sm); }
 .acct-nums b { font-size: 15px; }
 .budget-box { margin-top: 12px; }
-.bar-track { height: 7px; border-radius: 99px; background: #1e293b; overflow: hidden; }
-.bar-fill { height: 100%; border-radius: 99px; transition: width 0.3s; }
-.bar-fill.ok { background: var(--green); }
-.bar-fill.warn { background: var(--yellow); }
-.bar-fill.over { background: var(--red); }
+.bar-track { height: 6px; border-radius: 99px; background: var(--meter-track); overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 99px; transition: width var(--dur-base) var(--ease-out); }
+.bar-fill.ok { background: var(--meter); }
+.bar-fill.warn { background: var(--warn); }
+.bar-fill.over { background: var(--danger); }
 .detail-head { padding: 10px 14px; }
 .warn-strip { padding: 10px 14px; background: var(--info-bg); border-color: var(--info-border); display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
 .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }

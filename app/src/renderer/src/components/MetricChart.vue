@@ -6,6 +6,7 @@ import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/compon
 import { CanvasRenderer } from 'echarts/renderers'
 import type { Sample } from '../store'
 import { fmtRate } from '../util'
+import { readChartTheme, withAlpha } from '../theme/chart'
 
 echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 
@@ -35,22 +36,23 @@ function axisFmt(v: number): string {
 
 function render(): void {
   if (!chart.value) return
+  const theme = readChartTheme()
   chart.value.setOption(
     {
       animation: false,
       grid: { left: 8, right: 12, top: 28, bottom: 6, containLabel: true },
-      legend: { top: 0, right: 0, itemWidth: 10, itemHeight: 3, textStyle: { color: '#94a3b8', fontSize: 11 }, icon: 'rect' },
+      legend: { top: 0, right: 0, itemWidth: 10, itemHeight: 3, textStyle: { color: theme.axis, fontSize: 11 }, icon: 'rect' },
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#0f172aee',
-        borderColor: '#2a3a5c',
-        textStyle: { color: '#e2e8f0', fontSize: 12 },
+        backgroundColor: theme.tooltipBg,
+        borderColor: theme.border,
+        textStyle: { color: theme.text, fontSize: 12 },
         valueFormatter: (v: unknown) => fmt(Number(v))
       },
       xAxis: {
         type: 'time',
-        axisLine: { lineStyle: { color: '#1f2c47' } },
-        axisLabel: { color: '#94a3b8', fontSize: 11, hideOverlap: true, formatter: '{HH}:{mm}:{ss}' },
+        axisLine: { lineStyle: { color: theme.grid } },
+        axisLabel: { color: theme.axis, fontSize: 11, hideOverlap: true, formatter: '{HH}:{mm}:{ss}' },
         splitLine: { show: false }
       },
       yAxis: {
@@ -58,24 +60,27 @@ function render(): void {
         min: 0,
         max: props.max,
         splitNumber: 3,
-        axisLabel: { color: '#94a3b8', fontSize: 11, formatter: axisFmt },
-        splitLine: { lineStyle: { color: '#16213a' } }
+        axisLabel: { color: theme.axis, fontSize: 11, formatter: axisFmt },
+        splitLine: { lineStyle: { color: theme.grid } }
       },
-      series: props.series.map((s) => ({
-        name: s.name,
-        type: 'line',
-        showSymbol: false,
-        smooth: false,
-        lineStyle: { width: 1.6, color: s.color },
-        itemStyle: { color: s.color },
-        areaStyle: {
-          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: s.color + '55' },
-            { offset: 1, color: s.color + '00' }
-          ])
-        },
-        data: props.samples.map((p) => [p.t, p[s.key]])
-      }))
+      series: props.series.map((s) => {
+        const resolvedColor = withAlpha(s.color, 1)
+        return {
+          name: s.name,
+          type: 'line',
+          showSymbol: false,
+          smooth: false,
+          lineStyle: { width: 1.6, color: resolvedColor },
+          itemStyle: { color: resolvedColor },
+          areaStyle: {
+            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+              { offset: 0, color: withAlpha(s.color, 0.24) },
+              { offset: 1, color: withAlpha(s.color, 0) }
+            ])
+          },
+          data: props.samples.map((p) => [p.t, p[s.key]])
+        }
+      })
     },
     { replaceMerge: ['series'] }
   )
@@ -91,7 +96,7 @@ onBeforeUnmount(() => {
   ro?.disconnect()
   chart.value?.dispose()
 })
-watch(() => props.samples, render)
+watch([() => props.samples, () => props.series, () => props.max, () => props.unit], render)
 </script>
 
 <template>

@@ -251,16 +251,18 @@ const canControl = computed(() => svc.value && (svc.value.source === 'docker' ||
 .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .tabs { align-self: flex-start; }
 .kv { display: grid; gap: 0; font-size: 12.5px; overflow: auto; }
-.kv > div { display: grid; grid-template-columns: 84px 1fr; gap: 10px; padding: 7px 0; border-bottom: 1px solid #172238; }
-.kv span { color: var(--muted); }
+.kv > div { display: grid; grid-template-columns: 84px 1fr; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+.kv span { color: var(--text-2); }
 .kv b { font-weight: 500; word-break: break-all; }
-.cmd { font-size: 11.5px; color: #93c5fd; }
+.cmd { font-size: 11.5px; color: var(--brand); }
 .logs-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.log-search { display: flex; align-items: center; gap: 6px; padding: 0 8px; margin-bottom: 6px; background: var(--bg2); border: 1px solid var(--border2); border-radius: var(--radius-sm); }
-.log-search input { border: 0; background: transparent; padding: 5px 0; font-size: 12px; box-shadow: none; }
-.logs { flex: 1; min-height: 200px; overflow: auto; background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }
-.logs .err { color: #fca5a5; }
-.logs .warn { color: #fcd34d; }
+.log-search { display: flex; align-items: center; gap: 6px; padding: 0 8px; margin-bottom: 6px; background: var(--surface-3); border: 1px solid var(--border2); border-radius: var(--radius-sm); transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out); }
+.log-search:focus-within { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.log-search input { border: 0; background: transparent; padding: 5px 0; font-size: var(--fs-sm); box-shadow: none; }
+.log-search input:focus-visible { outline: none; }
+.logs { flex: 1; min-height: 200px; overflow: auto; background: var(--surface-0); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 10px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }
+.logs .err { color: var(--danger); }
+.logs .warn { color: var(--warn); }
 .settings { display: grid; gap: 12px; }
 .grid3 { display: grid; grid-template-columns: 1.2fr 1fr 1.4fr; gap: 8px; }
 .hint { font-size: 12px; margin-top: 4px; }

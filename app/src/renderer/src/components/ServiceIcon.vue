@@ -23,7 +23,7 @@ const ic = computed(() => iconFor(props.kind, props.category, props.name))
 </template>
 
 <style scoped>
-.sicon { display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--c); background: color-mix(in srgb, var(--c) 14%, #0b1222); border: 1px solid color-mix(in srgb, var(--c) 30%, transparent); }
+.sicon { display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--c); background: color-mix(in srgb, var(--c) 12%, var(--surface-1)); border: 1px solid color-mix(in srgb, var(--c) 26%, transparent); }
 .sicon.plain { background: transparent; border: 0; }
 b { font-weight: 700; line-height: 1; font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif; }
 </style>

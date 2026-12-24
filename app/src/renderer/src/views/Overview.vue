@@ -201,11 +201,11 @@ async function addDemo(): Promise<void> {
           <template v-for="g in multiCloudByCurrency" :key="g.currency">
             <div class="bs-pair">
               <span class="muted">{{ g.currency }} 本月</span>
-              <b style="color: var(--info)">{{ fmtMoney(g.gross, g.currency) }}</b>
+              <b>{{ fmtMoney(g.gross, g.currency) }}</b>
             </div>
             <div class="bs-pair">
               <span class="muted">{{ g.currency }} 余/赠</span>
-              <b style="color: var(--ok)">{{ fmtMoney(g.credit + g.cash, g.currency) }}</b>
+              <b>{{ fmtMoney(g.credit + g.cash, g.currency) }}</b>
             </div>
           </template>
         </div>
@@ -269,7 +269,6 @@ h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; }
 .bs-pair { display: flex; align-items: baseline; gap: 6px; font-size: var(--fs-sm); }
 .bs-pair b { font-size: var(--fs-md); }
 .bs-go { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); }
-.badge.demo { font-size: 10px; padding: 0 6px; color: var(--purple); border-color: #4c2a7a; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
 .empty { padding: 60px 20px; text-align: center; max-width: 620px; margin: 60px auto; }
 .empty .big { font-size: 48px; }

@@ -177,7 +177,7 @@ function openExternal(url: string): void {
 </script>
 
 <template>
-  <BaseModal title="软件设置" :dirty="isDirty" modal-class="settings-modal" @close="emit('close')">
+  <BaseModal title="软件设置" width="780px" :dirty="isDirty" modal-class="settings-modal" @close="emit('close')">
     <template #default="{ titleId, requestClose }">
       <header :id="titleId" class="settings-header">
         <span>软件设置</span>
@@ -501,8 +501,7 @@ function openExternal(url: string): void {
 </template>
 
 <style scoped>
-.settings-modal {
-  width: 780px;
+:deep(.settings-modal) {
   max-width: 94vw;
   max-height: 86vh;
   display: flex;
@@ -519,17 +518,6 @@ function openExternal(url: string): void {
   font-size: 15px;
   font-weight: 600;
 }
-.icon-close {
-  background: transparent;
-  border: none;
-  color: var(--muted);
-  font-size: 14px;
-  padding: 4px 8px;
-  cursor: pointer;
-}
-.icon-close:hover {
-  color: var(--text);
-}
 .settings-layout {
   display: flex;
   flex: 1;
@@ -538,14 +526,14 @@ function openExternal(url: string): void {
   overflow: hidden;
 }
 .settings-nav {
-  width: 170px;
+  width: 176px;
   flex-shrink: 0;
   border-right: 1px solid var(--border);
   padding: 12px 8px;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  background: rgba(0, 0, 0, 0.14);
+  background: var(--surface-0);
 }
 .nav-btn {
   display: flex;
@@ -554,28 +542,23 @@ function openExternal(url: string): void {
   width: 100%;
   text-align: left;
   padding: 9px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--muted);
-  font-size: 13px;
+  color: var(--text-2);
+  font-size: var(--fs-base);
   cursor: pointer;
-  transition: background 0.15s, color 0.15s;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .nav-btn:hover {
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text);
+  background: var(--surface-3);
+  color: var(--text-1);
 }
 .nav-btn.active {
-  background: rgba(59, 130, 246, 0.16);
-  border-color: rgba(59, 130, 246, 0.35);
-  color: #93c5fd;
+  background: var(--brand-soft);
+  border-color: var(--info-border);
+  color: var(--brand);
   font-weight: 500;
-}
-.nav-ico {
-  font-size: 14px;
-  width: 18px;
-  text-align: center;
 }
 .settings-pane {
   flex: 1;
@@ -591,12 +574,12 @@ function openExternal(url: string): void {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
-  color: var(--text);
+  color: var(--text-1);
 }
 .hint {
   margin: -6px 0 4px;
-  font-size: 12px;
-  color: var(--muted);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
 }
 .field-block {
   display: flex;
@@ -609,8 +592,8 @@ function openExternal(url: string): void {
   gap: 10px;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
   cursor: pointer;
 }
 .check-card input[type='checkbox'] {
@@ -618,13 +601,13 @@ function openExternal(url: string): void {
   margin-top: 3px;
 }
 .check-title {
-  font-size: 13px;
+  font-size: var(--fs-base);
   font-weight: 500;
-  color: var(--text);
+  color: var(--text-1);
 }
 .check-desc {
-  font-size: 12px;
-  color: var(--muted);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
   margin-top: 2px;
   line-height: 1.45;
 }
@@ -645,8 +628,8 @@ function openExternal(url: string): void {
   gap: 12px;
   padding: 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
 }
 .grid3 {
   display: grid;
@@ -656,13 +639,13 @@ function openExternal(url: string): void {
 .info-card {
   padding: 12px 14px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
 }
 .info-label {
-  font-size: 13px;
+  font-size: var(--fs-base);
   font-weight: 500;
-  color: var(--text);
+  color: var(--text-1);
 }
 .info-val {
   margin-top: 6px;
@@ -672,7 +655,7 @@ function openExternal(url: string): void {
 }
 .path-line {
   margin-top: 8px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   word-break: break-all;
 }
 .status-ok {
@@ -701,21 +684,22 @@ function openExternal(url: string): void {
   justify-content: space-between;
   gap: 10px;
   padding: 8px 10px;
-  border-radius: 6px;
-  background: rgba(0, 0, 0, 0.22);
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+  border: 1px solid var(--border);
 }
 .fp-meta {
   min-width: 0;
   flex: 1;
 }
 .fp-name {
-  font-size: 12px;
+  font-size: var(--fs-sm);
   font-weight: 500;
-  color: var(--text);
+  color: var(--text-1);
 }
 .fp-hash {
-  font-size: 11px;
-  color: var(--muted);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -732,49 +716,53 @@ function openExternal(url: string): void {
   justify-content: space-between;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
 }
 .ver-k {
-  font-size: 12px;
-  color: var(--muted);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
 }
 .ver-v {
-  font-size: 13px;
+  font-size: var(--fs-base);
   font-weight: 500;
-  color: var(--text);
+  color: var(--text-1);
 }
 .update-box {
   margin-top: 10px;
   padding: 10px 12px;
-  border-radius: 6px;
-  font-size: 12px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+  border: 1px solid transparent;
 }
 .update-box.up-to-date {
-  background: rgba(16, 185, 129, 0.12);
-  color: #6ee7b7;
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok);
 }
 .update-box.has-update {
-  background: rgba(59, 130, 246, 0.14);
-  color: #bfdbfe;
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--text-1);
 }
 .update-box.err-box {
-  background: rgba(239, 68, 68, 0.14);
-  color: #fca5a5;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
 }
 .release-notes {
   margin: 8px 0 0;
   padding: 8px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.25);
-  color: var(--text);
-  font-size: 11px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
   white-space: pre-wrap;
   max-height: 120px;
   overflow-y: auto;
   font-family: inherit;
 }
-.settings-modal footer {
+:deep(.settings-modal) footer {
   padding: 12px 18px;
   border-top: 1px solid var(--border);
   display: flex;

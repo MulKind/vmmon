@@ -7,12 +7,12 @@ import {
   CATEGORY_LABEL,
   CONN_COLOR,
   CONN_LABEL,
-  HEALTH_LABEL,
   fmtBytes,
   fmtDuration,
   fmtPct,
   fmtRate,
-  pctColor
+  pctBarColor,
+  pctTextColor
 } from '../util'
 import { osIcon } from '../icons'
 import MetricChart from '../components/MetricChart.vue'
@@ -246,22 +246,22 @@ function handleOpen(s: Service): void {
         <section v-if="m" class="metrics-sec">
           <div class="kpi-strip num">
             <div class="kpi card">
-              <div class="kl"><span>CPU</span><b :style="{ color: pctColor(m.cpu.percent) }">{{ fmtPct(m.cpu.percent) }}</b></div>
-              <div class="bar"><i :style="{ width: m.cpu.percent + '%', background: pctColor(m.cpu.percent) }" /></div>
+              <div class="kl"><span>CPU</span><b :style="{ color: pctTextColor(m.cpu.percent) }">{{ fmtPct(m.cpu.percent) }}</b></div>
+              <div class="bar"><i :style="{ width: m.cpu.percent + '%', background: pctBarColor(m.cpu.percent) }" /></div>
               <div class="ks muted">
                 负载 {{ m.load.map((x) => x.toFixed(2)).join(' / ') }} · IO等待 {{ fmtPct(m.cpu.iowait) }}
               </div>
             </div>
             <div class="kpi card">
-              <div class="kl"><span>内存</span><b :style="{ color: pctColor(m.mem.percent) }">{{ fmtPct(m.mem.percent) }}</b></div>
-              <div class="bar"><i :style="{ width: m.mem.percent + '%', background: pctColor(m.mem.percent) }" /></div>
+              <div class="kl"><span>内存</span><b :style="{ color: pctTextColor(m.mem.percent) }">{{ fmtPct(m.mem.percent) }}</b></div>
+              <div class="bar"><i :style="{ width: m.mem.percent + '%', background: pctBarColor(m.mem.percent) }" /></div>
               <div class="ks muted">
                 {{ fmtBytes(m.mem.used) }} / {{ fmtBytes(m.mem.total) }}
                 <template v-if="m.mem.swap_total"> · Swap {{ fmtBytes(m.mem.swap_used) }}</template>
               </div>
             </div>
             <div class="kpi card">
-              <div class="kl"><span>网络吞吐</span><b style="color: var(--cyan)">↓ {{ fmtRate(m.net.rx_bps) }}</b></div>
+              <div class="kl"><span>网络吞吐</span><b>↓ {{ fmtRate(m.net.rx_bps) }}</b></div>
               <div class="ks muted" style="margin-top: 6px">
                 ↑ {{ fmtRate(m.net.tx_bps) }} · 累计 ↓{{ fmtBytes(m.net.rx_total) }} / ↑{{ fmtBytes(m.net.tx_total) }}
               </div>
@@ -272,9 +272,9 @@ function handleOpen(s: Service): void {
             <div class="kpi card">
               <div class="kl">
                 <span>磁盘 ({{ m.disks[0]?.mount || '/' }})</span>
-                <b :style="{ color: pctColor(m.disks[0]?.percent) }">{{ fmtPct(m.disks[0]?.percent) }}</b>
+                <b :style="{ color: pctTextColor(m.disks[0]?.percent) }">{{ fmtPct(m.disks[0]?.percent) }}</b>
               </div>
-              <div class="bar"><i :style="{ width: (m.disks[0]?.percent || 0) + '%', background: pctColor(m.disks[0]?.percent) }" /></div>
+              <div class="bar"><i :style="{ width: (m.disks[0]?.percent || 0) + '%', background: pctBarColor(m.disks[0]?.percent) }" /></div>
               <div class="ks muted">
                 {{ fmtBytes(m.disks[0]?.used) }} / {{ fmtBytes(m.disks[0]?.total) }} · 读 {{ fmtRate(m.disk_io.read_bps) }} 写 {{ fmtRate(m.disk_io.write_bps) }}
               </div>
@@ -304,8 +304,8 @@ function handleOpen(s: Service): void {
                   unit="pct"
                   :max="100"
                   :series="[
-                    { key: 'cpu', name: 'CPU %', color: '#3b82f6' },
-                    { key: 'mem', name: '内存 %', color: '#a855f7' }
+                    { key: 'cpu', name: 'CPU %', color: 'var(--chart-1)' },
+                    { key: 'mem', name: '内存 %', color: 'var(--chart-2)' }
                   ]"
                 />
               </div>
@@ -317,8 +317,8 @@ function handleOpen(s: Service): void {
                   :samples="displayedHist"
                   unit="rate"
                   :series="[
-                    { key: 'rx', name: '下行 RX', color: '#22d3ee' },
-                    { key: 'tx', name: '上行 TX', color: '#818cf8' }
+                    { key: 'rx', name: '下行 RX', color: 'var(--chart-1)' },
+                    { key: 'tx', name: '上行 TX', color: 'var(--chart-2)' }
                   ]"
                 />
               </div>
@@ -330,8 +330,8 @@ function handleOpen(s: Service): void {
                   :samples="displayedHist"
                   unit="rate"
                   :series="[
-                    { key: 'dr', name: '磁盘读', color: '#10b981' },
-                    { key: 'dw', name: '磁盘写', color: '#38bdf8' }
+                    { key: 'dr', name: '磁盘读', color: 'var(--chart-1)' },
+                    { key: 'dw', name: '磁盘写', color: 'var(--chart-2)' }
                   ]"
                 />
               </div>
@@ -343,8 +343,8 @@ function handleOpen(s: Service): void {
             <div v-for="d in m.disks" :key="d.mount" class="disk-pill card">
               <span class="mono">{{ d.mount }}</span>
               <span class="dim">({{ d.fs }})</span>
-              <div class="bar" style="width: 90px"><i :style="{ width: d.percent + '%', background: pctColor(d.percent) }" /></div>
-              <b :style="{ color: pctColor(d.percent) }">{{ fmtPct(d.percent) }}</b>
+              <div class="bar" style="width: 90px"><i :style="{ width: d.percent + '%', background: pctBarColor(d.percent) }" /></div>
+              <b :style="{ color: pctTextColor(d.percent) }">{{ fmtPct(d.percent) }}</b>
               <span class="muted">{{ fmtBytes(d.used) }} / {{ fmtBytes(d.total) }}</span>
             </div>
           </div>
@@ -432,7 +432,7 @@ function handleOpen(s: Service): void {
                 <td class="mono">{{ p.pid }}</td>
                 <td><b>{{ p.name }}</b></td>
                 <td class="muted">{{ p.user }}</td>
-                <td style="text-align: right" :style="{ color: pctColor(p.cpu_percent) }">{{ fmtPct(p.cpu_percent) }}</td>
+                <td style="text-align: right" :style="{ color: pctTextColor(p.cpu_percent) }">{{ fmtPct(p.cpu_percent) }}</td>
                 <td style="text-align: right">{{ fmtBytes(p.mem_bytes) }}</td>
                 <td class="mono muted ellipsis" style="max-width: 280px" :title="p.cmdline">{{ p.cmdline }}</td>
               </tr>
@@ -455,8 +455,7 @@ function handleOpen(s: Service): void {
 .bar-top { display: flex; align-items: center; gap: 10px; flex: none; flex-wrap: wrap; }
 .os { width: 34px; height: 34px; border-radius: 9px; background: var(--panel); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; }
 .title h2 { margin: 0; font-size: 17px; font-weight: 600; }
-.title .sub { font-size: 12px; color: var(--muted); }
-.badge.demo { font-size: 10px; padding: 0 6px; color: var(--purple); border-color: #4c2a7a; }
+.title .sub { font-size: 12px; color: var(--text-2); }
 .banner { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex: none; }
 .banner.warn { border-color: var(--warn-border); background: var(--warn-bg); }
 .banner.err { border-color: var(--danger-border); background: var(--danger-bg); }
@@ -466,7 +465,7 @@ function handleOpen(s: Service): void {
 .main-col { flex: 1; min-width: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding-right: 4px; }
 .drawer { width: 400px; flex: none; height: 100%; overflow: hidden; position: relative; }
 .drawer-resizer { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 4; }
-.drawer-resizer:hover { background: rgba(59, 130, 246, 0.35); }
+.drawer-resizer:hover { background: var(--brand-soft); }
 .chart-controls { display: flex; align-items: center; gap: 8px; }
 .chart-controls .seg button { padding: 2px 9px; font-size: 12px; }
 

@@ -2,6 +2,7 @@
 import { reactive, ref } from 'vue'
 import type { VmConfig } from '@shared/types'
 import { errMsg, refreshVms, toast } from '../store'
+import BaseModal from './BaseModal.vue'
 
 const props = defineProps<{ vm?: VmConfig }>()
 const emit = defineEmits<{ close: []; saved: [vm: VmConfig] }>()
@@ -70,9 +71,9 @@ async function save(): Promise<void> {
 </script>
 
 <template>
-  <div class="modal-mask" @mousedown.self="emit('close')">
-    <div class="modal">
-      <header>{{ vm ? '编辑虚拟机' : '添加虚拟机' }}</header>
+  <BaseModal :title="vm ? '编辑虚拟机' : '添加虚拟机'" @close="emit('close')">
+    <template #default="{ titleId }">
+      <header :id="titleId">{{ vm ? '编辑虚拟机' : '添加虚拟机' }}</header>
       <div class="body">
         <div class="grid2">
           <div>
@@ -196,13 +197,13 @@ async function save(): Promise<void> {
         <button @click="emit('close')">取消</button>
         <button class="primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存并连接' }}</button>
       </footer>
-    </div>
-  </div>
+    </template>
+  </BaseModal>
 </template>
 
 <style scoped>
-.pub { background: #0b1222; border: 1px solid #1e3a5f; border-radius: 10px; padding: 12px; font-size: 13px; }
-.key { word-break: break-all; font-size: 11.5px; background: #060b16; padding: 8px; border-radius: 6px; color: #7dd3fc; user-select: all; }
-ol { margin: 8px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; }
-.adv { color: var(--blue); cursor: pointer; font-size: 13px; user-select: none; }
+.pub { background: var(--surface-1); border: 1px solid var(--info-border); border-radius: var(--radius-lg); padding: 12px; font-size: var(--fs-base); }
+.key { word-break: break-all; font-size: 11.5px; background: var(--surface-0); padding: 8px; border-radius: var(--radius-sm); color: var(--brand); user-select: all; }
+ol { margin: 8px 0 0; padding-left: 18px; font-size: var(--fs-sm); line-height: 1.7; }
+.adv { color: var(--brand); cursor: pointer; font-size: var(--fs-base); user-select: none; }
 </style>

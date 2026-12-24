@@ -259,7 +259,7 @@ function createWindow(startHidden = false): void {
     show: !startHidden,
     title: 'VMMon',
     icon,
-    backgroundColor: '#0b1120',
+    backgroundColor: '#0c0c0e',
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),

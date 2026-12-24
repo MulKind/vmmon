@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 
 const props = withDefaults(defineProps<{ values: number[]; max?: number; color?: string; height?: number; width?: number }>(), {
-  color: '#3b82f6',
+  color: 'var(--chart-1)',
   height: 36,
   width: 200
 })

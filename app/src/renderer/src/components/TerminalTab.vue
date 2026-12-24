@@ -6,6 +6,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import type { Tab } from '../store'
 import { errMsg, openVm, toast, vmById } from '../store'
+import { OBSIDIAN_TERMINAL_THEME } from '../theme/terminal'
 import Icon from './Icon.vue'
 import BaseModal from './BaseModal.vue'
 
@@ -223,29 +224,7 @@ onMounted(async () => {
     fontSize: fontSize.value,
     fontFamily: "'Cascadia Mono', 'JetBrains Mono', Consolas, 'Microsoft YaHei UI', monospace",
     scrollback: 5000,
-    theme: {
-      background: '#070c18',
-      foreground: '#e2e8f0',
-      cursor: '#22d3ee',
-      cursorAccent: '#070c18',
-      selectionBackground: '#3b82f655',
-      black: '#0f172a',
-      red: '#f87171',
-      green: '#4ade80',
-      yellow: '#fbbf24',
-      blue: '#60a5fa',
-      magenta: '#c084fc',
-      cyan: '#22d3ee',
-      white: '#e2e8f0',
-      brightBlack: '#475569',
-      brightRed: '#fca5a5',
-      brightGreen: '#86efac',
-      brightYellow: '#fde047',
-      brightBlue: '#93c5fd',
-      brightMagenta: '#d8b4fe',
-      brightCyan: '#67e8f9',
-      brightWhite: '#f8fafc'
-    }
+    theme: OBSIDIAN_TERMINAL_THEME
   })
 
   fitAddon = new FitAddon()
@@ -413,22 +392,22 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.ttab { display: flex; flex-direction: column; height: 100%; background: #070c18; }
-.bar { height: 42px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
-.target { font-size: 12px; }
+.ttab { display: flex; flex-direction: column; height: 100%; background: var(--surface-0); }
+.bar { height: 42px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.target { font-size: var(--fs-sm); }
 .hint { font-size: 11.5px; }
 .font-seg { align-items: center; }
-.font-seg button { padding: 2px 7px; font-size: 12px; }
-.font-px { font-size: 11px; padding: 0 4px; }
-.badge.connected { color: var(--green); }
-.badge.connected .dot { background: var(--green); }
-.badge.connecting { color: var(--blue); }
-.badge.connecting .dot { background: var(--blue); }
-.badge.closed { color: var(--yellow); }
-.badge.closed .dot { background: var(--yellow); }
-.badge.error { color: var(--red); }
-.badge.error .dot { background: var(--red); }
+.font-seg button { padding: 2px 7px; font-size: var(--fs-sm); }
+.font-px { font-size: var(--fs-xs); padding: 0 4px; }
+.badge.connected { color: var(--ok); }
+.badge.connected .dot { background: var(--ok); }
+.badge.connecting { color: var(--idle); }
+.badge.connecting .dot { background: var(--idle); }
+.badge.closed { color: var(--warn); }
+.badge.closed .dot { background: var(--warn); }
+.badge.error { color: var(--danger); }
+.badge.error .dot { background: var(--danger); }
 .term-host { flex: 1; min-height: 0; padding: 8px 10px 6px; overflow: hidden; }
 .term-host :deep(.xterm) { height: 100%; }
-.paste-pre { margin: 0; max-height: 240px; overflow: auto; background: #060b16; border: 1px solid var(--border2); border-radius: 8px; padding: 10px 12px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: #e2e8f0; }
+.paste-pre { margin: 0; max-height: 240px; overflow: auto; background: var(--surface-0); border: 1px solid var(--border2); border-radius: var(--radius-md); padding: 10px 12px; font-size: var(--fs-sm); line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: var(--text-1); }
 </style>

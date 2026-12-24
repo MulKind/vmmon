@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { VmConfig } from '@shared/types'
 import { state, healthCounts, visibleServices, openVm, openTerminalTab } from '../store'
-import { CONN_COLOR, CONN_LABEL, fmtBytes, fmtDuration, fmtPct, fmtRate, pctColor, HEALTH_COLOR } from '../util'
+import { CONN_COLOR, CONN_LABEL, fmtBytes, fmtDuration, fmtPct, fmtRate, pctBarColor, pctTextColor, HEALTH_COLOR } from '../util'
 import { osIcon } from '../icons'
 import Sparkline from './Sparkline.vue'
 import ServiceIcon from './ServiceIcon.vue'
@@ -67,17 +67,17 @@ const osI = computed(() => osIcon(info.value?.os))
 
     <template v-if="online && m">
       <div class="spark-wrap">
-        <div class="spark-label"><span>CPU</span><b :style="{ color: pctColor(m.cpu.percent) }">{{ fmtPct(m.cpu.percent) }}</b></div>
-        <Sparkline :values="hist.map((h) => h.cpu)" :max="100" color="#3b82f6" :height="42" />
+        <div class="spark-label"><span>CPU</span><b :style="{ color: pctTextColor(m.cpu.percent) }">{{ fmtPct(m.cpu.percent) }}</b></div>
+        <Sparkline :values="hist.map((h) => h.cpu)" :max="100" color="var(--chart-1)" :height="42" />
       </div>
       <div class="meters">
         <div>
           <div class="ml"><span>内存</span><span>{{ fmtBytes(m.mem.used) }} / {{ fmtBytes(m.mem.total) }}</span></div>
-          <div class="bar"><i :style="{ width: m.mem.percent + '%', background: pctColor(m.mem.percent) }" /></div>
+          <div class="bar"><i :style="{ width: m.mem.percent + '%', background: pctBarColor(m.mem.percent) }" /></div>
         </div>
         <div>
-          <div class="ml"><span>磁盘 {{ rootDisk?.mount }}</span><span :style="{ color: maxDisk >= 85 ? 'var(--yellow)' : '' }">{{ fmtPct(rootDisk?.percent) }}</span></div>
-          <div class="bar"><i :style="{ width: (rootDisk?.percent || 0) + '%', background: pctColor(rootDisk?.percent) }" /></div>
+          <div class="ml"><span>磁盘 {{ rootDisk?.mount }}</span><span :style="{ color: maxDisk >= 85 ? 'var(--warn)' : '' }">{{ fmtPct(rootDisk?.percent) }}</span></div>
+          <div class="bar"><i :style="{ width: (rootDisk?.percent || 0) + '%', background: pctBarColor(rootDisk?.percent) }" /></div>
         </div>
       </div>
       <div class="stats">
@@ -112,30 +112,35 @@ const osI = computed(() => osIcon(info.value?.os))
 </template>
 
 <style scoped>
-.vmcard { padding: 14px 16px; cursor: pointer; display: flex; flex-direction: column; gap: 12px; transition: border-color .2s, transform .2s, box-shadow .2s; position: relative; }
-.vmcard:hover { border-color: #33507f; transform: translateY(-2px); box-shadow: 0 12px 30px #0006; }
-.vmcard.alert { border-color: #5b2a1a; }
-.vmcard.offline { opacity: .85; }
+.vmcard { padding: 14px 16px; cursor: pointer; display: flex; flex-direction: column; gap: 12px; transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out); position: relative; }
+.vmcard:hover { border-color: var(--border-hover); background: var(--surface-3); }
+.vmcard.alert { border-color: var(--danger-border); }
+.vmcard.offline { opacity: 0.85; }
 .head { display: flex; align-items: center; gap: 10px; }
-.os { width: 36px; height: 36px; border-radius: 10px; background: #0b1222; border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; flex: none; }
-.name { font-weight: 600; font-size: 15px; }
-.sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
-.badge.demo { font-size: 10px; padding: 0 6px; color: var(--purple); border-color: #4c2a7a; vertical-align: 2px; }
-.menu { display: flex; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
+.os { width: 34px; height: 34px; border-radius: var(--radius-md); background: var(--surface-1); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; flex: none; }
+.name { font-weight: 600; font-size: 14.5px; }
+.sub { color: var(--text-2); font-size: var(--fs-sm); margin-top: 2px; }
+.menu {
+  position: absolute; top: 10px; right: 10px; z-index: 2;
+  display: flex; gap: 2px; padding: 2px;
+  border-radius: var(--radius-md); background: var(--surface-2); border: 1px solid var(--border2);
+  box-shadow: var(--shadow-pop);
+  opacity: 0; pointer-events: none; transition: opacity var(--dur-fast) var(--ease-out);
+}
 .vmcard:hover .menu,
-.vmcard:focus-within .menu { opacity: 1; }
-.spark-wrap { position: relative; background: #0b1222; border-radius: 8px; padding: 6px 8px 0; border: 1px solid #16213a; }
-.spark-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
-.spark-label b { font-size: 13px; }
+.vmcard:focus-within .menu { opacity: 1; pointer-events: auto; }
+.spark-wrap { position: relative; background: var(--surface-1); border-radius: var(--radius-md); padding: 6px 8px 0; border: 1px solid var(--border); }
+.spark-label { display: flex; justify-content: space-between; font-size: var(--fs-sm); color: var(--text-2); }
+.spark-label b { font-size: var(--fs-base); }
 .meters { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-.ml { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-bottom: 5px; }
-.stats { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); }
+.ml { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-2); margin-bottom: 5px; }
+.stats { display: flex; justify-content: space-between; font-size: var(--fs-sm); color: var(--text-2); }
 .stat-i { display: inline-flex; align-items: center; gap: 3px; }
-.offline-msg { min-height: 112px; display: flex; align-items: center; justify-content: center; gap: 6px; text-align: center; color: var(--muted); font-size: 13px; padding: 0 10px; background: #0b1222; border-radius: 8px; border: 1px dashed var(--border); }
+.offline-msg { min-height: 112px; display: flex; align-items: center; justify-content: center; gap: 6px; text-align: center; color: var(--text-2); font-size: var(--fs-base); padding: 0 10px; background: var(--surface-1); border-radius: var(--radius-md); border: 1px dashed var(--border2); }
 .svcs { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; }
 .icons { flex: 1; display: flex; gap: 6px; align-items: center; min-width: 0; overflow: hidden; }
 .si { position: relative; display: inline-flex; }
-.si .dot { position: absolute; right: -2px; bottom: -2px; width: 8px; height: 8px; border: 2px solid var(--panel); box-sizing: content-box; }
-.more { font-size: 12px; color: var(--muted); }
-.hc { display: flex; gap: 8px; font-size: 12px; }
+.si .dot { position: absolute; right: -2px; bottom: -2px; width: 8px; height: 8px; border: 2px solid var(--surface-2); box-sizing: content-box; }
+.more { font-size: var(--fs-sm); color: var(--text-2); }
+.hc { display: flex; gap: 8px; font-size: var(--fs-sm); }
 </style>

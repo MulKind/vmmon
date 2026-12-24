@@ -514,14 +514,14 @@ async function removeAccount(): Promise<void> {
 <style scoped>
 .provider-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .pbtn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; font-size: 12.5px; }
-.pbtn.on { border-color: var(--blue); background: #1e3a5f55; color: #fff; }
+.pbtn.on { border-color: var(--brand); background: var(--brand-soft); color: var(--text-1); }
 .pbtn:disabled { opacity: 0.45; cursor: not-allowed; }
 .pdot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.guide { padding: 10px 14px; background: #0b1324; border-color: #1e3a5f; font-size: 12.5px; line-height: 1.6; }
+.guide { padding: 10px 14px; background: var(--surface-1); border-color: var(--border2); font-size: 12.5px; line-height: 1.6; }
 .guide p { margin: 4px 0 0; }
-.guide code { background: #060b16; padding: 1px 5px; border-radius: 4px; color: #7dd3fc; }
-.sa-status { background: var(--bg2); border: 1px solid var(--border2); border-radius: 8px; padding: 7px 10px; font-size: 12.5px; }
+.guide code { background: var(--surface-0); padding: 1px 5px; border-radius: var(--radius-sm); color: var(--brand); }
+.sa-status { background: var(--surface-3); border: 1px solid var(--border2); border-radius: var(--radius-md); padding: 7px 10px; font-size: 12.5px; }
 .section-box { border-top: 1px solid var(--border); padding-top: 12px; }
 .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.grant-row { padding: 8px 10px; background: #0c1426; display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr auto; gap: 8px; align-items: center; margin-top: 6px; }
+.grant-row { padding: 8px 10px; background: var(--surface-1); display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr auto; gap: 8px; align-items: center; margin-top: 6px; }
 </style>

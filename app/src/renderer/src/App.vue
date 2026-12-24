@@ -167,7 +167,7 @@ watch(
   <div class="shell">
     <nav class="tabbar" aria-label="主导航">
       <div class="brand" title="VMMon">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="3" stroke="#3b82f6" stroke-width="2" /><path d="M6 12l3-3 3 3 4-5 2 2" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /><path d="M8 21h8M12 17v4" stroke="#3b82f6" stroke-width="2" stroke-linecap="round" /></svg>
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="3" stroke="currentColor" stroke-width="1.8" opacity=".8" /><path d="M6 12l3-3 3 3 4-5 2 2" stroke="var(--brand)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /><path d="M8 21h8M12 17v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".6" /></svg>
         <b>VMMon</b>
       </div>
       <div class="tabs-wrap" :class="{ 'fade-l': canScrollLeft, 'fade-r': canScrollRight }">
@@ -301,8 +301,26 @@ watch(
 
     <div class="toasts" role="status" aria-live="polite">
       <div v-for="t in state.toasts" :key="t.id" class="toast" :class="t.type">
+        <Icon
+          v-if="t.type === 'error'"
+          name="alert"
+          :size="15"
+          style="color: var(--danger); margin-top: 2px"
+        />
+        <Icon
+          v-else-if="t.type === 'ok'"
+          name="check"
+          :size="15"
+          style="color: var(--ok); margin-top: 2px"
+        />
+        <Icon
+          v-else
+          name="info"
+          :size="15"
+          style="color: var(--brand); margin-top: 2px"
+        />
         <span class="toast-msg">{{ t.text }}</span>
-        <button v-if="t.type === 'error'" class="ghost toast-close" aria-label="关闭提示" @click="dismissToast(t.id)">✕</button>
+        <button v-if="t.type === 'error'" class="ghost toast-close" aria-label="关闭提示" @click="dismissToast(t.id)"><Icon name="x" :size="12" /></button>
       </div>
     </div>
     <SettingsDialog v-if="showSettings" @close="showSettings = false" />
@@ -332,9 +350,8 @@ watch(
   cursor: pointer; user-select: none; border: 1px solid transparent; border-bottom: 0; font-size: var(--fs-base);
   flex-shrink: 0;
 }
-.tab:hover { background: #0e1629; color: var(--text-1); }
+.tab:hover { background: var(--surface-2); color: var(--text-1); }
 .tab.on { background: var(--surface-1); color: var(--text-1); border-color: var(--border); position: relative; top: 1px; }
-.tab .ti { font-size: 13px; }
 .tab .tab-alert { width: 7px; height: 7px; margin-left: 2px; }
 .tab .tab-term-dot { width: 6px; height: 6px; }
 .tab .x { margin-left: auto; padding: 1px 5px; font-size: 11px; color: var(--text-2); opacity: .55; }
@@ -342,28 +359,29 @@ watch(
 .all-tabs-wrap { position: relative; margin-bottom: 5px; }
 .tab-dropdown {
   position: absolute; right: 0; top: calc(100% + 6px); width: 260px; max-height: 360px; overflow-y: auto;
-  padding: 6px; z-index: 150; box-shadow: 0 16px 40px #000a; display: flex; flex-direction: column; gap: 2px;
+  padding: 6px; z-index: 150; background: var(--glass-bg); backdrop-filter: var(--glass-blur);
+  box-shadow: var(--edge), var(--shadow-pop); display: flex; flex-direction: column; gap: 2px;
 }
 .td-head { font-size: 11px; padding: 4px 8px 6px; }
 .td-sep { height: 1px; background: var(--border); margin: 4px 2px; }
 .td-item {
-  display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border-radius: 6px;
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border-radius: var(--radius-sm);
   border: 0; background: transparent; color: var(--text-2); font-size: 12.5px; cursor: pointer; text-align: left;
 }
 .td-item:hover { background: var(--surface-3); color: var(--text-1); }
-.td-item.on { background: rgba(59, 130, 246, 0.16); color: var(--text-1); }
+.td-item.on { background: var(--brand-soft); color: var(--text-1); }
 .tabbar > button { margin-bottom: 4px; font-size: 16px; }
 .content { flex: 1; min-height: 0; position: relative; }
 .home { height: 100%; overflow: auto; }
 .toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 200; }
 .toast {
-  display: flex; align-items: flex-start; gap: 10px;
-  padding: 10px 14px; border-radius: 10px; background: #1e293b;
-  border: 1px solid var(--border2); box-shadow: 0 10px 30px #0008; max-width: 440px; font-size: var(--fs-base);
+  display: flex; align-items: flex-start; gap: 9px;
+  padding: 10px 14px; border-radius: var(--radius-lg); background: var(--surface-3);
+  border: 1px solid var(--border2); box-shadow: var(--edge), var(--shadow-pop); max-width: 440px; font-size: var(--fs-base); color: var(--text-1);
 }
 .toast-msg { flex: 1; line-height: 1.45; }
-.toast-close { padding: 0 4px; font-size: 11px; color: inherit; opacity: .75; }
-.toast-close:hover { opacity: 1; }
-.toast.error { border-color: var(--danger-border); background: var(--danger-bg); color: #fecaca; }
-.toast.ok { border-color: var(--ok-border); background: var(--ok-bg); color: #bbf7d0; }
+.toast-close { padding: 2px 4px; font-size: 11px; color: var(--text-2); }
+.toast-close:hover { color: var(--text-1); }
+.toast.error { border-color: var(--danger-border); }
+.toast.ok { border-color: var(--ok-border); }
 </style>
