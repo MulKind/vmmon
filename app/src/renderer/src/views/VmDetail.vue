@@ -310,9 +310,12 @@ function toggleServiceDetails(s: Service): void {
     <!-- No-agent / error / outdated-agent banner -->
     <div v-if="st?.state === 'no-agent'" class="banner warn card">
       <div>
-        <b>该虚拟机尚未运行 VMMon Agent</b>
+        <b>Agent 尚未就绪</b>
         <p class="muted">
-          SSH 已就绪，安装单文件 Python Agent（仅监听 <span class="mono">127.0.0.1:9527</span>）后即可采集指标与发现服务。
+          <template v-if="st.message">{{ st.message }}</template>
+          <template v-else>
+            SSH 已就绪，安装单文件 Python Agent（仅监听 <span class="mono">127.0.0.1:9527</span>）后即可采集指标与发现服务。
+          </template>
         </p>
       </div>
       <button class="primary" @click="installing = true"><Icon name="zap" :size="14" /> 一键安装 Agent</button>

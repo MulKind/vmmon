@@ -25,7 +25,7 @@ function isRecycledSocketError(err: unknown): boolean {
 /**
  * Minimal JSON client for the VMMon agent, reached through a local SSH tunnel port.
  * Uses a dedicated Keep-Alive pool (maxSockets: 2) so exec-relay mode stays on 1 persistent
- * remote Python relay channel in steady state, and automatically heals once if an idle
+ * remote Python relay channel in steady state, and automatically heals once if a reused idle
  * keep-alive socket is recycled by a restricted SSH gateway.
  */
 export class AgentClient {
@@ -72,23 +72,36 @@ export class AgentClient {
           res.on('error', reject)
           res.on('end', () => {
             const text = Buffer.concat(chunks).toString('utf8')
-            let json: unknown = undefined
-            try {
-              json = text ? JSON.parse(text) : undefined
-            } catch {
-              /* not json */
-            }
             const status = res.statusCode || 0
-            if (status >= 400) {
+            let json: unknown = undefined
+            let parsedOk = false
+            if (text.trim()) {
+              try {
+                json = JSON.parse(text)
+                parsedOk = true
+              } catch {
+                parsedOk = false
+              }
+            }
+            // M-06: Only accept 2xx responses with valid JSON payloads
+            if (status < 200 || status >= 300) {
               const msg = (json as { error?: string } | undefined)?.error || text.slice(0, 200) || `HTTP ${status}`
               reject(new AgentHttpError(status, msg))
-            } else resolve(json as T)
+              return
+            }
+            if (!parsedOk || json === null || typeof json !== 'object') {
+              reject(new Error(`Agent 返回了无效的 JSON 响应 (${path})`))
+              return
+            }
+            resolve(json as T)
           })
         }
       )
       req.on('timeout', () => req.destroy(new Error(`Agent 请求超时: ${path}`)))
       req.on('error', (err) => {
-        ;(err as Error & { _beforeResponse?: boolean })._beforeResponse = !gotResponse
+        const annotated = err as Error & { _beforeResponse?: boolean; _reusedSocket?: boolean }
+        annotated._beforeResponse = !gotResponse
+        annotated._reusedSocket = Boolean(req.reusedSocket)
         reject(err)
       })
       if (data) req.write(data)
@@ -100,8 +113,9 @@ export class AgentClient {
     try {
       return await this.requestOnce<T>(method, path, body, timeoutMs)
     } catch (err) {
-      const beforeRes = Boolean((err as { _beforeResponse?: boolean })?._beforeResponse)
-      if (method === 'GET' && beforeRes && isRecycledSocketError(err)) {
+      const e = err as { _beforeResponse?: boolean; _reusedSocket?: boolean }
+      // M-06: Only retry idempotent GET when an already-pooled Keep-Alive socket was recycled before headers
+      if (method === 'GET' && e._beforeResponse && e._reusedSocket && isRecycledSocketError(err)) {
         return this.requestOnce<T>(method, path, body, timeoutMs)
       }
       throw err

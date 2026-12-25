@@ -420,9 +420,15 @@ export function evaluateBillingAlerts(
     })
   }
 
+  // M-09: Only trigger low-balance alert when the summary actually carries cash or credit data
+  const hasBalanceData =
+    summary.cashBalance != null ||
+    (summary.grantsBreakdown && summary.grantsBreakdown.length > 0) ||
+    (summary.totalCreditGranted || 0) > 0 ||
+    (summary.totalCreditRemaining || 0) > 0
   const lowThresh = Number(account.creditLowThreshold)
   const availablePool = Math.max(0, summary.totalCreditRemaining || 0) + Math.max(0, summary.cashBalance || 0)
-  if (Number.isFinite(lowThresh) && lowThresh > 0 && availablePool <= lowThresh) {
+  if (hasBalanceData && Number.isFinite(lowThresh) && lowThresh > 0 && availablePool <= lowThresh) {
     alerts.push({
       id: `billing:${account.id}:${summary.invoiceMonth}:credit-low`,
       accountId: account.id,
@@ -436,7 +442,34 @@ export function evaluateBillingAlerts(
     })
   }
 
-  if (summary.earliestExpiry && summary.totalCreditRemaining > 0) {
+  // M-08: Compute expiring credit alert strictly from unexpired grants with remaining > 0 inside the 7-day window
+  const grants = Array.isArray(summary.grantsBreakdown) ? summary.grantsBreakdown : []
+  if (grants.length > 0) {
+    const expiringGrants = grants
+      .filter((g) => !g.expired && g.remaining > 0 && Boolean(g.expiresAt))
+      .map((g) => {
+        const expMs = Date.parse(g.expiresAt + 'T23:59:59Z')
+        const daysLeft = Number.isFinite(expMs) ? Math.ceil((expMs - nowTs) / 86400_000) : NaN
+        return { grant: g, daysLeft }
+      })
+      .filter((x) => Number.isFinite(x.daysLeft) && x.daysLeft >= 0 && x.daysLeft <= 7)
+      .sort((a, b) => a.daysLeft - b.daysLeft)
+    if (expiringGrants.length > 0) {
+      const soonest = expiringGrants[0]
+      const expiringAmount = expiringGrants.reduce((sum, x) => sum + x.grant.remaining, 0)
+      alerts.push({
+        id: `billing:${account.id}:${soonest.grant.expiresAt}:credit-expiring`,
+        accountId: account.id,
+        accountName: account.name,
+        provider: account.provider,
+        level: 'warn',
+        kind: 'credit-expiring',
+        title: `赠金即将到期 (${label})`,
+        message: `仍有 ${cur} ${expiringAmount.toFixed(2)} 赠金将在 ${soonest.daysLeft} 天内（最早 ${soonest.grant.expiresAt}）到期。`,
+        ts: nowTs
+      })
+    }
+  } else if (summary.earliestExpiry && summary.totalCreditRemaining > 0) {
     const expMs = Date.parse(summary.earliestExpiry + 'T23:59:59Z')
     if (Number.isFinite(expMs)) {
       const daysLeft = Math.ceil((expMs - nowTs) / 86400_000)

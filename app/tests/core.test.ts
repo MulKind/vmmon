@@ -6,6 +6,7 @@ import {
   buildExecRelayCommand,
   buildRedactedExportBundle,
   buildSafeKeyFilename,
+  clampBillingRefreshMinutes,
   clampTerminalSize,
   compareSemver,
   computeHostFingerprint,
@@ -20,13 +21,16 @@ import {
   isLocalTunnelUrl,
   isSafeHttpUrl,
   isValidContainerId,
+  MAX_BILLING_REFRESH_MINUTES,
   mergeBillingSecrets,
   mergeVmSecrets,
+  normalizeCustomProvider,
   parseImportBundle,
   readJsonPath,
   redactBilling,
   redactVm,
   sanitizeVmHost,
+  scaleMoneyValue,
   selectBillingExportTable,
   shouldFallbackToExecRelay,
   stripAnsiSequences,
@@ -871,5 +875,110 @@ describe('SSH exec-relay fallback classification and security boundaries', () =>
     const parsed = parseImportBundle(raw)
     assert.equal(parsed.vms[0].forwardMode, 'exec-relay')
     assert.equal(parsed.vms[1].forwardMode, undefined)
+  })
+})
+
+describe('Billing edge-case hardening (M-08..M-12)', () => {
+  it('guards against money scaling overflow and 32-bit timer interval overflow (M-10, M-12)', () => {
+    assert.equal(scaleMoneyValue(1250, 0.01), 12.5)
+    assert.equal(scaleMoneyValue(1e308, 10), null)
+    assert.equal(scaleMoneyValue(1e13, 1), null)
+    assert.equal(scaleMoneyValue(10, 0), null)
+
+    assert.equal(clampBillingRefreshMinutes(0, 5), 0)
+    assert.equal(clampBillingRefreshMinutes(-10, 5), 0)
+    assert.equal(clampBillingRefreshMinutes(2, 5), 5)
+    assert.equal(clampBillingRefreshMinutes(43200, 5), MAX_BILLING_REFRESH_MINUTES)
+    assert.equal(clampBillingRefreshMinutes(Infinity, 5), 0)
+  })
+
+  it('ignores invalid hidden draft fields from inactive custom mode during normalizeCustomProvider (M-11)', () => {
+    const manualWithBadHiddenApi: CloudBillingAccount = {
+      id: 'c-manual',
+      name: 'VPS Monthly',
+      provider: 'custom',
+      mode: 'api',
+      currency: 'USD',
+      autoRefreshMinutes: 60,
+      creditGrants: [],
+      customProviderName: 'RackNerd',
+      customFetchMode: 'manual',
+      customManualGross: 12,
+      // Hidden stale API fields that would previously throw
+      customApiUrl: 'not-a-url',
+      customValueScale: 0,
+      customFieldMap: { monthGrossPath: '__proto__.x' }
+    }
+    const normalized = normalizeCustomProvider(manualWithBadHiddenApi)
+    assert.equal(normalized.customFetchMode, 'manual')
+    assert.equal(normalized.customManualGross, 12)
+    assert.equal(normalized.customApiUrl, undefined)
+    assert.equal(normalized.customValueScale, 1)
+  })
+
+  it('reports only active expiring grants in alert and skips false low-balance alert on spend-only accounts (M-08, M-09)', () => {
+    const nowTs = Date.parse('2026-12-25T12:00:00Z')
+    const acc: CloudBillingAccount = {
+      id: 'c-alerts',
+      name: 'Custom Cloud',
+      provider: 'custom',
+      mode: 'api',
+      currency: 'USD',
+      creditLowThreshold: 20,
+      autoRefreshMinutes: 60,
+      creditGrants: []
+    }
+    // Spend-only summary (no cashBalance, no grants) must NOT emit credit-low alert
+    const spendOnly: CloudBillingSummary = {
+      accountId: acc.id,
+      accountName: acc.name,
+      provider: 'custom',
+      fetchedAt: nowTs,
+      mode: 'bigquery',
+      currency: 'USD',
+      invoiceMonth: '202612',
+      account: null,
+      accounts: [],
+      cashBalance: null,
+      monthGrossCost: 15,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 15,
+      prevMonthGrossCost: 0,
+      prevMonthNetCost: 0,
+      totalCreditGranted: 0,
+      totalCreditUsed: 0,
+      totalCreditRemaining: 0,
+      earliestExpiry: null,
+      dailyBurnRate7d: 1,
+      estimatedRunwayDays: null,
+      grantsBreakdown: [],
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: []
+    }
+    assert.equal(evaluateBillingAlerts(acc, spendOnly, nowTs).some((a) => a.kind === 'credit-low'), false)
+
+    // Expiring alert must report ONLY the $5 grant expiring in 2 days, NOT the $100 grant expiring in 6 months or expired $50 grant
+    const withGrants: CloudBillingSummary = {
+      ...spendOnly,
+      totalCreditGranted: 155,
+      totalCreditRemaining: 105,
+      earliestExpiry: '2026-12-20',
+      grantsBreakdown: [
+        { id: 'old', name: 'Expired', total: 50, used: 0, remaining: 0, expiresAt: '2026-12-20', expired: true },
+        { id: 'soon', name: 'Soon', total: 5, used: 0, remaining: 5, expiresAt: '2026-12-27', expired: false },
+        { id: 'later', name: 'Later', total: 100, used: 0, remaining: 100, expiresAt: '2027-06-30', expired: false }
+      ]
+    }
+    const alerts = evaluateBillingAlerts(acc, withGrants, nowTs)
+    const expAlert = alerts.find((a) => a.kind === 'credit-expiring')
+    assert.ok(expAlert)
+    assert.ok(expAlert.message.includes('USD 5.00'))
+    assert.ok(expAlert.message.includes('2026-12-27'))
+    assert.ok(!expAlert.message.includes('105.00'))
   })
 })

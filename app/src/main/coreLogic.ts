@@ -12,8 +12,9 @@ import type {
   VmConfig
 } from '../shared/types'
 import { compareSemver, EXPECTED_AGENT_VERSION, isAgentOutdated, parseSemverTuple } from '../shared/agentVersion.ts'
+import { CLOUD_SECRET_FIELDS } from './cloudSigners.ts'
 
-export { compareSemver, EXPECTED_AGENT_VERSION, isAgentOutdated, parseSemverTuple }
+export { CLOUD_SECRET_FIELDS, compareSemver, EXPECTED_AGENT_VERSION, isAgentOutdated, parseSemverTuple }
 
 // ---------- Host & URL Sanitization ----------
 
@@ -607,6 +608,25 @@ export function parseMoneyValue(v: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
+/** M-10: Multiply a raw amount by scale and reject Infinity / unreasonable overflow. */
+export const MAX_SAFE_MONEY = 1e12
+
+export function scaleMoneyValue(raw: number, scale: number): number | null {
+  if (!Number.isFinite(raw) || !Number.isFinite(scale) || scale <= 0) return null
+  const scaled = raw * scale
+  if (!Number.isFinite(scaled) || Math.abs(scaled) > MAX_SAFE_MONEY) return null
+  return scaled
+}
+
+/** M-12: Upper bound on auto-refresh interval (7 days) so setInterval never overflows 32-bit signed ms. */
+export const MAX_BILLING_REFRESH_MINUTES = 10_080
+
+export function clampBillingRefreshMinutes(minutes: unknown, minMinutes = 5): number {
+  const n = Number(minutes)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.min(MAX_BILLING_REFRESH_MINUTES, Math.max(minMinutes, Math.round(n)))
+}
+
 export function validateCustomHttpUrl(url: string, label: string): string {
   const raw = url.trim()
   if (!isSafeHttpUrl(raw)) throw new Error(`${label} 不合法（仅允许 http:// 或 https:// 地址）`)
@@ -633,7 +653,11 @@ function optionalAmount(v: unknown, label: string, allowNegative = false): numbe
   return n
 }
 
-/** Trim, default and validate all custom provider fields. Throws a user-facing error on invalid input. */
+/**
+ * Trim, default and validate custom provider fields.
+ * M-11: Blocking validation applies only to fields belonging to the active mode (`api` vs `manual`);
+ * hidden draft fields from an inactive mode are safely sanitized without blocking save.
+ */
 export function normalizeCustomProvider(acc: CloudBillingAccount): CloudBillingAccount {
   const out: CloudBillingAccount = { ...acc }
   out.customProviderName = acc.customProviderName?.trim() || undefined
@@ -646,37 +670,77 @@ export function normalizeCustomProvider(acc: CloudBillingAccount): CloudBillingA
     : undefined
   out.customFetchMode = acc.customFetchMode === 'api' ? 'api' : 'manual'
 
-  out.customApiUrl = acc.customApiUrl?.trim() ? validateCustomHttpUrl(acc.customApiUrl, 'API URL') : undefined
+  const apiActive = out.mode === 'api' && out.customFetchMode === 'api'
+  const manualActive = out.mode === 'api' && out.customFetchMode === 'manual'
+
+  // API fields
+  if (acc.customApiUrl?.trim()) {
+    if (apiActive) {
+      out.customApiUrl = validateCustomHttpUrl(acc.customApiUrl, 'API URL')
+    } else {
+      try {
+        out.customApiUrl = validateCustomHttpUrl(acc.customApiUrl, 'API URL')
+      } catch {
+        out.customApiUrl = undefined
+      }
+    }
+  } else {
+    out.customApiUrl = undefined
+  }
   out.customApiMethod = acc.customApiMethod === 'POST' ? 'POST' : 'GET'
   out.customApiBody = acc.customApiBody?.trim() || undefined
   out.customAuthType = acc.customAuthType ?? 'none'
-  if (!CUSTOM_AUTH_TYPES.includes(out.customAuthType)) throw new Error('不支持的自定义 API 鉴权方式')
+  if (!CUSTOM_AUTH_TYPES.includes(out.customAuthType)) {
+    if (apiActive) throw new Error('不支持的自定义 API 鉴权方式')
+    out.customAuthType = 'none'
+  }
   out.customAuthHeaderName = acc.customAuthHeaderName?.trim() || undefined
   if (
     out.customAuthHeaderName &&
     (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(out.customAuthHeaderName) ||
       RESERVED_AUTH_HEADERS.has(out.customAuthHeaderName.toLowerCase()))
   ) {
-    throw new Error(`鉴权 Header 名称不合法: "${out.customAuthHeaderName}"`)
+    if (apiActive) throw new Error(`鉴权 Header 名称不合法: "${out.customAuthHeaderName}"`)
+    out.customAuthHeaderName = undefined
   }
   out.customApiSecret = acc.customApiSecret?.trim() || undefined
 
-  const scale = optionalAmount(acc.customValueScale, '金额缩放系数')
-  if (scale === 0) throw new Error('金额缩放系数必须大于 0')
-  out.customValueScale = scale ?? 1
+  if (apiActive) {
+    const scale = optionalAmount(acc.customValueScale, '金额缩放系数')
+    if (scale === 0) throw new Error('金额缩放系数必须大于 0')
+    out.customValueScale = scale ?? 1
+  } else {
+    const n = Number(acc.customValueScale)
+    out.customValueScale = Number.isFinite(n) && n > 0 ? n : 1
+  }
 
   const map: CustomBillingFieldMap = {}
   for (const k of Object.keys(CUSTOM_FIELD_LABELS) as (keyof CustomBillingFieldMap)[]) {
     const path = acc.customFieldMap?.[k]?.trim()
     if (!path) continue
-    if (!parseJsonPath(path)) throw new Error(`${CUSTOM_FIELD_LABELS[k]} 格式不合法: "${path}"（示例: data.items.0.amount）`)
+    if (!parseJsonPath(path)) {
+      if (apiActive) throw new Error(`${CUSTOM_FIELD_LABELS[k]} 格式不合法: "${path}"（示例: data.items.0.amount）`)
+      continue
+    }
     map[k] = path
   }
   out.customFieldMap = map
 
-  out.customManualGross = optionalAmount(acc.customManualGross, '手动记账消费金额')
-  out.customManualNet = optionalAmount(acc.customManualNet, '手动记账净支出')
-  out.customManualCashBalance = optionalAmount(acc.customManualCashBalance, '手动记账现金余额', true)
+  // Manual bookkeeping fields
+  if (manualActive) {
+    out.customManualGross = optionalAmount(acc.customManualGross, '手动记账消费金额')
+    out.customManualNet = optionalAmount(acc.customManualNet, '手动记账净支出')
+    out.customManualCashBalance = optionalAmount(acc.customManualCashBalance, '手动记账现金余额', true)
+  } else {
+    const parseSilent = (v: unknown, allowNeg = false): number | undefined => {
+      if (v === undefined || v === null || v === '') return undefined
+      const n = Number(v)
+      return Number.isFinite(n) && (allowNeg || n >= 0) ? n : undefined
+    }
+    out.customManualGross = parseSilent(acc.customManualGross)
+    out.customManualNet = parseSilent(acc.customManualNet)
+    out.customManualCashBalance = parseSilent(acc.customManualCashBalance, true)
+  }
   out.customManualNote = acc.customManualNote?.trim() || undefined
   return out
 }
@@ -887,17 +951,6 @@ export interface RedactedExportBundle {
   cloudBillingAccounts: CloudBillingAccount[]
 }
 
-const EXPORT_CLOUD_SECRET_KEYS = [
-  'gcpServiceAccountJson',
-  'awsSecretAccessKey',
-  'awsSessionToken',
-  'azureClientSecret',
-  'aliyunAccessKeySecret',
-  'tencentSecretKey',
-  'huaweiSecretKey',
-  'customApiSecret'
-] as const
-
 export function buildRedactedExportBundle(
   settings: Settings,
   vms: VmConfig[],
@@ -913,7 +966,7 @@ export function buildRedactedExportBundle(
   })
   const safeAccounts = cloudBillingAccounts.map((acc) => {
     const clean: CloudBillingAccount = { ...acc }
-    for (const k of EXPORT_CLOUD_SECRET_KEYS) {
+    for (const k of CLOUD_SECRET_FIELDS) {
       delete clean[k]
     }
     delete clean.hasGcpKey
@@ -1014,9 +1067,10 @@ export function parseImportBundle(rawJson: string): {
       if (typeof a.id !== 'string' || typeof a.name !== 'string' || !validProviders.has(String(a.provider))) continue
       const clean: CloudBillingAccount = {
         ...(a as unknown as CloudBillingAccount),
+        autoRefreshMinutes: clampBillingRefreshMinutes(a.autoRefreshMinutes, a.provider === 'aws' ? 60 : 5),
         creditGrants: Array.isArray(a.creditGrants) ? (a.creditGrants as CreditGrant[]) : []
       }
-      for (const k of EXPORT_CLOUD_SECRET_KEYS) delete clean[k]
+      for (const k of CLOUD_SECRET_FIELDS) delete clean[k]
       sanitizeImportedCustomFields(clean)
       cloudBillingAccounts.push(clean)
     }

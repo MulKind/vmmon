@@ -44,7 +44,7 @@ except ImportError:  # Windows compatibility for tests
     pwd = None  # type: ignore
 
 
-AGENT_VERSION = "0.3.5"
+AGENT_VERSION = "0.3.6"
 DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
@@ -351,17 +351,58 @@ def parse_cgroup_v2_memory_current(text: Optional[str]) -> Optional[int]:
     return val if val >= 0 else None
 
 
+def resolve_cgroup_v2_container_dir(
+    proc_cgroup_text: Optional[str], cgroup_root: str = "/sys/fs/cgroup"
+) -> str:
+    """
+    M-14: Determine the container/host cgroup v2 directory while excluding the Agent's own
+    systemd service leaf (e.g. system.slice/vmmon-agent.service, which carries MemoryMax=150M).
+    Works both inside isolated cgroup namespaces ('0::/system.slice/vmmon-agent.service' -> '/sys/fs/cgroup')
+    and non-isolated container hierarchies ('0::/lxc.payload.ct1/system.slice/vmmon-agent.service' -> '/sys/fs/cgroup/lxc.payload.ct1').
+    """
+    rel = "/"
+    if proc_cgroup_text:
+        for line in proc_cgroup_text.splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip() or "/"
+                break
+    parts = [p for p in rel.split("/") if p]
+    # Strip Agent's own systemd service leaf and its immediate slice so host/container limits are never confused with vmmon-agent.service limits
+    if parts and parts[-1].endswith(".service") and "vmmon-agent" in parts[-1]:
+        parts.pop()
+        if parts and parts[-1].endswith(".slice"):
+            parts.pop()
+    if not parts:
+        return cgroup_root
+    candidate = os.path.join(cgroup_root, *parts)
+    return candidate if os.path.isdir(candidate) else cgroup_root
+
+
+def get_sched_cpu_count(host_cpu_count: int) -> int:
+    """M-15: Respect Linux cpuset / scheduler affinity when smaller than os.cpu_count()."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+            if aff > 0:
+                return min(host_cpu_count, aff)
+        except OSError:
+            pass
+    return host_cpu_count
+
+
 def apply_cgroup_v2_memory(
     mem: Dict[str, Any],
     limit_text: Optional[str],
     current_text: Optional[str],
     stat_text: Optional[str] = None,
+    swap_max_text: Optional[str] = None,
+    swap_current_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     When running inside a memory-limited cgroup v2 container (e.g. LXC / Docker),
-    override host /proc/meminfo totals with container cgroup v2 limits and usage.
+    override host /proc/meminfo totals with container cgroup v2 limits, cache, and swap.
     Falls back untouched when limit or current usage is unavailable/unlimited
-    (never mixes host used memory with container limit).
+    (never mixes host used memory, cache, buffers, or swap with container limits).
     """
     limit_bytes = parse_cgroup_v2_memory_limit(limit_text)
     if limit_bytes is None:
@@ -395,8 +436,19 @@ def apply_cgroup_v2_memory(
     available = max(0, limit_bytes - used)
     out["used"] = used
     out["available"] = available
-    if file_cache is not None:
-        out["cached"] = file_cache
+    # M-13: Never leak host cache, buffers, or swap into container memory stats
+    out["cached"] = file_cache if file_cache is not None else 0
+    out["buffers"] = 0
+
+    swap_max = parse_cgroup_v2_memory_current(swap_max_text) if swap_max_text and swap_max_text.strip() != "max" else None
+    swap_cur = parse_cgroup_v2_memory_current(swap_current_text)
+    if swap_max is not None and swap_max > 0:
+        out["swap_total"] = swap_max
+        out["swap_used"] = min(swap_max, swap_cur or 0)
+    else:
+        out["swap_total"] = 0
+        out["swap_used"] = 0
+
     out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
     return out
 
@@ -2109,6 +2161,7 @@ class AgentState:
         self._prev_sample_mono: Optional[float] = None
         self._prev_cpu_stat: Optional[Dict[str, Any]] = None
         self._prev_cg_cpu_usec: Optional[int] = None
+        self._cgroup_dir: str = resolve_cgroup_v2_container_dir(read_text_file("/proc/self/cgroup"))
         self._prev_diskstats: Dict[str, Dict[str, int]] = {}
         self._prev_netdev: Dict[str, Dict[str, int]] = {}
         self._prev_proc_ticks: Dict[int, int] = {}
@@ -2194,6 +2247,28 @@ class AgentState:
         for t in threads:
             t.start()
 
+    def _read_effective_cpu_quota(self) -> Tuple[int, Optional[float]]:
+        """Return (sched_cpus, cgroup_quota_cores_if_lower) consistently for info & metrics."""
+        host_cpu_count = os.cpu_count() or 1
+        sched_cpus = get_sched_cpu_count(host_cpu_count)
+        cg_cpu = parse_cgroup_v2_cpu_max(read_text_file(os.path.join(self._cgroup_dir, "cpu.max")))
+        if cg_cpu is not None and cg_cpu < sched_cpus:
+            return sched_cpus, cg_cpu
+        return sched_cpus, None
+
+    def _read_memory_metrics(self) -> Dict[str, Any]:
+        """L-05: Unified memory reader shared by sample_info_once and sample_metrics_once."""
+        meminfo_text = read_text_file("/proc/meminfo") or ""
+        cg = self._cgroup_dir
+        return apply_cgroup_v2_memory(
+            parse_proc_meminfo(meminfo_text),
+            read_text_file(os.path.join(cg, "memory.max")),
+            read_text_file(os.path.join(cg, "memory.current")),
+            read_text_file(os.path.join(cg, "memory.stat")),
+            read_text_file(os.path.join(cg, "memory.swap.max")),
+            read_text_file(os.path.join(cg, "memory.swap.current")),
+        )
+
     # -----------------------------------------------------------------
     # Info Collection
     # -----------------------------------------------------------------
@@ -2203,21 +2278,14 @@ class AgentState:
         kernel = platform.release()
         arch = platform.machine() or "unknown"
         cpu_model = self._read_cpu_model()
-        host_cpu_count = os.cpu_count() or 1
-        cg_cpu = parse_cgroup_v2_cpu_max(read_text_file("/sys/fs/cgroup/cpu.max"))
-        cpu_count = (
-            max(1, min(host_cpu_count, int(math.ceil(cg_cpu))))
-            if cg_cpu is not None
-            else host_cpu_count
-        )
+        sched_cpus, cg_cpu = self._read_effective_cpu_quota()
+        if cg_cpu is not None:
+            rounded = round(cg_cpu, 2)
+            cpu_count: Any = int(rounded) if rounded == int(rounded) else rounded
+        else:
+            cpu_count = sched_cpus
 
-        meminfo_text = read_text_file("/proc/meminfo") or ""
-        mem_parsed = apply_cgroup_v2_memory(
-            parse_proc_meminfo(meminfo_text),
-            read_text_file("/sys/fs/cgroup/memory.max"),
-            read_text_file("/sys/fs/cgroup/memory.current"),
-            read_text_file("/sys/fs/cgroup/memory.stat"),
-        )
+        mem_parsed = self._read_memory_metrics()
         mem_total = mem_parsed.get("total", 0)
 
         stat_text = read_text_file("/proc/stat") or ""
@@ -2386,14 +2454,13 @@ class AgentState:
                 "steal": 0.0,
             }
 
-        host_cpu_count = os.cpu_count() or 1
-        cg_cpu_quota = parse_cgroup_v2_cpu_max(read_text_file("/sys/fs/cgroup/cpu.max"))
+        _sched_cpus, cg_cpu_quota = self._read_effective_cpu_quota()
         curr_cg_usec = (
-            parse_cgroup_v2_cpu_usage_usec(read_text_file("/sys/fs/cgroup/cpu.stat"))
-            if (cg_cpu_quota is not None and cg_cpu_quota < host_cpu_count)
+            parse_cgroup_v2_cpu_usage_usec(read_text_file(os.path.join(self._cgroup_dir, "cpu.stat")))
+            if cg_cpu_quota is not None
             else None
         )
-        if cg_cpu_quota is not None and cg_cpu_quota < host_cpu_count and curr_cg_usec is not None:
+        if cg_cpu_quota is not None and curr_cg_usec is not None:
             if self._prev_cg_cpu_usec is not None and dt > 0:
                 cpu_metrics["percent"] = compute_cgroup_cpu_percent(
                     self._prev_cg_cpu_usec, curr_cg_usec, dt, cg_cpu_quota
@@ -2405,14 +2472,8 @@ class AgentState:
         else:
             self._prev_cg_cpu_usec = None
 
-        # Memory (prefer cgroup v2 container quota when lower than host RAM)
-        meminfo_text = read_text_file("/proc/meminfo") or ""
-        mem_metrics = apply_cgroup_v2_memory(
-            parse_proc_meminfo(meminfo_text),
-            read_text_file("/sys/fs/cgroup/memory.max"),
-            read_text_file("/sys/fs/cgroup/memory.current"),
-            read_text_file("/sys/fs/cgroup/memory.stat"),
-        )
+        # Memory (unified cgroup v2 container quota + fallback)
+        mem_metrics = self._read_memory_metrics()
 
         # Disks
         disks = self._read_disks()

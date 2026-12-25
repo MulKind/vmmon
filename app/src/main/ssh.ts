@@ -16,6 +16,11 @@ import {
 export { computeHostFingerprint, shouldFallbackToExecRelay, validateExecRelayTarget, verifyOrPinHostKey }
 
 const MAX_EXEC_RELAY_CHANNELS = 4
+/** Reserve 1 slot for Agent control/polling so 4 long-lived browser connections cannot starve metrics. */
+const MAX_EXEC_RELAY_SERVICE_CHANNELS = 3
+const MAX_RELAY_WAITERS = 32
+const RELAY_WAIT_TIMEOUT_MS = 10_000
+const MAX_RELAY_STDERR_BYTES = 2048
 
 /** Open a raw TCP socket to host:port through an HTTP CONNECT or SOCKS5 proxy (or directly). */
 export function proxySocket(proxy: ProxySettings, host: string, port: number, timeoutMs = 15000): Promise<net.Socket> {
@@ -154,7 +159,8 @@ export class SshSession extends EventEmitter {
   private tunnels = new Map<string, Tunnel>()
   private pendingTunnels = new Map<string, { remoteHost: string; remotePort: number; promise: Promise<Tunnel> }>()
   private activeRelays = 0
-  private relayWaiters: Array<{ grant: () => void; cancel: () => void }> = []
+  private activeServiceRelays = 0
+  private relayWaiters: Array<{ priority: 'agent' | 'service'; grant: () => void; cancel: (reason: string) => void }> = []
 
   constructor(public vm: VmConfig) {
     super()
@@ -167,48 +173,99 @@ export class SshSession extends EventEmitter {
   }
 
   private setForwardMode(mode: 'direct-tcpip' | 'exec-relay'): void {
+    // M-04: Once exec-relay is confirmed, never let a late concurrent direct-tcpip probe overwrite it
     if (this.forwardMode === mode) return
+    if (this.forwardMode === 'exec-relay' && mode === 'direct-tcpip') return
     this.forwardMode = mode
     this.emit('forward-mode', mode)
   }
 
-  private acquireRelaySlot(local?: net.Socket): Promise<() => void> {
-    let released = false
-    const release = (): void => {
-      if (released) return
-      released = true
-      this.activeRelays = Math.max(0, this.activeRelays - 1)
-      const next = this.relayWaiters.shift()
-      if (next) next.grant()
+  private canGrantRelaySlot(priority: 'agent' | 'service'): boolean {
+    if (this.activeRelays >= MAX_EXEC_RELAY_CHANNELS) return false
+    if (priority === 'service' && this.activeServiceRelays >= MAX_EXEC_RELAY_SERVICE_CHANNELS) return false
+    return true
+  }
+
+  private wakeNextRelayWaiter(): void {
+    // Always prefer waiting Agent requests before service tunnels
+    const agentIdx = this.relayWaiters.findIndex((w) => w.priority === 'agent')
+    if (agentIdx >= 0 && this.canGrantRelaySlot('agent')) {
+      const [w] = this.relayWaiters.splice(agentIdx, 1)
+      w.grant()
+      return
     }
-    if (this.activeRelays < MAX_EXEC_RELAY_CHANNELS) {
+    const svcIdx = this.relayWaiters.findIndex((w) => w.priority === 'service')
+    if (svcIdx >= 0 && this.canGrantRelaySlot('service')) {
+      const [w] = this.relayWaiters.splice(svcIdx, 1)
+      w.grant()
+    }
+  }
+
+  private acquireRelaySlot(local?: net.Socket, priority: 'agent' | 'service' = 'service'): Promise<() => void> {
+    const makeRelease = (): (() => void) => {
+      let released = false
+      return (): void => {
+        if (released) return
+        released = true
+        this.activeRelays = Math.max(0, this.activeRelays - 1)
+        if (priority === 'service') {
+          this.activeServiceRelays = Math.max(0, this.activeServiceRelays - 1)
+        }
+        this.wakeNextRelayWaiter()
+      }
+    }
+
+    if (this.canGrantRelaySlot(priority)) {
       this.activeRelays++
-      return Promise.resolve(release)
+      if (priority === 'service') this.activeServiceRelays++
+      return Promise.resolve(makeRelease())
     }
+
+    if (this.relayWaiters.length >= MAX_RELAY_WAITERS) {
+      const err = new Error('exec-relay 等待队列已满，请稍后重试') as Error & { code?: string }
+      err.code = 'RELAY_SLOT_EXHAUSTED'
+      return Promise.reject(err)
+    }
+
     return new Promise((resolve, reject) => {
-      const onAbort = (): void => {
+      let settled = false
+      const cleanup = (): void => {
+        clearTimeout(waitTimer)
+        local?.removeListener('close', onAbort)
+        local?.removeListener('error', onAbort)
         const idx = this.relayWaiters.indexOf(entry)
         if (idx >= 0) this.relayWaiters.splice(idx, 1)
-        reject(new Error('本地连接在等待 exec-relay 通道配额时已关闭'))
       }
+      const failWith = (message: string, code?: string): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        const err = new Error(message) as Error & { code?: string }
+        if (code) err.code = code
+        reject(err)
+      }
+      const onAbort = (): void => failWith('本地连接在等待 exec-relay 通道配额时已关闭')
+      const waitTimer = setTimeout(
+        () => failWith(`等待 exec-relay 通道配额超时 (${RELAY_WAIT_TIMEOUT_MS}ms)`, 'RELAY_SLOT_EXHAUSTED'),
+        RELAY_WAIT_TIMEOUT_MS
+      )
+
       const entry = {
+        priority,
         grant: () => {
-          local?.removeListener('close', onAbort)
-          local?.removeListener('error', onAbort)
-          if (local?.destroyed) {
-            const next = this.relayWaiters.shift()
-            if (next) next.grant()
+          if (settled) return
+          settled = true
+          cleanup()
+          if (local?.destroyed || this.closed) {
+            this.wakeNextRelayWaiter()
             reject(new Error('本地连接已销毁'))
             return
           }
           this.activeRelays++
-          resolve(release)
+          if (priority === 'service') this.activeServiceRelays++
+          resolve(makeRelease())
         },
-        cancel: () => {
-          local?.removeListener('close', onAbort)
-          local?.removeListener('error', onAbort)
-          reject(new Error('SSH 会话已关闭'))
-        }
+        cancel: (reason: string) => failWith(reason)
       }
       local?.once('close', onAbort)
       local?.once('error', onAbort)
@@ -218,7 +275,7 @@ export class SshSession extends EventEmitter {
 
   private drainRelayWaiters(): void {
     const list = this.relayWaiters.splice(0)
-    for (const w of list) w.cancel()
+    for (const w of list) w.cancel('SSH 会话已关闭')
   }
 
   async connect(
@@ -419,7 +476,12 @@ export class SshSession extends EventEmitter {
    * Open a bidirectional TCP relay to remote 127.0.0.1:remotePort via SSH `exec` (Scheme B),
    * for gateways that disable or do not implement `direct-tcpip`.
    */
-  openExecRelayStream(remoteHost: string, remotePort: number, timeoutMs = 8000): Promise<Duplex> {
+  openExecRelayStream(
+    remoteHost: string,
+    remotePort: number,
+    timeoutMs = 8000,
+    onLateCleanup?: () => void
+  ): Promise<Duplex> {
     let cmd: string
     try {
       const target = validateExecRelayTarget(remoteHost, remotePort)
@@ -443,6 +505,8 @@ export class SshSession extends EventEmitter {
           if (!settled) {
             settled = true
             reject(err)
+          } else {
+            onLateCleanup?.()
           }
           return
         }
@@ -452,15 +516,24 @@ export class SshSession extends EventEmitter {
           } catch {
             /* ignore */
           }
+          onLateCleanup?.()
           return
         }
-        let stderrBuf = ''
+        // L-02: Strictly cap captured stderr at MAX_RELAY_STDERR_BYTES UTF-8 bytes while continuing to drain
+        const stderrChunks: Buffer[] = []
+        let stderrBytes = 0
         channel.stderr.on('data', (chunk: Buffer) => {
-          if (stderrBuf.length < 2048) stderrBuf += chunk.toString('utf8')
+          if (stderrBytes < MAX_RELAY_STDERR_BYTES) {
+            const rem = MAX_RELAY_STDERR_BYTES - stderrBytes
+            const slice = chunk.length > rem ? chunk.subarray(0, rem) : chunk
+            stderrChunks.push(slice)
+            stderrBytes += slice.length
+          }
         })
         channel.on('close', (code: number | null) => {
-          if (code && code !== 0 && stderrBuf) {
-            console.warn(`[exec-relay ${this.vm.name}:${remotePort}] exited code=${code}: ${stderrBuf.trim()}`)
+          if (code && code !== 0 && stderrChunks.length) {
+            const text = Buffer.concat(stderrChunks).toString('utf8').trim()
+            if (text) console.warn(`[exec-relay ${this.vm.name}:${remotePort}] exited code=${code}: ${text}`)
           }
         })
         settled = true
@@ -469,11 +542,35 @@ export class SshSession extends EventEmitter {
     })
   }
 
-  private openDirectTcpipStream(remoteHost: string, remotePort: number, srcPort: number): Promise<Duplex> {
+  private openDirectTcpipStream(remoteHost: string, remotePort: number, srcPort: number, timeoutMs = 8000): Promise<Duplex> {
     return new Promise((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          reject(new Error(`direct-tcpip 打开超时 (${timeoutMs}ms)`))
+        }
+      }, timeoutMs)
+
       this.client.forwardOut('127.0.0.1', srcPort, remoteHost, remotePort, (err, stream) => {
-        if (err) reject(err)
-        else resolve(stream)
+        clearTimeout(timer)
+        if (err) {
+          if (!settled) {
+            settled = true
+            reject(err)
+          }
+          return
+        }
+        if (settled) {
+          try {
+            stream.destroy()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        settled = true
+        resolve(stream)
       })
     })
   }
@@ -485,21 +582,35 @@ export class SshSession extends EventEmitter {
   async openStream(
     remoteHost: string,
     remotePort: number,
-    localSocket?: net.Socket
+    localSocket?: net.Socket,
+    priority: 'agent' | 'service' = 'service'
   ): Promise<{ stream: Duplex; release?: () => void }> {
-    const openViaRelay = async (): Promise<{ stream: Duplex; release: () => void }> => {
-      const release = await this.acquireRelaySlot(localSocket)
+    const openViaRelay = async (confirmMode: boolean): Promise<{ stream: Duplex; release: () => void }> => {
+      const release = await this.acquireRelaySlot(localSocket, priority)
+      // M-03: If exec times out before the ssh2 callback arrives, hold the slot until the late callback closes
+      // the channel (with a hard safety ceiling so slots can never leak permanently).
+      let lateReleaseArmed = false
+      const onLateCleanup = (): void => {
+        if (lateReleaseArmed) release()
+      }
       try {
-        const stream = await this.openExecRelayStream(remoteHost, remotePort)
+        const stream = await this.openExecRelayStream(remoteHost, remotePort, 8000, onLateCleanup)
+        if (confirmMode) this.setForwardMode('exec-relay')
         return { stream, release }
       } catch (e) {
-        release()
+        const isTimeout = /打开超时/.test((e as Error)?.message || '')
+        if (isTimeout) {
+          lateReleaseArmed = true
+          setTimeout(release, 15_000)
+        } else {
+          release()
+        }
         throw e
       }
     }
 
     if (this.forwardMode === 'exec-relay') {
-      return openViaRelay()
+      return openViaRelay(false)
     }
 
     const srcPort = localSocket?.remotePort || 0
@@ -511,8 +622,8 @@ export class SshSession extends EventEmitter {
       if (this.vm.forwardMode !== 'direct' && shouldFallbackToExecRelay(err)) {
         const msg = (err as Error)?.message || String(err)
         console.info(`[ssh ${this.vm.name}] direct-tcpip 不可用 (${msg})，自动切换为 exec-relay 中继模式`)
-        this.setForwardMode('exec-relay')
-        return openViaRelay()
+        // M-04: Confirm exec-relay mode only after the relay channel opens cleanly
+        return openViaRelay(true)
       }
       throw err
     }
@@ -528,7 +639,8 @@ export class SshSession extends EventEmitter {
     remoteHost: string,
     remotePort: number,
     preferredPort?: number,
-    onClose?: (localPort: number) => void
+    onClose?: (localPort: number) => void,
+    priority: 'agent' | 'service' = 'service'
   ): Promise<Tunnel> {
     if (this.closed) throw new Error('SSH 会话已关闭')
 
@@ -560,7 +672,7 @@ export class SshSession extends EventEmitter {
         // Pause until the remote channel is ready so early request bytes are not lost before piping
         local.pause()
 
-        this.openStream(remoteHost, remotePort, local)
+        this.openStream(remoteHost, remotePort, local, priority)
           .then(({ stream: remote, release }) => {
             let released = false
             let graceTimer: NodeJS.Timeout | null = null

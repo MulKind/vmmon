@@ -11,9 +11,11 @@ import {
   allocateCreditsWaterfall,
   assertCustomApiReady,
   buildCustomAuthHeaders,
+  clampBillingRefreshMinutes,
   normalizeCustomProvider,
   parseMoneyValue,
   readJsonPath,
+  scaleMoneyValue,
   summarizeCreditGrants,
   validateBqIdentifier,
   validateBqProjectId
@@ -99,9 +101,10 @@ function computeManualGrants(acc: CloudBillingAccount, appliedTotal: number): {
     appliedTotal > 0 ? [{ creditName: 'Promo Credit', usageDate: todayIso, appliedAmount: appliedTotal }] : []
   const grantsBreakdown = allocateCreditsWaterfall(acc.creditGrants || [], slices, todayIso)
   const { totalCreditGranted, totalCreditUsed, totalCreditRemaining } = summarizeCreditGrants(grantsBreakdown, slices)
+  // M-08: Only pick earliest expiry among active, unexpired grants with positive remaining balance
   const expiries = grantsBreakdown
-    .map((g) => g.expiresAt)
-    .filter((d): d is string => Boolean(d))
+    .filter((g) => !g.expired && g.remaining > 0 && Boolean(g.expiresAt))
+    .map((g) => g.expiresAt!)
     .sort()
   return {
     grantsBreakdown,
@@ -1111,7 +1114,12 @@ async function fetchCustomApiFigures(acc: CloudBillingAccount, now: Date): Promi
       warnings.push(`未能从路径 "${path}" 读取到有效的${label}，请检查点路径映射。`)
       return null
     }
-    return v * scale
+    const scaled = scaleMoneyValue(v, scale)
+    if (scaled === null) {
+      warnings.push(`路径 "${path}" 的${label}经缩放后超出有效数值范围，已忽略。`)
+      return null
+    }
+    return scaled
   }
   const rawGross = readAmount(map.monthGrossPath, '本月消费')
   const rawNet = readAmount(map.monthNetPath, '本月净支出')
@@ -1119,6 +1127,10 @@ async function fetchCustomApiFigures(acc: CloudBillingAccount, now: Date): Promi
   const creditRemaining = readAmount(map.creditRemainingPath, '赠金余额')
   if (rawGross === null && rawNet === null && cashBalance === null && creditRemaining === null) {
     throw new Error(`${vendor} API 响应中未找到任何已映射的金额字段，请检查点路径映射`)
+  }
+  // M-09: If the user mapped spend paths and BOTH failed to parse, do not silently overwrite spend with 0
+  if ((map.monthGrossPath || map.monthNetPath) && rawGross === null && rawNet === null) {
+    throw new Error(`${vendor} API 已配置本月消费/净支出映射路径，但本次响应未能解析出有效消费金额，已中止覆盖`)
   }
   if (!map.monthGrossPath && !map.monthNetPath) {
     warnings.push('未映射本月消费字段，本月消费显示为 0，预算进度不可用作参考。')
@@ -1171,6 +1183,9 @@ async function fetchCustomBilling(rawAcc: CloudBillingAccount): Promise<CloudBil
       totalCreditRemaining: remaining,
       earliestExpiry: null
     }
+  } else if ((acc.creditGrants?.length || 0) > 0 && monthPromo > 0) {
+    // M-07: Clarify that manual grant deductions without historical ledger reflect current-month estimate only
+    warnings.push('手动赠金余额仅基于本月推断抵扣估算，跨月使用时请在账户设置中校准余额。')
   }
 
   const availablePool = cred.totalCreditRemaining + Math.max(0, fig.cashBalance ?? 0)
@@ -1401,7 +1416,10 @@ export class CloudBillingManager extends EventEmitter {
     }
     if (acc.mode === 'api' && acc.autoRefreshMinutes > 0 && this.hasCredentials(acc)) {
       const minMinutes = acc.provider === 'aws' ? 60 : 5
-      const ms = Math.max(minMinutes, acc.autoRefreshMinutes) * 60_000
+      // M-12: Clamp to [minMinutes, 10080] so 32-bit Node setInterval delay can never overflow
+      const clampedMinutes = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
+      if (clampedMinutes <= 0) return
+      const ms = clampedMinutes * 60_000
       const t = setInterval(() => {
         void this.refreshAccount(acc.id).catch((e) =>
           console.warn(`[cloud-billing:${acc.name}] auto refresh failed:`, (e as Error).message)
@@ -1443,6 +1461,10 @@ export class CloudBillingManager extends EventEmitter {
       candidate.provider === 'tencent' ||
       (candidate.provider === 'huawei' && candidate.huaweiSite !== 'intl')
     candidate.currency = (candidate.currency || (defaultCny ? 'CNY' : 'USD')).toUpperCase()
+    candidate.autoRefreshMinutes = clampBillingRefreshMinutes(
+      candidate.autoRefreshMinutes,
+      candidate.provider === 'aws' ? 60 : 5
+    )
     if (!Array.isArray(candidate.creditGrants)) candidate.creditGrants = []
 
     // Strict in-memory validation BEFORE writing to disk

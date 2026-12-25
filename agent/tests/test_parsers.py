@@ -724,6 +724,36 @@ class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
         # 0.5 core quota using 250,000 usec in 1.0s -> 50.0%
         self.assertAlmostEqual(vmmon_agent.compute_cgroup_cpu_percent(0, 250000, 1.0, 0.5), 50.0)
 
+        # M-13: container buffers/swap never leak host /proc/meminfo values; memory.swap.* is applied when set
+        host_with_swap = dict(host_mem, buffers=2 * gib, cached=4 * gib, swap_total=8 * gib, swap_used=3 * gib)
+        cg_swap = vmmon_agent.apply_cgroup_v2_memory(
+            host_with_swap,
+            str(gib),
+            str(256 * mib),
+            "file 0\n",
+            str(512 * mib),
+            str(64 * mib),
+        )
+        self.assertEqual(cg_swap["buffers"], 0)
+        self.assertEqual(cg_swap["cached"], 0)
+        self.assertEqual(cg_swap["swap_total"], 512 * mib)
+        self.assertEqual(cg_swap["swap_used"], 64 * mib)
+
+        # M-14: resolve_cgroup_v2_container_dir strips vmmon-agent.service leaf while keeping container subtree
+        with tempfile.TemporaryDirectory() as cg_root:
+            lxc_dir = os.path.join(cg_root, "lxc.payload.ct100")
+            os.makedirs(lxc_dir, exist_ok=True)
+            self.assertEqual(
+                vmmon_agent.resolve_cgroup_v2_container_dir("0::/system.slice/vmmon-agent.service\n", cg_root),
+                cg_root,
+            )
+            self.assertEqual(
+                vmmon_agent.resolve_cgroup_v2_container_dir(
+                    "0::/lxc.payload.ct100/system.slice/vmmon-agent.service\n", cg_root
+                ),
+                lxc_dir,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

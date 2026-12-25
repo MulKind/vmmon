@@ -220,34 +220,40 @@ class VmRuntime {
   }
 
   /** Open tunnel to the agent and verify it; sets no-agent state when missing. */
-  async attachAgent(expectedGen = this.gen): Promise<void> {
+  async attachAgent(expectedGen = this.gen, force = false): Promise<{ ok: boolean; message?: string }> {
     const session = this.session
-    if (!session || this.stopped || this.gen !== expectedGen) return
-    if (this.busy.attachGen === expectedGen) return
+    if (!session || this.stopped || this.gen !== expectedGen) {
+      return { ok: false, message: 'SSH 会话未就绪' }
+    }
+    if (!force && this.busy.attachGen === expectedGen) {
+      return { ok: this.status.state === 'connected', message: this.status.message }
+    }
     this.busy.attachGen = expectedGen
     try {
       if (!this.vm.agentToken) {
         const tok = await this.readRemoteToken(session)
-        if (this.stopped || this.gen !== expectedGen) return
+        if (this.stopped || this.gen !== expectedGen) return { ok: false, message: '连接已切换' }
         if (tok) this.vm = store.patchVm(this.vm.id, { agentToken: tok }) || this.vm
       }
       if (!this.vm.agentToken) {
-        this.setStatus('no-agent', 'VM 上未检测到 VMMon Agent，请点击“安装 Agent”')
+        const msg = 'VM 上未检测到 VMMon Agent，请点击“安装 Agent”'
+        this.setStatus('no-agent', msg)
         this.scheduleAgentProbe(expectedGen)
-        return
+        return { ok: false, message: msg }
       }
-      const t = await session.openTunnel('agent', '127.0.0.1', this.vm.agentPort || 9527)
-      if (this.stopped || this.gen !== expectedGen) return
+      // M-02: Agent control/polling uses dedicated 'agent' priority slot
+      const t = await session.openTunnel('agent', '127.0.0.1', this.vm.agentPort || 9527, undefined, undefined, 'agent')
+      if (this.stopped || this.gen !== expectedGen) return { ok: false, message: '连接已切换' }
       this.agent?.destroy()
       const agent = new AgentClient(t.localPort, this.vm.agentToken)
       this.agent = agent
       try {
         this.info = await agent.get<AgentInfo>('/api/v1/info')
       } catch (e) {
-        if (this.stopped || this.gen !== expectedGen) return
+        if (this.stopped || this.gen !== expectedGen) return { ok: false, message: '连接已切换' }
         if (e instanceof AgentHttpError && e.status === 401) {
           const tok = await this.readRemoteToken(session)
-          if (this.stopped || this.gen !== expectedGen) return
+          if (this.stopped || this.gen !== expectedGen) return { ok: false, message: '连接已切换' }
           if (tok && tok !== this.vm.agentToken) {
             this.vm = store.patchVm(this.vm.id, { agentToken: tok }) || this.vm
             agent.destroy()
@@ -257,18 +263,21 @@ class VmRuntime {
           } else throw new Error('Agent Token 无效')
         } else throw e
       }
-      if (this.stopped || this.gen !== expectedGen) return
+      if (this.stopped || this.gen !== expectedGen) return { ok: false, message: '连接已切换' }
       this.mgr.emit('info', this.vm.id, this.info)
       this.backoff = 3000
       this.metricFails = 0
       this.setStatus('connected')
       this.startPolling()
+      return { ok: true }
     } catch (e) {
-      if (this.stopped || this.gen !== expectedGen) return
+      if (this.stopped || this.gen !== expectedGen) return { ok: false, message: '连接已切换' }
       const msg = (e as Error).message || String(e)
       const missing = /ECONNRESET|socket hang up|Connection refused|ECONNREFUSED|Channel open failure/i.test(msg)
-      this.setStatus('no-agent', missing ? 'Agent 未运行（端口无响应），请安装或重启 Agent' : 'Agent 错误: ' + msg)
+      const statusMsg = missing ? 'Agent 未运行（端口无响应），请安装或重启 Agent' : 'Agent 错误: ' + msg
+      this.setStatus('no-agent', statusMsg)
       this.scheduleAgentProbe(expectedGen)
+      return { ok: false, message: statusMsg }
     } finally {
       if (this.busy.attachGen === expectedGen) this.busy.attachGen = -1
     }
@@ -320,6 +329,11 @@ class VmRuntime {
       }
     } catch (e) {
       if (this.stopped || this.gen !== myGen) return
+      // M-02: Local exec-relay slot saturation should not force a full SSH reconnect
+      if ((e as { code?: string })?.code === 'RELAY_SLOT_EXHAUSTED') {
+        console.warn(`[${this.vm.name}] metrics poll delayed: ${(e as Error).message}`)
+        return
+      }
       this.metricFails++
       if (this.metricFails === 3) this.setStatus('error', '获取指标失败: ' + (e as Error).message)
       if (this.metricFails >= 6) {
@@ -586,13 +600,17 @@ export class VmManager extends EventEmitter {
           throw new Error('当前用户需要 sudo 密码。请使用有免密 sudo 的账号（GCP 默认账号均有），或手动执行 agent/install.sh')
         throw new Error(`安装失败（退出码 ${r.code}）`)
       }
-      log('安装成功，Token 已保存')
+      log('安装成功，Token 已保存，正在验证客户端隧道连通性…')
       const updated = store.patchVm(vmId, { agentToken: token })
       if (updated) {
         rt.vm = updated
         this.emit('vm-updated', redactVm(updated))
       }
-      await rt.attachAgent()
+      const verify = await rt.attachAgent(undefined, true)
+      if (!verify.ok) {
+        throw new Error(`远端 Agent 已安装，但客户端隧道连通验证失败：${verify.message || '请检查 Agent 端口与 SSH 转发模式'}`)
+      }
+      log('客户端隧道验证通过，监控已启动')
     } finally {
       await s.exec(`rm -rf '${tmpDir}'`, { timeoutMs: 10000 }).catch(() => {})
     }
