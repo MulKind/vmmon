@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { CreditGrant } from '@shared/types'
 import type { Tab } from '../store'
-import { state, openVm, openBilling, errMsg, toast } from '../store'
+import { state, openVm, openBilling, isAllowedGcpSessionUrl, errMsg, toast } from '../store'
 import ServicePanel from './ServicePanel.vue'
 import Icon from './Icon.vue'
 
@@ -48,6 +48,19 @@ const isTunnelAddr = computed(() => {
   }
 })
 
+function localTodayIso(): string {
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function extractGcpBillingIdFromUrl(url: string): string | undefined {
+  const m = /\/billing\/([0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6})(?:\/|\?|$)/i.exec(url)
+  return m ? m[1].toUpperCase() : undefined
+}
+
 async function syncGcpCredits(): Promise<void> {
   const el = wv.value
   if (!el) return
@@ -56,14 +69,20 @@ async function syncGcpCredits(): Promise<void> {
     toast('请先登录并停留在 Google Cloud 结算页面后再点击同步', 'error')
     return
   }
+  const urlBillingId = extractGcpBillingIdFromUrl(curUrl)
   if (!/\/credits(\b|\/|\?|$)/i.test(curUrl)) {
-    const m = /\/billing\/([0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6})/i.exec(curUrl)
-    const acctId = m?.[1] || state.billingConfig?.billingAccountId
+    // #7: Read configured GCP billing account ID from multi-cloud state instead of legacy billingConfig
+    const gcpAccounts = state.cloudBillingAccounts.filter((a) => a.provider === 'gcp')
+    const fallbackAcctId =
+      gcpAccounts.length === 1
+        ? gcpAccounts[0].gcpBillingAccountId || state.cloudBillingSummaries[gcpAccounts[0].id]?.account?.billingAccountId
+        : undefined
+    const acctId = urlBillingId || fallbackAcctId
     if (acctId && !acctId.includes('DEMO')) {
       void el.loadURL(`https://console.cloud.google.com/billing/${acctId}/credits`)
       toast('已为你跳转到「赠金 (Credits)」明细页，等页面加载完毕后再点一次即可同步', 'info')
     } else {
-      toast('请先在左侧菜单点击进入某个结算账户的「赠金 (Credits)」页面后再点同步', 'info')
+      toast('请先在左侧菜单点击进入目标结算账户的「赠金 (Credits)」页面后再点同步', 'info')
     }
     return
   }
@@ -71,9 +90,7 @@ async function syncGcpCredits(): Promise<void> {
   syncingCredits.value = true
   try {
     interface ParsedPage {
-      ready: boolean
-      wrongOrigin?: boolean
-      noCreditsText: boolean
+      status: 'pending' | 'wrong_origin' | 'empty' | 'success'
       currency: string
       expiredCount: number
       grants: { name: string; remaining: number; expiresAt?: string }[]
@@ -81,28 +98,48 @@ async function syncGcpCredits(): Promise<void> {
 
     const parsed = await el.executeJavaScript<ParsedPage>(`(() => {
       if (location.origin !== 'https://console.cloud.google.com' || !/\\/credits(\\b|\\/|\\?|$)/i.test(location.pathname)) {
-        return { ready: false, wrongOrigin: true, noCreditsText: false, currency: '', expiredCount: 0, grants: [] };
+        return { status: 'wrong_origin', currency: '', expiredCount: 0, grants: [] };
       }
       const bodyText = (document.body?.innerText || '').trim();
-      if (!bodyText || bodyText.length < 30) return { ready: false, noCreditsText: false, currency: '', expiredCount: 0, grants: [] };
+      if (!bodyText || bodyText.length < 30) {
+        return { status: 'pending', currency: '', expiredCount: 0, grants: [] };
+      }
 
       const noCredRe = /没有赠金|没有任何赠金|目前没有赠金|找不到.*赠金|无可用赠金|no credits|don't have any credits|no promotional credits/i;
       const inactiveRe = /已过期|已用完|已用尽|已耗尽|已失效|已取消|不可用|expired|exhausted|depleted|canceled|cancelled|inactive/i;
 
+      // N5: Accurate currency detection (avoid mapping A$/C$/S$ to USD) and European/US decimal parsing
       function parseMoney(s) {
         if (!s) return null;
         let cur = '';
-        if (/HK\\$/i.test(s)) cur = 'HKD';
-        else if (/NT\\$/i.test(s)) cur = 'TWD';
-        else if (/CN¥|RMB/i.test(s)) cur = 'CNY';
-        else if (/€/.test(s)) cur = 'EUR';
-        else if (/£/.test(s)) cur = 'GBP';
-        else if (/US\\$|\\$/.test(s)) cur = 'USD';
-        const m = s.replace(/,/g, '').match(/-?\\d+(?:\\.\\d+)?/);
-        if (!m) return null;
-        return { amount: parseFloat(m[0]), cur };
+        if (/HK\\$|HKD/i.test(s)) cur = 'HKD';
+        else if (/NT\\$|TWD/i.test(s)) cur = 'TWD';
+        else if (/AU\\$|A\\$|AUD/i.test(s)) cur = 'AUD';
+        else if (/CA\\$|C\\$|CAD/i.test(s)) cur = 'CAD';
+        else if (/SG\\$|S\\$|SGD/i.test(s)) cur = 'SGD';
+        else if (/CN¥|CNY|RMB/i.test(s)) cur = 'CNY';
+        else if (/JP¥|JPY/i.test(s)) cur = 'JPY';
+        else if (/€|EUR/i.test(s)) cur = 'EUR';
+        else if (/£|GBP/i.test(s)) cur = 'GBP';
+        else if (/US\\$|USD/i.test(s) || /(?:^|[\\s(-])\\$(?=\\s*\\d)/.test(s)) cur = 'USD';
+
+        const numMatch = s.match(/-?\\d[\\d.,\\s]*\\d|-?\\d/);
+        if (!numMatch) return null;
+        let raw = numMatch[0].replace(/\\s+/g, '');
+        const lastComma = raw.lastIndexOf(',');
+        const lastDot = raw.lastIndexOf('.');
+        if (lastComma > lastDot && raw.length - lastComma - 1 <= 2) {
+          // European decimal comma (e.g. 1.234,56 -> 1234.56)
+          raw = raw.replace(/\\./g, '').replace(',', '.');
+        } else {
+          raw = raw.replace(/,/g, '');
+        }
+        const amount = parseFloat(raw);
+        if (!Number.isFinite(amount)) return null;
+        return { amount, cur };
       }
 
+      // N5: Format dates using local calendar Y/M/D so UTC+8 never shifts English dates back by one day
       function parseDate(s) {
         if (!s) return undefined;
         const zh = s.match(/(20\\d{2})\\s*年\\s*(\\d{1,2})\\s*月\\s*(\\d{1,2})/);
@@ -111,17 +148,23 @@ async function syncGcpCredits(): Promise<void> {
         if (iso) return iso[1] + '-' + iso[2].padStart(2, '0') + '-' + iso[3].padStart(2, '0');
         const d = new Date(s);
         if (!isNaN(d.getTime()) && d.getFullYear() >= 2020 && d.getFullYear() <= 2040) {
-          return d.toISOString().slice(0, 10);
+          const y = d.getFullYear();
+          const m = String(d.getMonth() + 1).padStart(2, '0');
+          const day = String(d.getDate()).padStart(2, '0');
+          return y + '-' + m + '-' + day;
         }
         return undefined;
       }
 
       let detectedCur = '';
       let expiredCount = 0;
+      let matchedGrids = 0;
       const grants = [];
 
       const grids = Array.from(document.querySelectorAll('table, [role="grid"], [role="table"]'));
       for (const grid of grids) {
+        // Avoid double-counting nested table inside [role="grid"]
+        if (grid.parentElement && grid.parentElement.closest('table, [role="grid"], [role="table"]')) continue;
         const rows = Array.from(grid.querySelectorAll('tr, [role="row"]'));
         if (rows.length < 2) continue;
         const headerCells = Array.from(rows[0].querySelectorAll('th, td, [role="columnheader"]')).map(c => (c.innerText || '').trim());
@@ -130,6 +173,7 @@ async function syncGcpCredits(): Promise<void> {
         const nameIdx = headerCells.findIndex(h => /赠金|名称|说明|credit|name|description/i.test(h));
         const expIdx = headerCells.findIndex(h => /到期|结束|有效|expir|end date/i.test(h));
         if (remIdx < 0) continue;
+        matchedGrids++;
 
         for (let i = 1; i < rows.length; i++) {
           const cells = Array.from(rows[i].querySelectorAll('td, [role="gridcell"], [role="cell"]')).map(c => (c.innerText || '').trim());
@@ -152,25 +196,35 @@ async function syncGcpCredits(): Promise<void> {
         }
       }
 
-      return {
-        ready: true,
-        noCreditsText: noCredRe.test(bodyText),
-        currency: detectedCur,
-        expiredCount,
-        grants
-      };
+      // N1: Distinguish "table not rendered / unrecognized headers" from "explicitly zero credits"
+      if (grants.length > 0) {
+        return { status: 'success', currency: detectedCur, expiredCount, grants };
+      }
+      if (expiredCount > 0 || noCredRe.test(bodyText)) {
+        return { status: 'empty', currency: detectedCur, expiredCount, grants: [] };
+      }
+      if (matchedGrids > 0) {
+        return { status: 'empty', currency: detectedCur, expiredCount: 0, grants: [] };
+      }
+      return { status: 'pending', currency: '', expiredCount: 0, grants: [] };
     })()`)
 
-    if (parsed.wrongOrigin || !/\/credits(\b|\/|\?|$)/i.test(el.getURL())) {
-      toast('同步期间页面发生了跳转，请停留在「赠金 (Credits)」页面后重试', 'error')
+    const afterUrl = el.getURL() || ''
+    const afterBillingId = extractGcpBillingIdFromUrl(afterUrl)
+    if (
+      parsed.status === 'wrong_origin' ||
+      !/\/credits(\b|\/|\?|$)/i.test(afterUrl) ||
+      (urlBillingId && afterBillingId && urlBillingId !== afterBillingId)
+    ) {
+      toast('同步期间页面或结算账户发生了跳转，请停留在目标「赠金 (Credits)」页面后重试', 'error')
       return
     }
-    if (!parsed.ready) {
-      toast('页面仍在加载中，请稍候再试', 'info')
+    if (parsed.status === 'pending') {
+      toast('尚未检测到已加载完成的赠金表格或无赠金提示，为避免误清空历史数据已中止同步，请等待页面完全加载后再试', 'info')
       return
     }
 
-    const todayIso = new Date().toISOString().slice(0, 10)
+    const todayIso = localTodayIso()
     const grants: CreditGrant[] = parsed.grants.map((g, idx) => ({
       id: `sync-${Date.now()}-${idx}`,
       name: g.name,
@@ -180,6 +234,7 @@ async function syncGcpCredits(): Promise<void> {
     }))
 
     const res = await window.api.syncGcpConsoleCredits({
+      billingAccountId: urlBillingId,
       grants,
       currency: parsed.currency || undefined
     })
@@ -190,10 +245,10 @@ async function syncGcpCredits(): Promise<void> {
 
     if (grants.length === 0) {
       const detail = parsed.expiredCount > 0 ? `（识别到 ${parsed.expiredCount} 项已过期/已用完赠金）` : ''
-      toast(`已同步：当前账户可用赠金为 $0.00${detail}`, 'ok')
+      toast(`已同步「${res.account.name}」：当前账户可用赠金为 $0.00${detail}`, 'ok')
     } else {
       const sum = grants.reduce((s, g) => s + g.totalAmount, 0)
-      toast(`已同步 ${grants.length} 项有效赠金，可用余额共 ${res.account.currency} ${sum.toFixed(2)}`, 'ok')
+      toast(`已同步「${res.account.name}」${grants.length} 项有效赠金，可用余额共 ${res.account.currency} ${sum.toFixed(2)}`, 'ok')
     }
   } catch (e) {
     toast('同步失败: ' + errMsg(e), 'error')
@@ -218,6 +273,13 @@ function go(): void {
   let u = addr.value.trim()
   if (!u) return
   if (!/^https?:\/\//i.test(u)) u = 'http://' + u
+  // #2: Keep persist:gcp-console strictly confined to Google Console/Sign-in domains
+  if (props.tab.partition === 'persist:gcp-console' && !isAllowedGcpSessionUrl(u)) {
+    void window.api.openExternal(u)
+    toast('非 Google 控制台地址已在系统浏览器中打开，以隔离登录态', 'info')
+    syncNav()
+    return
+  }
   errText.value = ''
   void wv.value?.loadURL(u)
 }

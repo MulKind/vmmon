@@ -9,6 +9,7 @@ import {
   clampBillingRefreshMinutes,
   clampTerminalSize,
   compareSemver,
+  computeEarliestActiveExpiry,
   computeHostFingerprint,
   evaluateServiceAlerts,
   evaluateVmMetricAlerts,
@@ -17,8 +18,10 @@ import {
   extractAllowedGcpConsoleUrl,
   formatValidatedBqTableRef,
   isAgentOutdated,
+  isAllowedGcpConsoleSessionUrl,
   isAllowedGcpConsoleUrl,
   isLocalTunnelUrl,
+  isLoopbackHost,
   isSafeHttpUrl,
   isValidContainerId,
   MAX_BILLING_REFRESH_MINUTES,
@@ -61,6 +64,7 @@ import {
   signTencentTc3
 } from '../src/main/cloudSigners.ts'
 import { SshSession } from '../src/main/ssh.ts'
+import { AgentClient } from '../src/main/agent.ts'
 
 describe('SSH host key TOFU verification', () => {
   it('pins fingerprint on first connection and rejects mismatched key', () => {
@@ -866,7 +870,8 @@ describe('SSH exec-relay fallback classification and security boundaries', () =>
   it('rejects invalid ports, shell injection attempts, and non-loopback SSRF hosts', () => {
     assert.deepEqual(validateExecRelayTarget('127.0.0.1', 9527), { host: '127.0.0.1', port: 9527 })
     assert.deepEqual(validateExecRelayTarget('localhost', 8080), { host: '127.0.0.1', port: 8080 })
-    assert.deepEqual(validateExecRelayTarget('::1', 443), { host: '127.0.0.1', port: 443 })
+    // B9: Explicit IPv6 loopback is preserved instead of forced to 127.0.0.1
+    assert.deepEqual(validateExecRelayTarget('::1', 443), { host: '::1', port: 443 })
 
     for (const badPort of [0, -1, 65536, 70000, NaN, 80.5, '9527; id' as unknown as number]) {
       assert.throws(() => validateExecRelayTarget('127.0.0.1', badPort))
@@ -880,7 +885,9 @@ describe('SSH exec-relay fallback classification and security boundaries', () =>
   it('builds a base64-encoded python3 relay command with strict port argument and zero embedded secrets', () => {
     const cmd = buildExecRelayCommand(9527)
     assert.match(cmd, /^python3 -u -c "import base64,sys;exec\(base64\.b64decode\('[A-Za-z0-9+/=]+'\)\)" 9527$/)
-    assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('("127.0.0.1", port)'))
+    const cmdV6 = buildExecRelayCommand(8080, '::1')
+    assert.match(cmdV6, /^python3 -u -c "import base64,sys;exec\(base64\.b64decode\('[A-Za-z0-9+/=]+'\)\)" 8080 ::1$/)
+    assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('("127.0.0.1", "::1")'))
     assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('sock_read_eof and not to_out and stdin_eof and not to_sock'))
     assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('half_close_deadline'))
     assert.ok(!cmd.includes('Bearer'))
@@ -1091,7 +1098,98 @@ describe('Billing edge-case hardening (M-08..M-12)', () => {
     // L-01: Relay script refreshes half_close_deadline on both sock.send and os.write progress
     const deadlineUpdates = EXEC_RELAY_PYTHON_SCRIPT.match(/half_close_deadline = time\.monotonic\(\) \+ HALF_CLOSE_GRACE/g) || []
     assert.ok(deadlineUpdates.length >= 6, `expected >= 6 deadline updates (2 half-close + 2 reads + 2 writes), got ${deadlineUpdates.length}`)
-    assert.equal(EXPECTED_AGENT_VERSION, '0.3.7')
+    assert.equal(EXPECTED_AGENT_VERSION, '0.3.8')
+  })
+})
+
+describe('Trilateral v2.2.4 hardening (B1, B4, #2, #5, #6, N11)', () => {
+  it('preserves RELAY_SLOT_EXHAUSTED error code end-to-end via AgentClient direct stream opener (B1)', async () => {
+    const client = new AgentClient(async () => {
+      const err = new Error('exec-relay 等待队列已满') as Error & { code?: string }
+      err.code = 'RELAY_SLOT_EXHAUSTED'
+      throw err
+    }, 'test-token')
+    try {
+      await assert.rejects(
+        () => client.get('/api/v1/metrics', 2000),
+        (err: unknown) => (err as { code?: string })?.code === 'RELAY_SLOT_EXHAUSTED'
+      )
+    } finally {
+      client.destroy()
+    }
+  })
+
+  it('enforces persist:gcp-console domain allowlist (#2) and loopback detection (#5)', () => {
+    assert.equal(isAllowedGcpConsoleSessionUrl('https://console.cloud.google.com/billing/01AAAA-BBBBBB-CCCCCC/credits'), true)
+    assert.equal(isAllowedGcpConsoleSessionUrl('https://accounts.google.com/signin/v2'), true)
+    assert.equal(isAllowedGcpConsoleSessionUrl('http://console.cloud.google.com/billing'), false)
+    assert.equal(isAllowedGcpConsoleSessionUrl('https://console.cloud.google.com.evil.com/'), false)
+    assert.equal(isAllowedGcpConsoleSessionUrl('https://example.com/'), false)
+
+    assert.equal(isLoopbackHost('127.0.0.1'), true)
+    assert.equal(isLoopbackHost('localhost'), true)
+    assert.equal(isLoopbackHost('[::1]'), true)
+    assert.equal(isLoopbackHost('my-nas.local'), true)
+    assert.equal(isLoopbackHost('api.example.com'), false)
+  })
+
+  it('strips VM clear* flags via strict import allowlist (#6), parses [IPv6]:port (N11), and filters earliest active expiry (B4)', () => {
+    const hostileBundle = JSON.stringify({
+      schema: 'vmmon-export-v1',
+      vms: [
+        {
+          id: 'vm-1',
+          name: 'Imported',
+          kind: 'ssh',
+          host: 'ssh://root@[::1]:2222',
+          port: 22,
+          username: '',
+          authType: 'password',
+          password: 'injected-password',
+          clearPassword: true,
+          clearPassphrase: true,
+          clearAgentToken: true,
+          agentPort: 9527
+        }
+      ]
+    })
+    const { vms } = parseImportBundle(hostileBundle)
+    assert.equal(vms.length, 1)
+    assert.equal(vms[0].host, '::1')
+    assert.equal(vms[0].port, 2222)
+    assert.equal(vms[0].username, 'root')
+    assert.equal('clearPassword' in vms[0], false)
+    assert.equal('clearPassphrase' in vms[0], false)
+    assert.equal('clearAgentToken' in vms[0], false)
+
+    const existing: VmConfig = {
+      id: 'vm-1',
+      name: 'Existing',
+      kind: 'ssh',
+      host: '::1',
+      port: 2222,
+      username: 'root',
+      authType: 'password',
+      password: 'kept-local-password',
+      agentPort: 9527
+    }
+    const merged = mergeVmSecrets(vms[0], existing)
+    assert.equal(merged.password, 'kept-local-password')
+
+    // B4: computeEarliestActiveExpiry ignores expired, zero-remaining, and undated grants
+    assert.equal(
+      computeEarliestActiveExpiry(
+        [
+          { expiresAt: '2026-12-01', remaining: 50, expired: true },
+          { expiresAt: '2026-12-26', remaining: 0, expired: false },
+          { expiresAt: '2027-03-01', remaining: 25, expired: false },
+          { expiresAt: '2027-01-15', remaining: 10, expired: false },
+          { remaining: 99, expired: false }
+        ],
+        '2026-12-25'
+      ),
+      '2027-01-15'
+    )
   })
 })
 

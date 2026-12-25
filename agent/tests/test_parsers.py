@@ -862,6 +862,70 @@ class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
         self.assertEqual(cg_swap_max_zero["swap_total"], 0)
         self.assertEqual(cg_swap_max_zero["swap_used"], 0)
 
+        # B8: Container with unlimited RAM + swap.max=max + swap.current=0 must not leak host swap_used,
+        # whereas a host root cgroup (in_container_cgroup=False) retains /proc/meminfo swap_used.
+        cg_container_unlimited_ram = vmmon_agent.apply_cgroup_v2_memory(
+            host_with_swap,
+            "max\n",
+            str(256 * mib),
+            None,
+            "max\n",
+            "0\n",
+            in_container_cgroup=True,
+        )
+        self.assertEqual(cg_container_unlimited_ram["swap_used"], 0)
+        self.assertEqual(cg_container_unlimited_ram["total"], host_with_swap["total"])
+
+        host_root_unlimited = vmmon_agent.apply_cgroup_v2_memory(
+            host_with_swap,
+            None,
+            None,
+            None,
+            "max\n",
+            "0\n",
+            in_container_cgroup=False,
+        )
+        self.assertEqual(host_root_unlimited["swap_used"], 3 * gib)
+
+    def test_v038_systemd_hardening_and_snapshot_isolation(self) -> None:
+        state = vmmon_agent.AgentState({"token": "test"})
+
+        # #3: Leading '-' unit names are rejected for both actions and logs; stopping vmmon-agent itself is forbidden
+        code_flag, _ = state.perform_service_action("systemd:--root", "restart")
+        self.assertEqual(code_flag, 400)
+        code_log_flag, _ = state.get_service_logs("systemd:--help", lines=10)
+        self.assertEqual(code_log_flag, 400)
+        code_self_stop, _ = state.perform_service_action("systemd:vmmon-agent", "stop")
+        self.assertEqual(code_self_stop, 403)
+        code_self_stop2, _ = state.perform_service_action("systemd:vmmon-agent.service", "stop")
+        self.assertEqual(code_self_stop2, 403)
+
+        # #4: get_services() returns independent clean copies without '_' internal keys
+        state._services_cache = {
+            "ts": 1732000000.0,
+            "services": [
+                {
+                    "id": "docker:web",
+                    "name": "web",
+                    "status": "running",
+                    "health": "healthy",
+                    "_exit_code": 0,
+                    "ports": [{"port": 8080, "host_port": 8080, "proto": "tcp"}],
+                    "container": {"id": "aaaa11112222", "health": None},
+                }
+            ],
+        }
+        snap = state.get_services()
+        self.assertNotIn("_exit_code", snap["services"][0])
+        snap["services"][0]["health"] = "mutated"
+        self.assertEqual(state._services_cache["services"][0]["health"], "healthy")
+
+        # B7: Health check results for a changed instance fingerprint (container ID changed) are dropped
+        fp1 = state._service_instance_key(state._services_cache["services"][0])
+        other = dict(state._services_cache["services"][0], container={"id": "bbbb33334444", "health": None})
+        fp2 = state._service_instance_key(other)
+        self.assertNotEqual(fp1, fp2)
+
 
 if __name__ == "__main__":
     unittest.main()

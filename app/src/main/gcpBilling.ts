@@ -3,14 +3,14 @@ import https from 'https'
 import type net from 'net'
 import tls from 'tls'
 import { createHash, createSign } from 'crypto'
-import { EventEmitter } from 'events'
 import { proxySocket } from './ssh'
 import { store } from './store'
 import {
   allocateCreditsWaterfall,
+  computeEarliestActiveExpiry,
   extractAccountIdFromTable,
   formatValidatedBqTableRef,
-  mergeBillingSecrets,
+  isLoopbackHost,
   selectBillingExportTable,
   summarizeCreditGrants,
   validateAllowedTokenUri,
@@ -18,7 +18,6 @@ import {
   validateBqProjectId
 } from './coreLogic'
 import type {
-  CreditGrant,
   GcpBillingAccountInfo,
   GcpBillingConfig,
   GcpBillingSummary,
@@ -53,6 +52,7 @@ function rawHttpsRequest(
     const timeoutMs = opts.timeoutMs ?? 25000
 
     const agent = isPlainHttp ? new http.Agent({ keepAlive: false }) : new https.Agent({ keepAlive: false })
+    let connectionEstablished = false
     ;(agent as unknown as { createConnection: unknown }).createConnection = (
       _options: unknown,
       cb: (err: Error | null, sock?: net.Socket) => void
@@ -61,6 +61,7 @@ function rawHttpsRequest(
       const finish = (err: Error | null, sock?: net.Socket): void => {
         if (settled) return
         settled = true
+        if (!err && sock) connectionEstablished = true
         cb(err, sock)
       }
       proxySocket(proxy, u.hostname, port, timeoutMs)
@@ -120,7 +121,10 @@ function rawHttpsRequest(
           }
           chunks.push(c)
         })
-        res.on('error', reject)
+        res.on('error', (err) => {
+          ;(err as Error & { _requestSent?: boolean })._requestSent = true
+          reject(err)
+        })
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
           let json: unknown = null
@@ -134,8 +138,16 @@ function rawHttpsRequest(
       }
     )
 
-    req.on('timeout', () => req.destroy(new Error(`请求超时: ${u.hostname}${u.pathname}`)))
-    req.on('error', reject)
+    req.on('timeout', () => {
+      const err = new Error(`请求超时: ${u.hostname}${u.pathname}`) as Error & { _requestSent?: boolean }
+      err._requestSent = connectionEstablished
+      req.destroy(err)
+    })
+    req.on('error', (err) => {
+      const e = err as Error & { _requestSent?: boolean }
+      if (e._requestSent === undefined) e._requestSent = connectionEstablished
+      reject(err)
+    })
     if (bodyBuf) req.write(bodyBuf)
     req.end()
   })
@@ -146,15 +158,28 @@ export async function httpsWithFallback(
   opts: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string; timeoutMs?: number }
 ): Promise<HttpResponse> {
   const proxy = store.settings.proxy
-  const allowFallback = store.settings.allowDirectFallback
+  // #5: Always bypass proxy for loopback / .local targets (NO_PROXY compliance for local custom APIs)
+  let bypassProxy = false
+  try {
+    bypassProxy = isLoopbackHost(new URL(urlStr).hostname)
+  } catch {
+    bypassProxy = false
+  }
+  const effectiveProxy: ProxySettings = bypassProxy ? { ...proxy, type: 'none' } : proxy
+  const allowFallback = !bypassProxy && store.settings.allowDirectFallback
   const attempts: ProxySettings[] =
-    proxy.type !== 'none' && allowFallback ? [proxy, { ...proxy, type: 'none' }] : [proxy]
+    effectiveProxy.type !== 'none' && allowFallback ? [effectiveProxy, { ...effectiveProxy, type: 'none' }] : [effectiveProxy]
+  const isPost = (opts.method || 'GET').toUpperCase() === 'POST'
   let lastErr: Error | null = null
-  for (const p of attempts) {
+  for (let i = 0; i < attempts.length; i++) {
     try {
-      return await rawHttpsRequest(urlStr, opts, p)
+      return await rawHttpsRequest(urlStr, opts, attempts[i])
     } catch (e) {
       lastErr = e as Error
+      // B5: Never replay a POST request on fallback if the TCP/TLS connection was already established and bytes may have been sent
+      if (isPost && (e as { _requestSent?: boolean })?._requestSent) {
+        break
+      }
     }
   }
   throw lastErr || new Error('网络请求失败')
@@ -691,11 +716,8 @@ GROUP BY credit_name, credit_type, usage_date, inv_month, is_promo
     warnings.push('检测到本月账单已产生实际应付净额且未触发赠金抵扣，你配置的赠金可能已过期或用尽，建议点击右上角「内置浏览器查赠金页」一键同步核实。')
   }
 
-  const expiries = grantsBreakdown
-    .map((g) => g.expiresAt)
-    .filter((d): d is string => Boolean(d))
-    .sort()
-  const earliestExpiry = expiries[0] || null
+  // B4: Compute earliestExpiry strictly across unexpired grants with positive remaining balance
+  const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
   const estimatedRunwayDays =
     dailyBurnRate7d > 0.005 && totalCreditRemaining > 0 ? Math.floor(totalCreditRemaining / dailyBurnRate7d) : null
 
@@ -824,7 +846,7 @@ export function buildDemoBillingSummary(cfg: GcpBillingConfig): GcpBillingSummar
     totalCreditGranted,
     totalCreditUsed,
     totalCreditRemaining,
-    earliestExpiry: grantsBreakdown[0]?.expiresAt || '2027-02-15',
+    earliestExpiry: computeEarliestActiveExpiry(grantsBreakdown),
     dailyBurnRate7d,
     estimatedRunwayDays: dailyBurnRate7d > 0 ? Math.floor(totalCreditRemaining / dailyBurnRate7d) : null,
     grantsBreakdown,
@@ -851,213 +873,3 @@ export function buildDemoBillingSummary(cfg: GcpBillingConfig): GcpBillingSummar
     warnings: ['当前为演示数据模式。配置 GCP 服务账号与 BigQuery 账单导出后即可自动拉取你的真实账单与赠金抵扣明细。']
   }
 }
-
-// ---------- Billing Manager ----------
-
-export class BillingManager extends EventEmitter {
-  private timer: NodeJS.Timeout | null = null
-  private inflight: Promise<GcpBillingSummary> | null = null
-  private configVersion = 0
-
-  init(): void {
-    this.scheduleTimer()
-    if (store.billing.mode === 'demo') {
-      const s = buildDemoBillingSummary(store.billing)
-      store.setBillingSummary(s)
-    } else if (store.billing.mode === 'bigquery' && store.billing.serviceAccountJson) {
-      void this.refresh().catch((e) => console.warn('[billing] background refresh failed:', (e as Error).message))
-    }
-  }
-
-  private scheduleTimer(): void {
-    if (this.timer) {
-      clearInterval(this.timer)
-      this.timer = null
-    }
-    const cfg = store.billing
-    if (cfg.mode === 'bigquery' && cfg.autoRefreshMinutes > 0) {
-      const ms = Math.max(5, cfg.autoRefreshMinutes) * 60_000
-      this.timer = setInterval(() => {
-        void this.refresh().catch((e) => console.warn('[billing] auto refresh failed:', (e as Error).message))
-      }, ms)
-    }
-  }
-
-  async saveConfig(cfg: GcpBillingConfig): Promise<{ config: GcpBillingConfig; summary: GcpBillingSummary | null }> {
-    // Validate everything in memory BEFORE persisting to disk so invalid SA JSON or identifiers never corrupt saved state
-    const candidate = mergeBillingSecrets(cfg, store.billing)
-    if (candidate.serviceAccountJson) {
-      const sa = parseServiceAccount(candidate.serviceAccountJson)
-      candidate.serviceAccountEmail = sa.client_email
-      if (!candidate.projectId && sa.project_id) candidate.projectId = sa.project_id
-    } else {
-      candidate.serviceAccountEmail = undefined
-    }
-
-    if (candidate.mode === 'bigquery') {
-      if (!candidate.serviceAccountJson) {
-        throw new Error('尚未配置 GCP 服务账号密钥 JSON')
-      }
-      if (!candidate.projectId?.trim()) {
-        throw new Error('请填写 BigQuery 所在的 GCP Project ID')
-      }
-      if (!candidate.datasetId?.trim()) {
-        throw new Error('请填写 BigQuery 账单导出的 Dataset 名称')
-      }
-      candidate.projectId = validateBqProjectId(candidate.projectId)
-      candidate.datasetId = validateBqIdentifier(candidate.datasetId, 'BigQuery Dataset 名称')
-      if (candidate.tableId?.trim()) {
-        candidate.tableId = validateBqIdentifier(candidate.tableId, 'BigQuery 表名')
-      }
-    }
-
-    this.configVersion++
-    this.inflight = null
-    store.setBilling(candidate)
-    this.scheduleTimer()
-
-    if (candidate.mode === 'unconfigured') {
-      store.setBillingSummary(null)
-      this.emit('summary', null)
-      return { config: store.billing, summary: null }
-    }
-
-    const summary = await this.refresh()
-    return { config: store.billing, summary }
-  }
-
-  async refresh(): Promise<GcpBillingSummary> {
-    if (this.inflight) return this.inflight
-    const p = this.doRefresh().finally(() => {
-      if (this.inflight === p) this.inflight = null
-    })
-    this.inflight = p
-    return p
-  }
-
-  private async doRefresh(): Promise<GcpBillingSummary> {
-    const snapVersion = this.configVersion
-    const cfg = store.billing
-    let summary: GcpBillingSummary
-    if (cfg.mode === 'demo') {
-      summary = buildDemoBillingSummary(cfg)
-    } else if (cfg.mode === 'bigquery') {
-      summary = await fetchBigQueryBillingSummary(cfg)
-      // Only patch auto-detected metadata if the user did not save a newer config while the query was running
-      if (this.configVersion === snapVersion) {
-        const latest = store.billing
-        const nextCurrency = summary.currency && summary.currency !== latest.currency ? summary.currency : latest.currency
-        const nextAccountId =
-          !latest.billingAccountId && summary.account?.billingAccountId
-            ? summary.account.billingAccountId
-            : latest.billingAccountId
-        if (nextCurrency !== latest.currency || nextAccountId !== latest.billingAccountId) {
-          store.setBilling({ ...latest, currency: nextCurrency, billingAccountId: nextAccountId })
-        }
-      }
-    } else {
-      throw new Error('尚未配置账单数据源')
-    }
-    if (this.configVersion !== snapVersion) {
-      return store.billingSummary || summary
-    }
-    store.setBillingSummary(summary)
-    this.emit('summary', summary)
-    return summary
-  }
-
-  async syncConsoleCredits(payload: {
-    grants: CreditGrant[]
-    currency?: string
-  }): Promise<{ config: GcpBillingConfig; summary: GcpBillingSummary | null }> {
-    const now = Date.now()
-    const curCfg = store.billing
-    const updatedCfg: GcpBillingConfig = {
-      ...curCfg,
-      currency: (payload.currency || curCfg.currency || 'USD').toUpperCase(),
-      creditGrants: payload.grants,
-      consoleSyncedAt: now
-    }
-    this.configVersion++
-    this.inflight = null
-    store.setBilling(updatedCfg)
-
-    if (updatedCfg.mode === 'bigquery' && updatedCfg.serviceAccountJson) {
-      const summary = await this.refresh()
-      return { config: store.billing, summary }
-    }
-
-    // Construct/update a console-synced credit snapshot without falsely marking mode as 'bigquery'
-    const prev = store.billingSummary
-    const todayIso = new Date().toISOString().slice(0, 10)
-    const grantsBreakdown = payload.grants.map((g) => {
-      const total = Math.max(0, Number(g.totalAmount) || 0)
-      const expired = Boolean(g.expiresAt && g.expiresAt < todayIso)
-      return {
-        id: g.id,
-        name: g.name,
-        total,
-        used: 0,
-        remaining: expired ? 0 : total,
-        expiresAt: g.expiresAt,
-        expired
-      }
-    })
-    const totalGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
-    const totalRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
-    const summaryMode: GcpBillingSummary['mode'] = updatedCfg.mode === 'demo' ? 'demo' : 'console'
-    const preservedUsed = prev && prev.mode === summaryMode ? prev.totalCreditUsed : 0
-    const summary: GcpBillingSummary = prev && prev.mode === summaryMode
-      ? {
-          ...prev,
-          mode: summaryMode,
-          currency: updatedCfg.currency,
-          consoleSyncedAt: now,
-          totalCreditGranted: totalGranted + preservedUsed,
-          totalCreditUsed: preservedUsed,
-          totalCreditRemaining: totalRemaining,
-          grantsBreakdown
-        }
-      : {
-          fetchedAt: now,
-          mode: summaryMode,
-          currency: updatedCfg.currency,
-          invoiceMonth: currentYearMonth(),
-          account: updatedCfg.billingAccountId
-            ? {
-                name: `billingAccounts/${updatedCfg.billingAccountId}`,
-                displayName: `结算账户 (${updatedCfg.billingAccountId})`,
-                open: true,
-                billingAccountId: updatedCfg.billingAccountId
-              }
-            : null,
-          accounts: [],
-          tableEmpty: true,
-          consoleSyncedAt: now,
-          monthGrossCost: 0,
-          monthPromoDeduction: 0,
-          monthOtherDiscounts: 0,
-          monthNetCost: 0,
-          prevMonthGrossCost: 0,
-          prevMonthNetCost: 0,
-          totalCreditGranted: totalGranted,
-          totalCreditUsed: 0,
-          totalCreditRemaining: totalRemaining,
-          earliestExpiry: grantsBreakdown[0]?.expiresAt || null,
-          dailyBurnRate7d: 0,
-          estimatedRunwayDays: null,
-          grantsBreakdown,
-          discoveredCredits: [],
-          dailyTrend: [],
-          byService: [],
-          byProject: [],
-          topSkus: [],
-          warnings: ['赠金余额已从 GCP 控制台页面同步。配置 BigQuery 导出后可进一步查看每日账单与 SKU 明细。']
-        }
-    store.setBillingSummary(summary)
-    this.emit('summary', summary)
-    return { config: store.billing, summary }
-  }
-}
-
-export const billingManager = new BillingManager()

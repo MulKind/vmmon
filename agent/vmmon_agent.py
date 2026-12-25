@@ -44,11 +44,12 @@ except ImportError:  # Windows compatibility for tests
     pwd = None  # type: ignore
 
 
-AGENT_VERSION = "0.3.7"
+AGENT_VERSION = "0.3.8"
 DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
 DEFAULT_CHECK_INTERVAL = 10
+WEB_PROBE_NEG_TTL = 60.0
 DOCKER_SOCK_PATH = "/var/run/docker.sock"
 
 logger = logging.getLogger("vmmon-agent")
@@ -496,12 +497,14 @@ def apply_cgroup_v2_memory(
     stat_text: Optional[str] = None,
     swap_max_text: Optional[str] = None,
     swap_current_text: Optional[str] = None,
+    in_container_cgroup: bool = False,
 ) -> Dict[str, Any]:
     """
     When running inside a memory- or swap-limited cgroup v2 container (e.g. LXC / Docker),
     override host /proc/meminfo totals with container cgroup v2 limits, cache, and swap.
-    Falls back cleanly when limits are unavailable, while handling independent swap limits
-    and memory.swap.max=max with non-zero memory.swap.current (M-07).
+    B8: When `in_container_cgroup` is True (non-root container cgroup where memory.max or
+    memory.swap.current files exist), container swap.current (including 0) is trusted instead
+    of leaking host swap_used, while host root cgroups retain /proc/meminfo untouched.
     """
     host_total = int(mem.get("total", 0) or 0)
     limit_bytes = parse_cgroup_v2_memory_limit(limit_text)
@@ -542,8 +545,7 @@ def apply_cgroup_v2_memory(
         out["buffers"] = 0
         out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
 
-    # M-07: Evaluate cgroup v2 swap independently so swap limits work even when memory.max is unlimited,
-    # and memory.swap.max=max preserves non-zero memory.swap.current without leaking host swap_used.
+    # M-07 & B8: Evaluate cgroup v2 swap independently with explicit container vs host scope
     swap_max_raw = swap_max_text.strip() if swap_max_text else ""
     swap_cur = parse_cgroup_v2_memory_current(swap_current_text)
     host_swap_total = int(mem.get("swap_total", 0) or 0)
@@ -551,9 +553,15 @@ def apply_cgroup_v2_memory(
     if swap_max_raw and swap_max_raw != "max":
         swap_max = parse_cgroup_v2_memory_current(swap_max_raw)
         if swap_max is not None:
-            if mem_limited or swap_max == 0 or host_swap_total == 0 or swap_max < host_swap_total:
-                out["swap_total"] = swap_max
-                out["swap_used"] = min(swap_max, swap_cur or 0)
+            if (
+                mem_limited
+                or in_container_cgroup
+                or swap_max == 0
+                or host_swap_total == 0
+                or swap_max < host_swap_total
+            ):
+                out["swap_total"] = min(swap_max, host_swap_total) if (host_swap_total > 0 and swap_max > host_swap_total) else swap_max
+                out["swap_used"] = min(out["swap_total"], swap_cur or 0)
                 modified = True
         elif mem_limited:
             out["swap_total"] = 0
@@ -566,6 +574,10 @@ def apply_cgroup_v2_memory(
         elif mem_limited:
             out["swap_total"] = 0
             out["swap_used"] = 0
+        elif in_container_cgroup and swap_cur is not None:
+            # B8: Container with unlimited RAM & swap.max=max & swap.current=0 must not leak host swap_used
+            out["swap_used"] = 0
+            modified = True
     elif mem_limited:
         out["swap_total"] = 0
         out["swap_used"] = 0
@@ -2304,8 +2316,9 @@ class AgentState:
         self._container_inspect_cache: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
         self._cached_tcp_listen_count: int = 0
         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
-        # Cache of HTTP probe results on unknown TCP ports: (service_id, port) -> Optional[{"port": int, "scheme": str, "path": str}]
-        self._probed_web_cache: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
+        # B6 & B7: Cache of HTTP probe results with monotonic timestamp (for negative TTL) and service instance fingerprints
+        self._probed_web_cache: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
+        self._service_fingerprints: Dict[str, Tuple[Any, ...]] = {}
 
     def _default_metrics(self) -> Dict[str, Any]:
         return {
@@ -2378,18 +2391,26 @@ class AgentState:
         return resolve_effective_cpu_limit(host_cpu_count, sched_cpus, cg_cpu)
 
     def _read_memory_metrics(self) -> Dict[str, Any]:
-        """L-05 & M-07: Unified memory reader traversing ancestor cgroup v2 limits."""
+        """L-05, M-07 & B8: Unified memory reader traversing ancestor cgroup v2 limits."""
         meminfo_text = read_text_file("/proc/meminfo") or ""
         cg = self._cgroup_dir
         mem_limit = read_effective_cgroup_v2_memory_limit(cg, self._cgroup_root)
         swap_max_text = read_effective_cgroup_v2_swap_limit_text(cg, self._cgroup_root)
+        swap_cur_text = read_text_file(os.path.join(cg, "memory.swap.current"))
+        # B8: Linux kernel never exposes memory.max or memory.swap.current on the true host root cgroup;
+        # their presence on cg indicates a non-root / containerized cgroup namespace.
+        in_container_cgroup = (
+            os.path.exists(os.path.join(cg, "memory.max"))
+            or os.path.exists(os.path.join(cg, "memory.swap.current"))
+        )
         return apply_cgroup_v2_memory(
             parse_proc_meminfo(meminfo_text),
             str(mem_limit) if mem_limit is not None else None,
             read_text_file(os.path.join(cg, "memory.current")),
             read_text_file(os.path.join(cg, "memory.stat")),
             swap_max_text,
-            read_text_file(os.path.join(cg, "memory.swap.current")),
+            swap_cur_text,
+            in_container_cgroup=in_container_cgroup,
         )
 
     # -----------------------------------------------------------------
@@ -3096,7 +3117,7 @@ class AgentState:
             services.append(svc)
             lookup[svc["id"]] = svc
 
-        # Attach cached health check & probed web info, prune stale cache keys, and compute health
+        # Attach cached health check & probed web info, prune stale/changed instances, and compute health
         active_sids = {svc["id"] for svc in services}
         with self.lock:
             stale_hc = [k for k in self._health_check_cache if k not in active_sids]
@@ -3105,15 +3126,27 @@ class AgentState:
             stale_pw = [k for k in self._probed_web_cache if k[0] not in active_sids]
             for k in stale_pw:
                 del self._probed_web_cache[k]
+            stale_fp = [k for k in self._service_fingerprints if k not in active_sids]
+            for k in stale_fp:
+                del self._service_fingerprints[k]
 
             for svc in services:
                 sid = svc["id"]
+                fp = self._service_instance_key(svc)
+                prev_fp = self._service_fingerprints.get(sid)
+                if prev_fp is not None and prev_fp != fp:
+                    # B6 & B7: Service restarted / changed PID / changed ports -> invalidate cached probe & health
+                    self._health_check_cache.pop(sid, None)
+                    for k in [pk for pk in self._probed_web_cache if pk[0] == sid]:
+                        del self._probed_web_cache[k]
+                self._service_fingerprints[sid] = fp
+
                 if svc["web"] is None and svc["ports"]:
                     for p in svc["ports"]:
                         hp = p["host_port"]
-                        probed = self._probed_web_cache.get((sid, hp))
-                        if probed:
-                            svc["web"] = dict(probed)
+                        entry = self._probed_web_cache.get((sid, hp))
+                        if entry and entry[0]:
+                            svc["web"] = dict(entry[0])
                             break
 
                 chk = self._health_check_cache.get(sid)
@@ -3631,11 +3664,28 @@ class AgentState:
                 logger.debug("Health check worker error: %s", exc)
             self.stop_event.wait(interval)
 
+    @staticmethod
+    def _service_instance_key(svc: Dict[str, Any]) -> Tuple[Any, ...]:
+        """B7: Fingerprint a service instance by container ID, PID, and listening port set."""
+        container_id = (svc.get("container") or {}).get("id")
+        systemd_pid = (svc.get("systemd") or {}).get("pid")
+        proc_pid = (svc.get("process") or {}).get("pid")
+        ports = tuple(
+            sorted(
+                (
+                    int(p.get("host_port") or p.get("port") or 0),
+                    str(p.get("proto") or "tcp").lower(),
+                )
+                for p in (svc.get("ports") or [])
+            )
+        )
+        return (svc.get("id"), container_id, systemd_pid, proc_pid, ports)
+
     def _probe_single_service(
         self, svc: Dict[str, Any]
-    ) -> Tuple[str, Optional[Dict[str, Any]], Dict[Tuple[str, int], Optional[Dict[str, Any]]]]:
+    ) -> Tuple[str, Optional[Dict[str, Any]], Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]]]:
         sid = svc["id"]
-        probed_updates: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
+        probed_updates: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
         web = svc.get("web")
         ports = svc.get("ports") or []
         tcp_ports = [p for p in ports if str(p.get("proto") or "tcp").lower() == "tcp"]
@@ -3651,11 +3701,12 @@ class AgentState:
             )
             return (sid, chk, probed_updates)
 
-        # 2. If no web info and service has TCP ports, probe each TCP port once for HTTP/HTTPS
-        #    (skip probing HTTP for known non-web database/cache services)
+        # 2. If no web info and service has TCP ports, probe each TCP port for HTTP/HTTPS
+        #    (skip probing HTTP for known non-web database/cache services; B6: expire negative cache after TTL)
         if tcp_ports and category not in ("database", "cache"):
             detected_web: Optional[Dict[str, Any]] = None
             detected_check: Optional[Dict[str, Any]] = None
+            now_mono = time.monotonic()
 
             for p in tcp_ports:
                 hp = int(p.get("host_port") or p.get("port") or 0)
@@ -3663,10 +3714,10 @@ class AgentState:
                     continue
                 cache_key = (sid, hp)
                 with self.lock:
-                    already_probed = cache_key in self._probed_web_cache
-                    cached_web = self._probed_web_cache.get(cache_key)
+                    cached_entry = self._probed_web_cache.get(cache_key)
 
-                if already_probed:
+                if cached_entry is not None:
+                    cached_web, cached_ts = cached_entry
                     if cached_web:
                         detected_web = cached_web
                         detected_check = probe_http_endpoint(
@@ -3676,12 +3727,14 @@ class AgentState:
                             timeout=3.0,
                         )
                         break
-                    continue
+                    # B6: Honor negative cache only within WEB_PROBE_NEG_TTL so late-starting apps are detected
+                    if (now_mono - cached_ts) < WEB_PROBE_NEG_TTL:
+                        continue
 
                 http_chk = probe_http_endpoint("http", hp, "/", timeout=3.0)
                 if http_chk["ok"] and http_chk["code"] is not None:
                     w = {"port": hp, "scheme": "http", "path": "/"}
-                    probed_updates[cache_key] = w
+                    probed_updates[cache_key] = (w, now_mono)
                     detected_web = w
                     detected_check = http_chk
                     break
@@ -3689,12 +3742,12 @@ class AgentState:
                 https_chk = probe_http_endpoint("https", hp, "/", timeout=3.0)
                 if https_chk["ok"] and https_chk["code"] is not None:
                     w = {"port": hp, "scheme": "https", "path": "/"}
-                    probed_updates[cache_key] = w
+                    probed_updates[cache_key] = (w, now_mono)
                     detected_web = w
                     detected_check = https_chk
                     break
 
-                probed_updates[cache_key] = None
+                probed_updates[cache_key] = (None, now_mono)
 
             if detected_web and detected_check:
                 return (sid, detected_check, probed_updates)
@@ -3726,8 +3779,9 @@ class AgentState:
             services_snapshot = [dict(s) for s in self._services_cache.get("services", [])]
 
         running_svcs = [s for s in services_snapshot if s.get("status") == "running"]
+        expected_fps = {s["id"]: self._service_instance_key(s) for s in running_svcs}
         new_checks: Dict[str, Dict[str, Any]] = {}
-        new_probed_web: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
+        new_probed_web: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
 
         if running_svcs:
             max_workers = min(8, len(running_svcs))
@@ -3738,24 +3792,32 @@ class AgentState:
                     if probed_map:
                         new_probed_web.update(probed_map)
 
-        # Merge results back into live cache without blocking discovery (only for still-existing services)
+        # #4 & B7: Merge results atomically onto new service dicts only when instance fingerprint still matches
         with self.lock:
-            live_sids = {s["id"] for s in self._services_cache.get("services", [])}
+            live_by_sid = {s["id"]: s for s in self._services_cache.get("services", [])}
+            valid_sids = {
+                sid
+                for sid, live_svc in live_by_sid.items()
+                if sid in expected_fps and self._service_instance_key(live_svc) == expected_fps[sid]
+            }
             for k, v in new_probed_web.items():
-                if k[0] in live_sids:
+                if k[0] in valid_sids:
                     self._probed_web_cache[k] = v
             for k, v in new_checks.items():
-                if k in live_sids:
+                if k in valid_sids:
                     self._health_check_cache[k] = v
 
-            for svc in self._services_cache.get("services", []):
+            updated_services: List[Dict[str, Any]] = []
+            updated_lookup: Dict[str, Dict[str, Any]] = {}
+            for orig in self._services_cache.get("services", []):
+                svc = dict(orig)
                 sid = svc["id"]
                 if svc.get("web") is None and svc.get("ports"):
                     for p in svc["ports"]:
                         hp = int(p.get("host_port") or p.get("port") or 0)
-                        probed = self._probed_web_cache.get((sid, hp))
-                        if probed:
-                            svc["web"] = dict(probed)
+                        entry = self._probed_web_cache.get((sid, hp))
+                        if entry and entry[0]:
+                            svc["web"] = dict(entry[0])
                             if svc.get("kind") == "unknown":
                                 svc["category"] = "app"
                             break
@@ -3771,6 +3833,14 @@ class AgentState:
                     container_health=c_health,
                     exit_code=svc.get("_exit_code"),
                 )
+                updated_services.append(svc)
+                updated_lookup[sid] = svc
+
+            self._services_cache = {
+                "ts": self._services_cache.get("ts", round(time.time(), 3)),
+                "services": updated_services,
+            }
+            self._service_lookup = updated_lookup
 
     # -----------------------------------------------------------------
     # Snapshots & Actions for HTTP Handler
@@ -3786,10 +3856,15 @@ class AgentState:
             return dict(self._metrics_cache)
 
     def get_services(self) -> Dict[str, Any]:
+        # #4: Copy and strip internal '_' keys strictly inside self.lock so HTTP readers never race with health workers
         with self.lock:
+            clean_services = [
+                {k: v for k, v in s.items() if not k.startswith("_")}
+                for s in self._services_cache.get("services", [])
+            ]
             return {
                 "ts": self._services_cache.get("ts", round(time.time(), 3)),
-                "services": list(self._services_cache.get("services", [])),
+                "services": clean_services,
             }
 
     def get_top(self, n: int = 10) -> Dict[str, Any]:
@@ -3821,7 +3896,8 @@ class AgentState:
                 return (500, {"error": str(exc)})
 
         elif source == "systemd":
-            if not re.match(r"^[a-zA-Z0-9_.@-]+$", name):
+            # #3: Reject leading '-' so unit names can never be parsed as CLI flags
+            if not re.match(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$", name):
                 return (400, {"error": "invalid systemd unit name"})
             unit = name if name.endswith(".service") else name + ".service"
             try:
@@ -3841,6 +3917,10 @@ class AgentState:
                     universal_newlines=True,
                     timeout=6.0,
                 )
+                # B11: Surface non-zero journalctl failures instead of silently returning empty logs
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or proc.stdout or "").strip()[:500]
+                    return (500, {"error": err_msg or "journalctl failed (code {})".format(proc.returncode)})
                 out_lines = [
                     line.rstrip("\r")
                     for line in (proc.stdout or "").splitlines()
@@ -3881,12 +3961,15 @@ class AgentState:
                 return (500, {"error": str(exc)})
 
         elif source == "systemd":
-            if not re.match(r"^[a-zA-Z0-9_.@-]+$", name):
+            # #3: Reject leading '-', separate options with '--', and refuse to stop vmmon-agent itself
+            if not re.match(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$", name):
                 return (400, {"error": "invalid systemd unit name"})
             unit = name if name.endswith(".service") else name + ".service"
+            if unit.lower() == "vmmon-agent.service" and action == "stop":
+                return (403, {"error": "refusing to stop vmmon-agent itself"})
             try:
                 proc = subprocess.run(
-                    ["systemctl", action, unit],
+                    ["systemctl", action, "--", unit],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     universal_newlines=True,
@@ -4058,12 +4141,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/services":
-            raw = state.get_services()
-            clean_services = [
-                {k: v for k, v in s.items() if not k.startswith("_")}
-                for s in raw.get("services", [])
-            ]
-            self._send_json(200, {"ts": raw["ts"], "services": clean_services})
+            self._send_json(200, state.get_services())
             return
 
         if path == "/api/v1/top":

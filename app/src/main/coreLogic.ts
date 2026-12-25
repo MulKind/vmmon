@@ -28,13 +28,24 @@ export function sanitizeVmHost(vm: VmConfig): VmConfig {
     if (!vm.username) vm.username = h.slice(0, at)
     h = h.slice(at + 1)
   }
-  const colon = h.match(/^([^:]+):(\d+)$/)
-  if (colon) {
-    h = colon[1]
-    if (!vm.port || vm.port === 22) vm.port = Number(colon[2])
+  const bracketV6 = h.match(/^\[([^\]]+)\](?::(\d+))?$/)
+  if (bracketV6) {
+    h = bracketV6[1]
+    if (bracketV6[2] && (!vm.port || vm.port === 22)) vm.port = Number(bracketV6[2])
+  } else {
+    const colon = h.match(/^([^:]+):(\d+)$/)
+    if (colon) {
+      h = colon[1]
+      if (!vm.port || vm.port === 22) vm.port = Number(colon[2])
+    }
   }
   vm.host = h.trim()
   return vm
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const h = (host || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return h === 'localhost' || h === '::1' || h.startsWith('127.') || h.endsWith('.local')
 }
 
 export function isSafeHttpUrl(url: string): boolean {
@@ -62,6 +73,36 @@ export function isAllowedGcpConsoleUrl(url: string): boolean {
   try {
     const u = new URL(url)
     return u.protocol === 'https:' && ALLOWED_GCP_CONSOLE_HOSTS.has(u.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+const ALLOWED_GCP_SESSION_EXACT_HOSTS = new Set([
+  'console.cloud.google.com',
+  'console.developers.google.com',
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
+  'gds.google.com',
+  'signin.google.com',
+  'payments.google.com',
+  'pay.google.com',
+  'cloud.google.com'
+])
+
+/**
+ * #2: Allowlist of HTTPS hosts permitted for main-frame navigation inside the authenticated
+ * `persist:gcp-console` partition (GCP Console + Google sign-in / OAuth / Billing hosts).
+ */
+export function isAllowedGcpConsoleSessionUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'https:') return false
+    const host = u.hostname.toLowerCase()
+    if (ALLOWED_GCP_SESSION_EXACT_HOSTS.has(host)) return true
+    if (host.endsWith('.console.cloud.google.com') || host.endsWith('.accounts.google.com')) return true
+    return false
   } catch {
     return false
   }
@@ -181,31 +222,36 @@ export function shouldFallbackToExecRelay(err: unknown): boolean {
 }
 
 /**
- * Enforce security boundary for SSH exec-relay: only loopback targets and valid integer ports 1..65535.
+ * Enforce security boundary for SSH exec-relay: only loopback targets (127.0.0.1 or ::1) and valid integer ports 1..65535.
+ * B9: Preserves explicit IPv6 loopback `::1` while normalizing wildcard/localhost addresses to `127.0.0.1`.
  */
-export function validateExecRelayTarget(remoteHost: string, remotePort: number): { host: '127.0.0.1'; port: number } {
-  const normalizedHost = (remoteHost || '127.0.0.1').trim().toLowerCase()
-  const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1', '0.0.0.0', ''])
+export function validateExecRelayTarget(
+  remoteHost: string,
+  remotePort: number
+): { host: '127.0.0.1' | '::1'; port: number } {
+  const normalizedHost = (remoteHost || '127.0.0.1').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1', '0.0.0.0', '::', ''])
   if (!allowedHosts.has(normalizedHost)) {
     throw new Error(`exec-relay 仅允许转发至远端本机回环地址，拒绝目标主机: "${remoteHost}"`)
   }
   if (typeof remotePort !== 'number' || !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
     throw new Error(`无效的远端端口号: ${String(remotePort)}`)
   }
-  return { host: '127.0.0.1', port: remotePort }
+  return { host: normalizedHost === '::1' ? '::1' : '127.0.0.1', port: remotePort }
 }
 
 /**
  * Zero-dependency Python 3 non-blocking bidirectional TCP relay with backpressure & clean EOF handling.
- * Connects strictly to 127.0.0.1:<port>; HTTP headers & tokens stay inside the TCP stream, never in argv.
+ * Connects strictly to loopback (127.0.0.1 or ::1):<port>; HTTP headers & tokens stay inside the TCP stream, never in argv.
  */
 export const EXEC_RELAY_PYTHON_SCRIPT = [
   'import errno, os, selectors, socket, sys, time',
   'port = int(sys.argv[1])',
-  'if not (1 <= port <= 65535):',
+  'host = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"',
+  'if host not in ("127.0.0.1", "::1") or not (1 <= port <= 65535):',
   '    sys.exit(2)',
   'try:',
-  '    sock = socket.create_connection(("127.0.0.1", port), timeout=5)',
+  '    sock = socket.create_connection((host, port), timeout=5)',
   'except OSError as exc:',
   '    sys.stderr.write(f"connect failed: {exc}\\n")',
   '    sys.exit(3)',
@@ -350,9 +396,10 @@ export const EXEC_RELAY_PYTHON_SCRIPT = [
 
 const EXEC_RELAY_B64 = Buffer.from(EXEC_RELAY_PYTHON_SCRIPT, 'utf8').toString('base64')
 
-export function buildExecRelayCommand(remotePort: number): string {
-  const { port } = validateExecRelayTarget('127.0.0.1', remotePort)
-  return `python3 -u -c "import base64,sys;exec(base64.b64decode('${EXEC_RELAY_B64}'))" ${port}`
+export function buildExecRelayCommand(remotePort: number, remoteHost: string = '127.0.0.1'): string {
+  const { host, port } = validateExecRelayTarget(remoteHost, remotePort)
+  const hostArg = host === '::1' ? ' ::1' : ''
+  return `python3 -u -c "import base64,sys;exec(base64.b64decode('${EXEC_RELAY_B64}'))" ${port}${hostArg}`
 }
 
 // ---------- Credential DTO Redaction & Merging ----------
@@ -582,6 +629,26 @@ export function summarizeCreditGrants(
     grantsBreakdown.reduce((s, g) => s + Math.max(0, g.remaining), 0).toFixed(6)
   )
   return { totalCreditGranted, totalCreditUsed, totalCreditRemaining }
+}
+
+/**
+ * B4: Compute earliest expiry date strictly across active, unexpired grants with positive remaining balance.
+ */
+export function computeEarliestActiveExpiry(
+  grants: Array<{ expiresAt?: string; remaining?: number; expired?: boolean }>,
+  todayIso = new Date().toISOString().slice(0, 10)
+): string | null {
+  const expiries = grants
+    .filter((g) => {
+      if (g.expired) return false
+      if (!(Number(g.remaining) > 0)) return false
+      const exp = g.expiresAt?.trim()
+      if (!exp) return false
+      return exp >= todayIso
+    })
+    .map((g) => g.expiresAt!.trim())
+    .sort()
+  return expiries[0] || null
 }
 
 // ---------- Custom Cloud Provider (generic JSON API / manual bookkeeping) ----------
@@ -1057,20 +1124,56 @@ export function parseImportBundle(rawJson: string): {
       if (!item || typeof item !== 'object') continue
       const v = item as Record<string, unknown>
       if (typeof v.id !== 'string' || typeof v.name !== 'string' || (v.kind !== 'ssh' && v.kind !== 'demo')) continue
+      // #6: Strict field allowlist for imported VMs — never permit plaintext secrets or clear*/has* DTO flags
+      const authType = v.authType === 'key' || v.authType === 'password' || v.authType === 'agent' ? v.authType : 'key'
+      const rawPort = Number(v.port)
+      const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 22
+      const rawAgentPort = Number(v.agentPort)
+      const agentPort = Number.isInteger(rawAgentPort) && rawAgentPort >= 1 && rawAgentPort <= 65535 ? rawAgentPort : 9527
       const clean: VmConfig = sanitizeVmHost({
-        ...(v as unknown as VmConfig),
-        password: undefined,
-        passphrase: undefined,
-        agentToken: undefined
+        id: v.id,
+        name: v.name,
+        kind: v.kind,
+        host: typeof v.host === 'string' ? v.host : '',
+        port,
+        username: typeof v.username === 'string' ? v.username : '',
+        authType,
+        privateKeyPath: typeof v.privateKeyPath === 'string' ? v.privateKeyPath : undefined,
+        hostFingerprint: typeof v.hostFingerprint === 'string' ? v.hostFingerprint : undefined,
+        forwardMode:
+          v.forwardMode === 'auto' || v.forwardMode === 'direct' || v.forwardMode === 'exec-relay'
+            ? v.forwardMode
+            : undefined,
+        agentPort,
+        gcpProject: typeof v.gcpProject === 'string' ? v.gcpProject : undefined,
+        gcpZone: typeof v.gcpZone === 'string' ? v.gcpZone : undefined,
+        tags: Array.isArray(v.tags) ? v.tags.filter((t): t is string => typeof t === 'string') : undefined,
+        serviceOverrides:
+          v.serviceOverrides && typeof v.serviceOverrides === 'object' && !Array.isArray(v.serviceOverrides)
+            ? (v.serviceOverrides as VmConfig['serviceOverrides'])
+            : undefined
       })
-      if (clean.forwardMode && !['auto', 'direct', 'exec-relay'].includes(clean.forwardMode)) {
-        delete clean.forwardMode
-      }
       vms.push(clean)
     }
   }
   const cloudBillingAccounts: CloudBillingAccount[] = []
   const validProviders = new Set(['gcp', 'aws', 'azure', 'aliyun', 'tencent', 'huawei', 'custom'])
+  const cloudDtoFlags = [
+    'hasGcpKey',
+    'clearGcpKey',
+    'hasAwsSecret',
+    'clearAwsSecret',
+    'hasAzureSecret',
+    'clearAzureSecret',
+    'hasAliyunSecret',
+    'clearAliyunSecret',
+    'hasTencentSecret',
+    'clearTencentSecret',
+    'hasHuaweiSecret',
+    'clearHuaweiSecret',
+    'hasCustomSecret',
+    'clearCustomSecret'
+  ] as const
   if (Array.isArray(obj.cloudBillingAccounts)) {
     for (const item of obj.cloudBillingAccounts) {
       if (!item || typeof item !== 'object') continue
@@ -1082,6 +1185,7 @@ export function parseImportBundle(rawJson: string): {
         creditGrants: Array.isArray(a.creditGrants) ? (a.creditGrants as CreditGrant[]) : []
       }
       for (const k of CLOUD_SECRET_FIELDS) delete clean[k]
+      for (const k of cloudDtoFlags) delete clean[k]
       sanitizeImportedCustomFields(clean)
       cloudBillingAccounts.push(clean)
     }

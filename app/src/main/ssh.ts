@@ -7,6 +7,7 @@ import type { ProxySettings, VmConfig } from '@shared/types'
 import {
   buildExecRelayCommand,
   computeHostFingerprint,
+  isLoopbackHost,
   sanitizeVmHost,
   shouldFallbackToExecRelay,
   validateExecRelayTarget,
@@ -130,10 +131,6 @@ export function proxySocket(proxy: ProxySettings, host: string, port: number, ti
   })
 }
 
-function isLoopback(host: string): boolean {
-  return host === 'localhost' || host === '::1' || host.startsWith('127.') || host.endsWith('.local')
-}
-
 export interface ExecResult {
   code: number
   stdout: string
@@ -203,7 +200,14 @@ export class SshSession extends EventEmitter {
     }
   }
 
-  private acquireRelaySlot(local?: net.Socket, priority: 'agent' | 'service' = 'service'): Promise<() => void> {
+  private acquireRelaySlot(
+    local?: net.Socket,
+    priority: 'agent' | 'service' = 'service',
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {}
+  ): Promise<() => void> {
+    if (this.closed) return Promise.reject(new Error('SSH 会话已关闭'))
+    if (opts.signal?.aborted) return Promise.reject(new Error('请求已取消'))
+
     const makeRelease = (): (() => void) => {
       let released = false
       return (): void => {
@@ -229,12 +233,15 @@ export class SshSession extends EventEmitter {
       return Promise.reject(err)
     }
 
+    const waitMs = Math.max(250, Math.min(RELAY_WAIT_TIMEOUT_MS, opts.timeoutMs ?? RELAY_WAIT_TIMEOUT_MS))
+
     return new Promise((resolve, reject) => {
       let settled = false
       const cleanup = (): void => {
         clearTimeout(waitTimer)
         local?.removeListener('close', onAbort)
         local?.removeListener('error', onAbort)
+        opts.signal?.removeEventListener('abort', onSignalAbort)
         const idx = this.relayWaiters.indexOf(entry)
         if (idx >= 0) this.relayWaiters.splice(idx, 1)
       }
@@ -247,9 +254,10 @@ export class SshSession extends EventEmitter {
         reject(err)
       }
       const onAbort = (): void => failWith('本地连接在等待 exec-relay 通道配额时已关闭')
+      const onSignalAbort = (): void => failWith('等待 exec-relay 通道配额时请求已取消', 'RELAY_SLOT_EXHAUSTED')
       const waitTimer = setTimeout(
-        () => failWith(`等待 exec-relay 通道配额超时 (${RELAY_WAIT_TIMEOUT_MS}ms)`, 'RELAY_SLOT_EXHAUSTED'),
-        RELAY_WAIT_TIMEOUT_MS
+        () => failWith(`等待 exec-relay 通道配额超时 (${waitMs}ms)`, 'RELAY_SLOT_EXHAUSTED'),
+        waitMs
       )
 
       const entry = {
@@ -258,9 +266,9 @@ export class SshSession extends EventEmitter {
           if (settled) return
           settled = true
           cleanup()
-          if (local?.destroyed || this.closed) {
+          if (local?.destroyed || this.closed || opts.signal?.aborted) {
             this.wakeNextRelayWaiter()
-            reject(new Error('本地连接已销毁'))
+            reject(new Error('连接在获批通道配额前已取消'))
             return
           }
           this.activeRelays++
@@ -271,6 +279,7 @@ export class SshSession extends EventEmitter {
       }
       local?.once('close', onAbort)
       local?.once('error', onAbort)
+      opts.signal?.addEventListener('abort', onSignalAbort, { once: true })
       this.relayWaiters.push(entry)
     })
   }
@@ -285,7 +294,7 @@ export class SshSession extends EventEmitter {
     opts: { allowDirectFallback?: boolean; onPinFingerprint?: (fp: string) => void } = {}
   ): Promise<void> {
     const vm = sanitizeVmHost(this.vm)
-    const useProxy: ProxySettings = isLoopback(vm.host) ? { ...proxy, type: 'none' } : proxy
+    const useProxy: ProxySettings = isLoopbackHost(vm.host) ? { ...proxy, type: 'none' } : proxy
     const attempts: ProxySettings[] =
       useProxy.type !== 'none' && opts.allowDirectFallback ? [useProxy, { ...useProxy, type: 'none' }] : [useProxy]
 
@@ -404,17 +413,46 @@ export class SshSession extends EventEmitter {
 
   exec(cmd: string, opts: { timeoutMs?: number; onLine?: (l: string) => void } = {}): Promise<ExecResult> {
     return new Promise((resolve, reject) => {
+      let settled = false
+      let activeStream: ClientChannel | null = null
+      // B10: Start overall deadline BEFORE calling client.exec() so hung channel-open never waits forever
+      const timer = opts.timeoutMs
+        ? setTimeout(() => {
+            if (settled) return
+            settled = true
+            try {
+              activeStream?.close()
+            } catch {
+              /* ignore */
+            }
+            reject(new Error(`命令超时: ${cmd}`))
+          }, opts.timeoutMs)
+        : null
+      const clear = (): void => {
+        if (timer) clearTimeout(timer)
+      }
+
       this.client.exec(cmd, (err, stream: ClientChannel) => {
-        if (err) return reject(err)
+        if (err) {
+          if (!settled) {
+            settled = true
+            clear()
+            reject(err)
+          }
+          return
+        }
+        if (settled) {
+          try {
+            stream.close()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        activeStream = stream
         let stdout = ''
         let stderr = ''
         let partial = ''
-        const timer = opts.timeoutMs
-          ? setTimeout(() => {
-              stream.close()
-              reject(new Error(`命令超时: ${cmd}`))
-            }, opts.timeoutMs)
-          : null
         const feed = (s: string): void => {
           if (!opts.onLine) return
           partial += s
@@ -431,51 +469,147 @@ export class SshSession extends EventEmitter {
           feed(d.toString())
         })
         stream.on('error', (e: Error) => {
-          if (timer) clearTimeout(timer)
-          reject(e)
+          if (!settled) {
+            settled = true
+            clear()
+            reject(e)
+          }
         })
         stream.on('close', (code: number | null) => {
-          if (timer) clearTimeout(timer)
-          if (partial && opts.onLine) opts.onLine(partial)
-          resolve({ code: code ?? -1, stdout, stderr })
+          if (!settled) {
+            settled = true
+            clear()
+            if (partial && opts.onLine) opts.onLine(partial)
+            resolve({ code: code ?? -1, stdout, stderr })
+          }
         })
       })
     })
   }
 
-  upload(localPath: string, remotePath: string): Promise<void> {
+  upload(localPath: string, remotePath: string, timeoutMs = 60000): Promise<void> {
     return new Promise((resolve, reject) => {
+      let settled = false
+      let activeSftp: { end(): void } | null = null
+      const fail = (err: Error): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try {
+          activeSftp?.end()
+        } catch {
+          /* ignore */
+        }
+        reject(err)
+      }
+      // B10: Idle/stall timeout covers both SFTP subsystem open and upload progress
+      let timer = setTimeout(() => fail(new Error(`SFTP 上传超时: ${remotePath}`)), timeoutMs)
+      const resetTimer = (): void => {
+        clearTimeout(timer)
+        timer = setTimeout(() => fail(new Error(`SFTP 上传超时: ${remotePath}`)), timeoutMs)
+      }
+
       this.client.sftp((err, sftp) => {
-        if (err) return reject(err)
-        sftp.fastPut(localPath, remotePath, (e) => {
-          sftp.end()
-          if (e) reject(e)
-          else resolve()
-        })
+        if (err) return fail(err)
+        if (settled) {
+          try {
+            sftp.end()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        activeSftp = sftp
+        resetTimer()
+        sftp.fastPut(
+          localPath,
+          remotePath,
+          {
+            step: () => {
+              if (!settled) resetTimer()
+            }
+          },
+          (e) => {
+            try {
+              sftp.end()
+            } catch {
+              /* ignore */
+            }
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            if (e) reject(e)
+            else resolve()
+          }
+        )
       })
     })
   }
 
-  openShell(cols: number, rows: number): Promise<ClientChannel> {
+  openShell(cols: number, rows: number, timeoutMs = 15000): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        reject(new Error(`打开远端 Shell 超时 (${timeoutMs}ms)`))
+      }, timeoutMs)
       this.client.shell({ term: 'xterm-256color', cols, rows }, (err, stream) => {
-        if (err) reject(err)
-        else resolve(stream)
+        clearTimeout(timer)
+        if (err) {
+          if (!settled) {
+            settled = true
+            reject(err)
+          }
+          return
+        }
+        if (settled) {
+          try {
+            stream.close()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        settled = true
+        resolve(stream)
       })
     })
   }
 
-  execPty(cmd: string, cols: number, rows: number): Promise<ClientChannel> {
+  execPty(cmd: string, cols: number, rows: number, timeoutMs = 15000): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        reject(new Error(`打开远端 PTY 超时 (${timeoutMs}ms)`))
+      }, timeoutMs)
       this.client.exec(cmd, { pty: { term: 'xterm-256color', cols, rows } }, (err, stream) => {
-        if (err) reject(err)
-        else resolve(stream)
+        clearTimeout(timer)
+        if (err) {
+          if (!settled) {
+            settled = true
+            reject(err)
+          }
+          return
+        }
+        if (settled) {
+          try {
+            stream.close()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        settled = true
+        resolve(stream)
       })
     })
   }
 
   /**
-   * Open a bidirectional TCP relay to remote 127.0.0.1:remotePort via SSH `exec` (Scheme B),
+   * Open a bidirectional TCP relay to remote loopback:remotePort via SSH `exec` (Scheme B),
    * for gateways that disable or do not implement `direct-tcpip`.
    */
   openExecRelayStream(
@@ -487,7 +621,7 @@ export class SshSession extends EventEmitter {
     let cmd: string
     try {
       const target = validateExecRelayTarget(remoteHost, remotePort)
-      cmd = buildExecRelayCommand(target.port)
+      cmd = buildExecRelayCommand(target.port, target.host)
     } catch (e) {
       return Promise.reject(e as Error)
     }
@@ -580,15 +714,30 @@ export class SshSession extends EventEmitter {
   /**
    * Unified stream opener: tries direct-tcpip first unless forced/cached as exec-relay,
    * and falls back strictly on RFC 4254 reason 1/3 (prohibited / unsupported channel type).
+   * B1: Accepts caller timeout budget & AbortSignal so queue waits never exceed request deadlines.
    */
   async openStream(
     remoteHost: string,
     remotePort: number,
     localSocket?: net.Socket,
-    priority: 'agent' | 'service' = 'service'
+    priority: 'agent' | 'service' = 'service',
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {}
   ): Promise<{ stream: Duplex; release?: () => void }> {
+    const deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : null
+    const remainingMs = (fallback: number): number => {
+      if (deadline === null) return fallback
+      return Math.max(250, Math.min(fallback, deadline - Date.now()))
+    }
+
     const openViaRelay = async (confirmMode: boolean): Promise<{ stream: Duplex; release: () => void }> => {
-      const release = await this.acquireRelaySlot(localSocket, priority)
+      const release = await this.acquireRelaySlot(localSocket, priority, {
+        timeoutMs: remainingMs(RELAY_WAIT_TIMEOUT_MS),
+        signal: opts.signal
+      })
+      if (opts.signal?.aborted) {
+        release()
+        throw new Error('请求已取消')
+      }
       // M-03: If exec times out before the ssh2 callback arrives, hold the slot until the late callback closes
       // the channel (with a hard safety ceiling so slots can never leak permanently).
       let lateReleaseArmed = false
@@ -596,7 +745,16 @@ export class SshSession extends EventEmitter {
         if (lateReleaseArmed) release()
       }
       try {
-        const stream = await this.openExecRelayStream(remoteHost, remotePort, 8000, onLateCleanup)
+        const stream = await this.openExecRelayStream(remoteHost, remotePort, remainingMs(8000), onLateCleanup)
+        if (opts.signal?.aborted) {
+          try {
+            stream.destroy()
+          } catch {
+            /* ignore */
+          }
+          release()
+          throw new Error('请求已取消')
+        }
         if (confirmMode) this.setForwardMode('exec-relay')
         return { stream, release }
       } catch (e) {
@@ -617,7 +775,7 @@ export class SshSession extends EventEmitter {
 
     const srcPort = localSocket?.remotePort || 0
     try {
-      const stream = await this.openDirectTcpipStream(remoteHost, remotePort, srcPort)
+      const stream = await this.openDirectTcpipStream(remoteHost, remotePort, srcPort, remainingMs(8000))
       this.setForwardMode('direct-tcpip')
       return { stream }
     } catch (err) {

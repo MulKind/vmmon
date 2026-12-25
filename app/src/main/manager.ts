@@ -49,7 +49,8 @@ class VmRuntime {
   private agentProbeTimer: NodeJS.Timeout | null = null
   private backoff = 3000
   private metricFails = 0
-  private busy = { m: false, s: false }
+  private busyMetricsToken: object | null = null
+  private busyServicesToken: object | null = null
   private attachSeq = 0
   private activeAttach: { gen: number; seq: number } | null = null
   private wasConnected = false
@@ -148,6 +149,9 @@ class VmRuntime {
 
   async connect(): Promise<void> {
     if (this.stopped) return
+    // N4: Always reload latest VM config from store before connecting (e.g. hostFingerprint pinned by TerminalManager)
+    const freshVm = store.getVm(this.vm.id)
+    if (freshVm) this.vm = freshVm
     const myGen = ++this.gen
     this.clearTimers()
     if (this.retry) {
@@ -156,6 +160,8 @@ class VmRuntime {
     }
     this.agent?.destroy()
     this.agent = null
+    this.busyMetricsToken = null
+    this.busyServicesToken = null
     this.pendingSession?.end()
     this.pendingSession = null
     this.session?.end()
@@ -255,10 +261,12 @@ class VmRuntime {
         this.scheduleAgentProbe(expectedGen)
         return { ok: false, message: msg }
       }
-      // M-02: Agent control/polling uses dedicated 'agent' priority slot
-      const t = await session.openTunnel('agent', '127.0.0.1', this.vm.agentPort || 9527, undefined, undefined, 'agent')
-      if (!isCurrent()) return { ok: false, message: '连接已切换' }
-      candidateAgent = new AgentClient(t.localPort, this.vm.agentToken)
+      // B1: Connect AgentClient directly over SshSession.openStream('agent') so structured errors
+      // like RELAY_SLOT_EXHAUSTED propagate verbatim without getting swallowed by a local TCP listener.
+      const agentPort = this.vm.agentPort || 9527
+      const streamOpener = (opts: { timeoutMs: number; signal: AbortSignal }) =>
+        session.openStream('127.0.0.1', agentPort, undefined, 'agent', opts)
+      candidateAgent = new AgentClient(streamOpener, this.vm.agentToken, agentPort)
       let nextInfo: AgentInfo
       try {
         nextInfo = await candidateAgent.get<AgentInfo>('/api/v1/info')
@@ -276,7 +284,7 @@ class VmRuntime {
           if (tok && tok !== this.vm.agentToken) {
             this.vm = store.patchVm(this.vm.id, { agentToken: tok }) || this.vm
             candidateAgent.destroy()
-            candidateAgent = new AgentClient(t.localPort, tok)
+            candidateAgent = new AgentClient(streamOpener, tok, agentPort)
             nextInfo = await candidateAgent.get<AgentInfo>('/api/v1/info')
           } else {
             candidateAgent.destroy()
@@ -293,6 +301,8 @@ class VmRuntime {
       }
       this.agent?.destroy()
       this.agent = candidateAgent
+      this.busyMetricsToken = null
+      this.busyServicesToken = null
       candidateAgent = null
       this.info = nextInfo
       this.mgr.emit('info', this.vm.id, this.info)
@@ -343,15 +353,20 @@ class VmRuntime {
   }
 
   private async pollMetrics(): Promise<void> {
-    if (this.busy.m) return
-    this.busy.m = true
+    // B3: Bind poll in-flight guard and write-back check to both generation AND current AgentClient identity
+    const agent = this.vm.kind === 'demo' ? null : this.agent
+    if (this.vm.kind !== 'demo' && !agent) return
+    const token = agent || this
+    if (this.busyMetricsToken === token) return
+    this.busyMetricsToken = token
     const myGen = this.gen
+    const isSameOwner = (): boolean =>
+      !this.stopped && this.gen === myGen && (this.vm.kind === 'demo' || this.agent === agent)
     try {
       let m: Metrics
       if (this.vm.kind === 'demo') m = demo.demoMetrics(this.vm.id)
-      else if (this.agent) m = await this.agent.get<Metrics>('/api/v1/metrics', 5000)
-      else return
-      if (this.stopped || this.gen !== myGen) return
+      else m = await agent!.get<Metrics>('/api/v1/metrics', 5000)
+      if (!isSameOwner()) return
       this.metricFails = 0
       if (this.status.state !== 'connected') this.setStatus('connected')
       this.mgr.emit('metrics', this.vm.id, m)
@@ -360,8 +375,8 @@ class VmRuntime {
         for (const a of alerts) notificationHub.notify(a)
       }
     } catch (e) {
-      if (this.stopped || this.gen !== myGen) return
-      // M-02: Local exec-relay slot saturation should not force a full SSH reconnect
+      if (!isSameOwner()) return
+      // B1 / M-02: Local exec-relay slot saturation should not force a full SSH reconnect
       if ((e as { code?: string })?.code === 'RELAY_SLOT_EXHAUSTED') {
         console.warn(`[${this.vm.name}] metrics poll delayed: ${(e as Error).message}`)
         return
@@ -373,20 +388,24 @@ class VmRuntime {
         this.session?.end() // triggers reconnect
       }
     } finally {
-      this.busy.m = false
+      if (this.busyMetricsToken === token) this.busyMetricsToken = null
     }
   }
 
   async pollServices(): Promise<void> {
-    if (this.busy.s) return
-    this.busy.s = true
+    const agent = this.vm.kind === 'demo' ? null : this.agent
+    if (this.vm.kind !== 'demo' && !agent) return
+    const token = agent || this
+    if (this.busyServicesToken === token) return
+    this.busyServicesToken = token
     const myGen = this.gen
+    const isSameOwner = (): boolean =>
+      !this.stopped && this.gen === myGen && (this.vm.kind === 'demo' || this.agent === agent)
     try {
       let list: Service[]
       if (this.vm.kind === 'demo') list = demo.demoServices(this.vm.id).map((x) => ({ ...x }))
-      else if (this.agent) list = (await this.agent.get<{ services: Service[] }>('/api/v1/services', 8000)).services || []
-      else return
-      if (this.stopped || this.gen !== myGen) return
+      else list = (await agent!.get<{ services: Service[] }>('/api/v1/services', 8000)).services || []
+      if (!isSameOwner()) return
       this.services = list
       this.mgr.emit('services', this.vm.id, list)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
@@ -394,10 +413,10 @@ class VmRuntime {
         for (const a of alerts) notificationHub.notify(a)
       }
     } catch (e) {
-      if (this.stopped || this.gen !== myGen) return
+      if (!isSameOwner()) return
       console.warn(`[${this.vm.name}] services poll failed`, (e as Error).message)
     } finally {
-      this.busy.s = false
+      if (this.busyServicesToken === token) this.busyServicesToken = null
     }
   }
 }
@@ -582,7 +601,14 @@ export class VmManager extends EventEmitter {
 
     if (!rt.session) throw new Error('SSH 未连接')
     const bind = svc.ports.find((p) => (p.host_port || p.port) === port)?.bind || '127.0.0.1'
-    const remoteHost = ['0.0.0.0', '::', '*', '', '127.0.0.1', '::1', 'localhost'].includes(bind) ? '127.0.0.1' : bind
+    // B9: Preserve explicit IPv6 loopback `::1`; only map wildcard/IPv4 loopback binds to `127.0.0.1`
+    const normBind = bind.trim().toLowerCase().replace(/^\[|\]$/g, '')
+    const remoteHost =
+      normBind === '::1'
+        ? '::1'
+        : ['0.0.0.0', '::', '*', '', '127.0.0.1', 'localhost'].includes(normBind)
+          ? '127.0.0.1'
+          : bind
     const key = `${vmId}|${svcId}`
     const t = await rt.session.openTunnel(key, remoteHost, port, this.allocPort(key), (closedPort) => {
       this.trustedOrigins.delete(`127.0.0.1:${closedPort}`)

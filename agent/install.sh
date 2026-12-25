@@ -71,11 +71,11 @@ chmod 0700 "${CONFIG_DIR}"
 TOKEN="$("${PYTHON_BIN}" "${INSTALL_DIR}/vmmon_agent.py" --config "${CONFIG_FILE}" --print-token)"
 chmod 0600 "${CONFIG_FILE}"
 
-# 5. Install systemd unit
+# 5. Install systemd unit (use detected PYTHON_BIN instead of hardcoding /usr/bin/python3)
 if [ -f "${SCRIPT_DIR}/vmmon-agent.service" ]; then
-    cp -f "${SCRIPT_DIR}/vmmon-agent.service" "${SERVICE_FILE}"
+    sed "s|^ExecStart=/usr/bin/python3 |ExecStart=${PYTHON_BIN} |" "${SCRIPT_DIR}/vmmon-agent.service" > "${SERVICE_FILE}"
 else
-    cat > "${SERVICE_FILE}" <<'EOF'
+    cat > "${SERVICE_FILE}" <<EOF
 [Unit]
 Description=VMMon Server Monitoring and Service Discovery Agent
 Documentation=https://github.com/MulKind/vmmon
@@ -87,7 +87,7 @@ Type=simple
 User=root
 Group=root
 WorkingDirectory=/opt/vmmon-agent
-ExecStart=/usr/bin/python3 /opt/vmmon-agent/vmmon_agent.py --config /etc/vmmon-agent/config.json
+ExecStart=${PYTHON_BIN} /opt/vmmon-agent/vmmon_agent.py --config /etc/vmmon-agent/config.json
 Restart=always
 RestartSec=3
 StandardOutput=journal
@@ -115,7 +115,12 @@ EOF
 fi
 chmod 0644 "${SERVICE_FILE}"
 
-# 6. Reload systemd and enable/restart service
+# 6. Reload systemd and enable/restart service (detect non-systemd hosts like Alpine/containers cleanly)
+if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+    echo "Error: systemd is not active on this host (installed binary & config at ${INSTALL_DIR} and ${CONFIG_FILE})." >&2
+    echo "Start manually or via your init system: ${PYTHON_BIN} ${INSTALL_DIR}/vmmon_agent.py --config ${CONFIG_FILE}" >&2
+    exit 1
+fi
 systemctl daemon-reload
 systemctl enable --now vmmon-agent >/dev/null 2>&1 || systemctl enable vmmon-agent >/dev/null 2>&1
 systemctl restart vmmon-agent

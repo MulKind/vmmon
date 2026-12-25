@@ -183,8 +183,11 @@ async function refreshOne(acc: CloudBillingAccount): Promise<void> {
   refreshing.value = true
   try {
     const s = await window.api.refreshCloudBillingAccount(acc.id)
-    state.cloudBillingSummaries[acc.id] = s
-    toast(`${acc.name} 账单已刷新`, 'ok')
+    // B2: Null means the refresh was superseded by a delete/config change; never resurrect stale data
+    if (s && state.cloudBillingAccounts.some((a) => a.id === acc.id)) {
+      state.cloudBillingSummaries[acc.id] = s
+      toast(`${acc.name} 账单已刷新`, 'ok')
+    }
   } catch (e) {
     toast(`${acc.name} 刷新失败: ` + errMsg(e), 'error')
   } finally {

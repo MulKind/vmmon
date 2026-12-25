@@ -12,6 +12,7 @@ import {
   assertCustomApiReady,
   buildCustomAuthHeaders,
   clampBillingRefreshMinutes,
+  computeEarliestActiveExpiry,
   normalizeCustomProvider,
   parseMoneyValue,
   readJsonPath,
@@ -101,17 +102,12 @@ function computeManualGrants(acc: CloudBillingAccount, appliedTotal: number): {
     appliedTotal > 0 ? [{ creditName: 'Promo Credit', usageDate: todayIso, appliedAmount: appliedTotal }] : []
   const grantsBreakdown = allocateCreditsWaterfall(acc.creditGrants || [], slices, todayIso)
   const { totalCreditGranted, totalCreditUsed, totalCreditRemaining } = summarizeCreditGrants(grantsBreakdown, slices)
-  // M-08: Only pick earliest expiry among active, unexpired grants with positive remaining balance
-  const expiries = grantsBreakdown
-    .filter((g) => !g.expired && g.remaining > 0 && Boolean(g.expiresAt))
-    .map((g) => g.expiresAt!)
-    .sort()
   return {
     grantsBreakdown,
     totalCreditGranted,
     totalCreditUsed,
     totalCreditRemaining,
-    earliestExpiry: expiries[0] || null
+    earliestExpiry: computeEarliestActiveExpiry(grantsBreakdown, todayIso)
   }
 }
 
@@ -551,29 +547,28 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
     ExpiryTime?: string
   }
   const rawCoupons = (((couponRes?.Data as { CashCoupon?: AliCoupon[] })?.CashCoupon) || []) as AliCoupon[]
+  const todayIso = isoDate(now)
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
     const total = parseMoneyStr(c.NominalValue)
     const remaining = parseMoneyStr(c.Balance)
     const used = Math.max(0, total - remaining)
     const expiresAt = c.ExpiryTime ? c.ExpiryTime.slice(0, 10) : undefined
+    const expired = Boolean(expiresAt && expiresAt < todayIso)
     return {
       id: String(c.CashCouponId || `ali-coupon-${idx}`),
       name: c.ApplicableProducts ? `代金券 (${c.ApplicableProducts.slice(0, 24)})` : `阿里云代金券 #${idx + 1}`,
       total,
       used,
-      remaining,
+      remaining: expired ? 0 : remaining,
       expiresAt,
-      expired: false
+      expired
     }
   })
 
   const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
   const totalCreditUsed = grantsBreakdown.reduce((s, g) => s + g.used, 0)
   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
-  const expiries = grantsBreakdown
-    .map((g) => g.expiresAt)
-    .filter((d): d is string => Boolean(d))
-    .sort()
+  const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
 
   const dayOfMonth = Math.max(1, now.getDate())
   const dailyBurnRate7d = monthGross / dayOfMonth
@@ -611,7 +606,7 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
     totalCreditGranted: Number(totalCreditGranted.toFixed(2)),
     totalCreditUsed: Number(totalCreditUsed.toFixed(2)),
     totalCreditRemaining: Number(totalCreditRemaining.toFixed(2)),
-    earliestExpiry: expiries[0] || null,
+    earliestExpiry,
     dailyBurnRate7d,
     estimatedRunwayDays,
     grantsBreakdown,
@@ -728,17 +723,20 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
     EndTime?: string
   }[])
 
+  const todayIso = isoDate(now)
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawVouchers.map((v, idx) => {
     const total = num(v.VoucherValue) / 100
     const remaining = num(v.VoucherBalance) / 100
+    const expiresAt = v.EndTime ? v.EndTime.slice(0, 10) : undefined
+    const expired = Boolean(expiresAt && expiresAt < todayIso)
     return {
       id: v.VoucherId || `tc-v-${idx}`,
       name: v.VoucherName || `腾讯云代金券 #${idx + 1}`,
       total,
       used: Math.max(0, total - remaining),
-      remaining,
-      expiresAt: v.EndTime ? v.EndTime.slice(0, 10) : undefined,
-      expired: false
+      remaining: expired ? 0 : remaining,
+      expiresAt,
+      expired
     }
   })
   if (presentBalance > 0) {
@@ -755,10 +753,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
   const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
   const totalCreditUsed = grantsBreakdown.reduce((s, g) => s + g.used, 0)
   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
-  const expiries = grantsBreakdown
-    .map((g) => g.expiresAt)
-    .filter((d): d is string => Boolean(d))
-    .sort()
+  const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
 
   const dayOfMonth = Math.max(1, now.getDate())
   const dailyBurnRate7d = monthGross / dayOfMonth
@@ -787,7 +782,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
     totalCreditGranted: Number(totalCreditGranted.toFixed(2)),
     totalCreditUsed: Number(totalCreditUsed.toFixed(2)),
     totalCreditRemaining: Number(totalCreditRemaining.toFixed(2)),
-    earliestExpiry: expiries[0] || null,
+    earliestExpiry,
     dailyBurnRate7d,
     estimatedRunwayDays,
     grantsBreakdown,
@@ -960,19 +955,22 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     measure_id?: number
   }
   const rawCoupons = (couponRes?.user_coupons as HwCoupon[]) || []
+  const todayIso = isoDate(now)
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
     const scale = huaweiMeasureScale(c.measure_id)
     const total = Math.max(0, num(c.face_value) * scale)
     const remaining = Math.max(0, num(c.balance ?? c.face_value) * scale)
     const exp = c.expired_time || c.expire_time
+    const expiresAt = exp ? exp.slice(0, 10) : undefined
+    const expired = Boolean(expiresAt && expiresAt < todayIso)
     return {
       id: c.coupon_id || `hw-c-${idx}`,
       name: c.coupon_name || `华为云代金券 #${idx + 1}`,
       total,
       used: Math.max(0, total - remaining),
-      remaining,
-      expiresAt: exp ? exp.slice(0, 10) : undefined,
-      expired: false
+      remaining: expired ? 0 : remaining,
+      expiresAt,
+      expired
     }
   })
   if (bonusBalance > 0) {
@@ -989,10 +987,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
   const totalCreditGranted = grantsBreakdown.reduce((s, g) => s + g.total, 0)
   const totalCreditUsed = grantsBreakdown.reduce((s, g) => s + g.used, 0)
   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
-  const expiries = grantsBreakdown
-    .map((g) => g.expiresAt)
-    .filter((d): d is string => Boolean(d))
-    .sort()
+  const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
 
   const dayOfMonth = Math.max(1, now.getDate())
   const dailyBurnRate7d = monthGross / dayOfMonth
@@ -1030,7 +1025,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     totalCreditGranted: Number(totalCreditGranted.toFixed(2)),
     totalCreditUsed: Number(totalCreditUsed.toFixed(2)),
     totalCreditRemaining: Number(totalCreditRemaining.toFixed(2)),
-    earliestExpiry: expiries[0] || null,
+    earliestExpiry,
     dailyBurnRate7d,
     estimatedRunwayDays,
     grantsBreakdown,
@@ -1351,7 +1346,7 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
     totalCreditGranted,
     totalCreditUsed,
     totalCreditRemaining,
-    earliestExpiry: grantsBreakdown[0]?.expiresAt || null,
+    earliestExpiry: computeEarliestActiveExpiry(grantsBreakdown),
     dailyBurnRate7d,
     estimatedRunwayDays: dailyBurnRate7d > 0.01 ? Math.floor(pool / dailyBurnRate7d) : null,
     grantsBreakdown,
@@ -1368,7 +1363,7 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
 
 export class CloudBillingManager extends EventEmitter {
   private timers = new Map<string, NodeJS.Timeout>()
-  private inflight = new Map<string, Promise<CloudBillingSummary>>()
+  private inflight = new Map<string, Promise<CloudBillingSummary | null>>()
   /** M-01: Committed store config version (bumped only on persisted commit/delete/import/sync). */
   private commitVersions = new Map<string, number>()
   /** M-01: Monotonic sequence for in-flight saveAccount calls so concurrent saves never overwrite each other. */
@@ -1583,7 +1578,7 @@ export class CloudBillingManager extends EventEmitter {
     this.emit('deleted', id)
   }
 
-  async refreshAccount(id: string): Promise<CloudBillingSummary> {
+  async refreshAccount(id: string): Promise<CloudBillingSummary | null> {
     const existing = this.inflight.get(id)
     if (existing) return existing
     const p = this.doRefreshAccount(id).finally(() => {
@@ -1616,20 +1611,22 @@ export class CloudBillingManager extends EventEmitter {
     throw new Error('该云账户尚未配置数据源')
   }
 
-  private async doRefreshAccount(id: string): Promise<CloudBillingSummary> {
+  private async doRefreshAccount(id: string): Promise<CloudBillingSummary | null> {
     const snapVer = this.commitVersions.get(id) || 0
     const acc = store.getCloudBillingAccount(id)
     if (!acc) throw new Error('云账单账户不存在')
 
     const summary = await this.fetchSummaryForAccount(acc)
 
+    // B2: Never return a stale summary when account was deleted or mutated during refresh
     if ((this.commitVersions.get(id) || 0) !== snapVer) {
-      return store.cloudBillingSummaries[id] || summary
+      return null
     }
 
     const latest = store.getCloudBillingAccount(id)
-    let activeAcc = latest || acc
-    if (latest && summary.currency && summary.currency !== latest.currency) {
+    if (!latest) return null
+    let activeAcc = latest
+    if (summary.currency && summary.currency !== latest.currency) {
       activeAcc = store.commitCloudBillingAccount({ ...latest, currency: summary.currency }, summary)
     } else {
       store.setCloudBillingSummary(id, summary)
@@ -1639,27 +1636,55 @@ export class CloudBillingManager extends EventEmitter {
     return summary
   }
 
-  /** Sync GCP Console credits into the target (or first) GCP cloud account. */
+  /**
+   * #7 & B2: Sync GCP Console credits into the matching GCP cloud account.
+   * Matches by explicit accountId, then by billingAccountId from Console URL; refuses to overwrite
+   * an unrelated account when multiple GCP accounts exist and none match.
+   */
   async syncGcpConsoleCredits(payload: {
     accountId?: string
+    billingAccountId?: string
     grants: CreditGrant[]
     currency?: string
   }): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> {
     const now = Date.now()
-    let target =
-      (payload.accountId ? store.getCloudBillingAccount(payload.accountId) : undefined) ||
-      store.cloudBillingAccounts.find((a) => a.provider === 'gcp')
+    const gcpAccounts = store.cloudBillingAccounts.filter((a) => a.provider === 'gcp')
+    const normBillingId = payload.billingAccountId?.trim().toUpperCase() || ''
+
+    let target: CloudBillingAccount | undefined
+    if (payload.accountId) {
+      target = store.getCloudBillingAccount(payload.accountId)
+    } else if (normBillingId) {
+      target = gcpAccounts.find((a) => {
+        if (a.gcpBillingAccountId?.trim().toUpperCase() === normBillingId) return true
+        const cached = store.cloudBillingSummaries[a.id]
+        return cached?.account?.billingAccountId?.trim().toUpperCase() === normBillingId
+      })
+      if (!target && gcpAccounts.length > 1) {
+        throw new Error(
+          `当前页面属于 GCP 结算账户 ${normBillingId}，但本地存在多个 GCP 账户且均未绑定该结算 ID，请先在账单账户配置中填写对应结算账户 ID`
+        )
+      }
+      if (!target && gcpAccounts.length === 1) {
+        target = gcpAccounts[0]
+      }
+    } else if (gcpAccounts.length === 1) {
+      target = gcpAccounts[0]
+    } else if (gcpAccounts.length > 1) {
+      throw new Error('本地存在多个 GCP 账单账户，无法自动确定目标账户，请进入具体结算账户的「赠金 (Credits)」页面再点同步')
+    }
 
     if (!target) {
       target = {
         id: randomUUID(),
-        name: 'Google Cloud',
+        name: normBillingId ? `Google Cloud (${normBillingId.slice(0, 6)})` : 'Google Cloud',
         provider: 'gcp',
         mode: 'unconfigured',
         currency: (payload.currency || 'USD').toUpperCase(),
         creditGrants: [],
         autoRefreshMinutes: 30,
-        gcpDatasetId: 'billing_export'
+        gcpDatasetId: 'billing_export',
+        gcpBillingAccountId: normBillingId || undefined
       }
     }
 
@@ -1667,6 +1692,7 @@ export class CloudBillingManager extends EventEmitter {
       ...target,
       currency: (payload.currency || target.currency || 'USD').toUpperCase(),
       creditGrants: payload.grants,
+      gcpBillingAccountId: target.gcpBillingAccountId || normBillingId || undefined,
       consoleSyncedAt: now
     }
     this.saveSeqs.set(updated.id, (this.saveSeqs.get(updated.id) || 0) + 1)
@@ -1676,7 +1702,9 @@ export class CloudBillingManager extends EventEmitter {
     if (updated.mode === 'api' && updated.gcpServiceAccountJson) {
       const committed = store.commitCloudBillingAccount(updated, undefined)
       const summary = await this.refreshAccount(committed.id)
-      return { account: store.getCloudBillingAccount(committed.id)!, summary }
+      const current = store.getCloudBillingAccount(committed.id)
+      if (!current) throw new Error('同步期间该云账单账户已被移除')
+      return { account: current, summary }
     }
 
     const todayIso = isoDate(new Date())
@@ -1704,6 +1732,7 @@ export class CloudBillingManager extends EventEmitter {
       tableEmpty: true,
       consoleSyncedAt: now,
       cashBalance: null,
+      hasCreditBalanceData: true,
       monthGrossCost: 0,
       monthPromoDeduction: 0,
       monthOtherDiscounts: 0,
@@ -1713,7 +1742,7 @@ export class CloudBillingManager extends EventEmitter {
       totalCreditGranted: totalGranted,
       totalCreditUsed: 0,
       totalCreditRemaining: totalRemaining,
-      earliestExpiry: grantsBreakdown[0]?.expiresAt || null,
+      earliestExpiry: computeEarliestActiveExpiry(grantsBreakdown, todayIso),
       dailyBurnRate7d: 0,
       estimatedRunwayDays: null,
       grantsBreakdown,

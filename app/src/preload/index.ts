@@ -7,8 +7,6 @@ import type {
   CloudBillingSummary,
   CreditGrant,
   ExportImportResult,
-  GcpBillingConfig,
-  GcpBillingSummary,
   GeneratedKey,
   InstallLog,
   Metrics,
@@ -58,6 +56,8 @@ const api = {
   pickJson: (): Promise<PickedServiceAccountInfo | null> => ipcRenderer.invoke('dialog:pickJson'),
   generateKey: (username: string): Promise<GeneratedKey> => ipcRenderer.invoke('key:generate', username),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('shell:open', url),
+  prepareWebviewPartition: (partition: string): Promise<void> =>
+    ipcRenderer.invoke('webview:preparePartition', partition),
 
   // Interactive SSH Terminal
   openTerminal: (vmId: string, opts?: TermOpenOptions): Promise<TermOpenResult> =>
@@ -73,27 +73,19 @@ const api = {
   onTermData: (cb: (termId: string, chunk: Uint8Array) => void) => on<[string, Uint8Array]>('term:data', cb),
   onTermExit: (cb: (ev: TermExitEvent) => void) => on<[TermExitEvent]>('term:exit', cb),
 
-  saveBilling: (cfg: GcpBillingConfig): Promise<{ config: GcpBillingConfig; summary: GcpBillingSummary | null }> =>
-    ipcRenderer.invoke('billing:save', cfg),
-  refreshBilling: (): Promise<GcpBillingSummary> => ipcRenderer.invoke('billing:refresh'),
-  syncConsoleCredits: (payload: {
-    grants: CreditGrant[]
-    currency?: string
-  }): Promise<{ config: GcpBillingConfig; summary: GcpBillingSummary | null }> =>
-    ipcRenderer.invoke('billing:syncConsole', payload),
-
   // Multi-Cloud Billing Center
   saveCloudBillingAccount: (
     acc: CloudBillingAccount
   ): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> =>
     ipcRenderer.invoke('cloudBilling:save', acc),
   deleteCloudBillingAccount: (id: string): Promise<void> => ipcRenderer.invoke('cloudBilling:delete', id),
-  refreshCloudBillingAccount: (id: string): Promise<CloudBillingSummary> =>
+  refreshCloudBillingAccount: (id: string): Promise<CloudBillingSummary | null> =>
     ipcRenderer.invoke('cloudBilling:refresh', id),
   refreshAllCloudBilling: (): Promise<Record<string, CloudBillingSummary>> =>
     ipcRenderer.invoke('cloudBilling:refreshAll'),
   syncGcpConsoleCredits: (payload: {
     accountId?: string
+    billingAccountId?: string
     grants: CreditGrant[]
     currency?: string
   }): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> =>
@@ -105,7 +97,6 @@ const api = {
   onServices: (cb: (id: string, list: Service[]) => void) => on<[string, Service[]]>('vm:services', cb),
   onVmConfig: (cb: (vm: VmConfig) => void) => on<[VmConfig]>('vm:config', cb),
   onInstallLog: (cb: (l: InstallLog) => void) => on<[InstallLog]>('install:log', cb),
-  onBillingSummary: (cb: (s: GcpBillingSummary | null) => void) => on<[GcpBillingSummary | null]>('billing:summary', cb),
   onCloudBillingUpdated: (cb: (accountId: string, s: CloudBillingSummary | null) => void) =>
     on<[string, CloudBillingSummary | null]>('cloudBilling:updated', cb),
   onCloudBillingDeleted: (cb: (accountId: string) => void) => on<[string]>('cloudBilling:deleted', cb),

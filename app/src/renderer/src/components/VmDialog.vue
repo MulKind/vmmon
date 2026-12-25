@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import type { VmConfig } from '@shared/types'
 import { errMsg, refreshVms, toast } from '../store'
 import BaseModal from './BaseModal.vue'
@@ -16,6 +16,48 @@ const saving = ref(false)
 const pubKey = ref('')
 const showAdvanced = ref(false)
 
+/** N11: Normalize host/user/port including bracketed IPv6 syntax like [::1]:2222. */
+function normalizeHostInput(rawHost: string, rawUser: string, rawPort: number): { host: string; username: string; port: number } {
+  let h = (rawHost || '').trim().replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
+  let username = (rawUser || '').trim()
+  let port = Number(rawPort) || 22
+  const slash = h.indexOf('/')
+  if (slash >= 0) h = h.slice(0, slash)
+  const at = h.lastIndexOf('@')
+  if (at >= 0) {
+    if (!username) username = h.slice(0, at)
+    h = h.slice(at + 1)
+  }
+  const bracketV6 = h.match(/^\[([^\]]+)\](?::(\d+))?$/)
+  if (bracketV6) {
+    h = bracketV6[1]
+    if (bracketV6[2] && (!port || port === 22)) port = Number(bracketV6[2])
+  } else {
+    const colon = h.match(/^([^:]+):(\d+)$/)
+    if (colon) {
+      h = colon[1]
+      if (!port || port === 22) port = Number(colon[2])
+    }
+  }
+  return { host: h.trim(), username, port }
+}
+
+/** #9: Mirror backend H-02 secret isolation when host, port, or username changes. */
+const endpointChanged = computed(() => {
+  if (!props.vm) return false
+  const cur = normalizeHostInput(f.host, f.username, f.port)
+  return (
+    cur.host !== (props.vm.host || '') ||
+    (cur.port || 22) !== (props.vm.port || 22) ||
+    cur.username !== (props.vm.username || '')
+  )
+})
+
+const secretPlaceholder = (hasSaved?: boolean): string => {
+  if (!hasSaved) return ''
+  return endpointChanged.value ? '主机/端口/用户名已变更，请重新输入凭据' : '已加密保存（留空保持不变）'
+}
+
 async function pick(): Promise<void> {
   const p = await window.api.pickKey()
   if (p) f.privateKeyPath = p
@@ -23,36 +65,41 @@ async function pick(): Promise<void> {
 
 async function gen(): Promise<void> {
   if (!f.username) return toast('请先填写用户名（会作为公钥注释，GCP 用它创建登录用户）', 'error')
-  const k = await window.api.generateKey(f.username)
-  f.privateKeyPath = k.privateKeyPath
-  f.authType = 'key'
-  pubKey.value = k.publicKey
+  try {
+    const k = await window.api.generateKey(f.username)
+    f.privateKeyPath = k.privateKeyPath
+    f.authType = 'key'
+    pubKey.value = k.publicKey
+  } catch (e) {
+    toast('生成 SSH 密钥失败: ' + errMsg(e), 'error')
+  }
 }
 
-function copyPub(): void {
-  void navigator.clipboard.writeText(pubKey.value)
-  toast('公钥已复制', 'ok')
+async function copyPub(): Promise<void> {
+  // N2: Use native clipboard IPC instead of permission-denied navigator.clipboard
+  try {
+    await window.api.writeClipboard(pubKey.value)
+    toast('公钥已复制', 'ok')
+  } catch (e) {
+    toast('复制公钥失败: ' + errMsg(e), 'error')
+  }
 }
 
 async function save(): Promise<void> {
   if (f.kind === 'ssh') {
-    if (f.host) {
-      let h = f.host.trim().replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
-      const slash = h.indexOf('/')
-      if (slash >= 0) h = h.slice(0, slash)
-      const at = h.lastIndexOf('@')
-      if (at >= 0) {
-        if (!f.username) f.username = h.slice(0, at)
-        h = h.slice(at + 1)
-      }
-      const colon = h.match(/^([^:]+):(\d+)$/)
-      if (colon) {
-        h = colon[1]
-        if (!f.port || f.port === 22) f.port = Number(colon[2])
-      }
-      f.host = h.trim()
-    }
+    const norm = normalizeHostInput(f.host, f.username, f.port)
+    f.host = norm.host
+    f.username = norm.username
+    f.port = norm.port
     if (!f.host || !f.username) return toast('请填写主机地址和用户名', 'error')
+    if (!Number.isInteger(f.port) || f.port < 1 || f.port > 65535) {
+      return toast('SSH 端口必须是 1–65535 的整数', 'error')
+    }
+    const ap = Number(f.agentPort || 9527)
+    if (!Number.isInteger(ap) || ap < 1 || ap > 65535) {
+      return toast('Agent 端口必须是 1–65535 的整数', 'error')
+    }
+    f.agentPort = ap
     if (f.authType === 'key' && !f.privateKeyPath) return toast('请选择或生成私钥', 'error')
   }
   if (!f.name) f.name = f.kind === 'demo' ? '演示 VM' : f.host
@@ -129,7 +176,7 @@ async function save(): Promise<void> {
               <input
                 v-model="f.passphrase"
                 type="password"
-                :placeholder="f.hasPassphrase ? '已加密保存（留空保持不变）' : ''"
+                :placeholder="secretPlaceholder(f.hasPassphrase)"
               />
             </div>
             <div v-if="pubKey" class="pub">
@@ -149,7 +196,7 @@ async function save(): Promise<void> {
             <input
               v-model="f.password"
               type="password"
-              :placeholder="f.hasPassword ? '已加密保存（留空保持不变）' : ''"
+              :placeholder="secretPlaceholder(f.hasPassword)"
             />
             <div class="dim" style="font-size: 12px; margin-top: 4px">多数云服务器默认禁用密码登录，推荐使用 SSH 密钥</div>
           </div>
@@ -167,7 +214,7 @@ async function save(): Promise<void> {
                 v-model="f.agentToken"
                 class="mono"
                 type="password"
-                :placeholder="f.hasAgentToken ? '已加密保存（留空保持不变）' : ''"
+                :placeholder="secretPlaceholder(f.hasAgentToken)"
               />
             </div>
             <div style="grid-column: 1 / -1">

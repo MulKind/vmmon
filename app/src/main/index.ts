@@ -20,7 +20,6 @@ import { utils as sshUtils } from 'ssh2'
 import {
   getStorageBackendName,
   isEncryptionSecure,
-  redactBilling,
   redactCloudBillingAccount,
   redactVm,
   store
@@ -31,12 +30,13 @@ import {
   compareSemver,
   DEFAULT_VM_ALERT_RULES,
   EXPECTED_AGENT_VERSION,
+  isAllowedGcpConsoleSessionUrl,
   isSafeHttpUrl,
   parseImportBundle
 } from './coreLogic'
 import { aggregateMultiCloudByCurrency } from './cloudSigners'
 import { manager } from './manager'
-import { billingManager, httpsWithFallback, parseServiceAccount } from './gcpBilling'
+import { httpsWithFallback, parseServiceAccount } from './gcpBilling'
 import { cloudBillingManager } from './cloudBilling'
 import { notificationHub } from './notifier'
 import { terminalManager } from './terminal'
@@ -45,7 +45,6 @@ import type {
   CloudBillingAccount,
   CreditGrant,
   ExportImportResult,
-  GcpBillingConfig,
   GeneratedKey,
   PickedServiceAccountInfo,
   SecurityStatusInfo,
@@ -300,15 +299,26 @@ function createWindow(startHidden = false): void {
   })
 
   win.on('closed', () => (win = null))
+  const wcId = win.webContents.id
+  // #1: Reclaim remote PTY channels on window destroy, renderer crash, or main-frame reload
+  win.webContents.on('destroyed', () => terminalManager.closeAllForOwner(wcId))
+  win.webContents.on('render-process-gone', () => terminalManager.closeAllForOwner(wcId))
+  win.webContents.on('did-start-navigation', (_ev, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) terminalManager.closeAllForOwner(wcId)
+  })
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeHttpUrl(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
   win.webContents.on('will-navigate', (ev, url) => {
-    const devOrigin = process.env.ELECTRON_RENDERER_URL
-      ? new URL(process.env.ELECTRON_RENDERER_URL).origin
-      : null
-    if (devOrigin && url.startsWith(devOrigin)) return
+    // N10: Strict origin comparison instead of startsWith prefix check
+    if (process.env.ELECTRON_RENDERER_URL) {
+      try {
+        if (new URL(url).origin === new URL(process.env.ELECTRON_RENDERER_URL).origin) return
+      } catch {
+        /* ignore */
+      }
+    }
     ev.preventDefault()
   })
   if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL)
@@ -321,6 +331,10 @@ function createWindow(startHidden = false): void {
 
 const proxiedSessions = new WeakSet<Electron.Session>()
 const permissionHardenedSessions = new WeakSet<Electron.Session>()
+const gcpSessionGuarded = new WeakSet<Electron.Session>()
+const webviewPartitionByWcId = new Map<number, string>()
+const popupWindowTimestamps = new Map<number, number[]>()
+const GCP_CONSOLE_PARTITION = 'persist:gcp-console'
 
 function hardenSessionPermissions(ses: Electron.Session): void {
   if (permissionHardenedSessions.has(ses)) return
@@ -329,6 +343,25 @@ function hardenSessionPermissions(ses: Electron.Session): void {
     callback(false)
   })
   ses.setPermissionCheckHandler(() => false)
+}
+
+/**
+ * #2: Enforce domain boundary for main-frame navigations inside the authenticated
+ * `persist:gcp-console` partition (covers both address-bar loadURL() and server redirects).
+ */
+function guardGcpConsoleSession(ses: Electron.Session): void {
+  if (gcpSessionGuarded.has(ses)) return
+  gcpSessionGuarded.add(ses)
+  ses.webRequest.onBeforeRequest({ urls: ['*://*/*'], types: ['mainFrame'] }, (details, callback) => {
+    if (isAllowedGcpConsoleSessionUrl(details.url)) {
+      callback({})
+      return
+    }
+    if (isSafeHttpUrl(details.url)) {
+      void shell.openExternal(details.url)
+    }
+    callback({ cancel: true })
+  })
 }
 
 function proxyConfig(s: Settings): Electron.ProxyConfig {
@@ -347,9 +380,30 @@ async function applyProxy(ses: Electron.Session, force = false): Promise<void> {
   if (proxiedSessions.has(ses) && !force) return
   proxiedSessions.add(ses)
   await ses.setProxy(proxyConfig(store.settings))
+  if (force) {
+    // N6: Drop pooled sockets after proxy change so existing connections don't stay on old route
+    await ses.closeAllConnections().catch(() => {})
+  }
 }
 
 const knownPartitions = new Set<string>()
+
+async function preparePartitionSession(partition: string): Promise<void> {
+  if (!partition) return
+  knownPartitions.add(partition)
+  const ses = session.fromPartition(partition)
+  if (partition === GCP_CONSOLE_PARTITION) guardGcpConsoleSession(ses)
+  await applyProxy(ses)
+}
+
+function allowPopupForWebContents(wcId: number): boolean {
+  const now = Date.now()
+  const recent = (popupWindowTimestamps.get(wcId) || []).filter((ts) => now - ts < 10_000)
+  if (recent.length >= 5) return false
+  recent.push(now)
+  popupWindowTimestamps.set(wcId, recent)
+  return true
+}
 
 app.on('web-contents-created', (_e, contents: WebContents) => {
   contents.on('will-attach-webview', (ev, webPreferences, params) => {
@@ -361,19 +415,55 @@ app.on('web-contents-created', (_e, contents: WebContents) => {
       ev.preventDefault()
       return
     }
-    if (params.partition) knownPartitions.add(params.partition)
+    if (params.partition === GCP_CONSOLE_PARTITION && !isAllowedGcpConsoleSessionUrl(params.src)) {
+      ev.preventDefault()
+      return
+    }
+    if (params.partition) {
+      knownPartitions.add(params.partition)
+      const ses = session.fromPartition(params.partition)
+      if (params.partition === GCP_CONSOLE_PARTITION) guardGcpConsoleSession(ses)
+      void applyProxy(ses)
+    }
   })
   if (contents.getType() === 'webview') {
+    const isGcpConsole = contents.session === session.fromPartition(GCP_CONSOLE_PARTITION)
+    if (isGcpConsole) {
+      webviewPartitionByWcId.set(contents.id, GCP_CONSOLE_PARTITION)
+      guardGcpConsoleSession(contents.session)
+    }
     void applyProxy(contents.session)
+    contents.once('destroyed', () => {
+      webviewPartitionByWcId.delete(contents.id)
+      popupWindowTimestamps.delete(contents.id)
+    })
     contents.on('will-navigate', (ev, url) => {
-      if (!isSafeHttpUrl(url)) ev.preventDefault()
+      if (!isSafeHttpUrl(url)) {
+        ev.preventDefault()
+        return
+      }
+      if (isGcpConsole && !isAllowedGcpConsoleSessionUrl(url)) {
+        ev.preventDefault()
+        void shell.openExternal(url)
+      }
     })
     contents.on('will-redirect', (ev, url) => {
-      if (!isSafeHttpUrl(url)) ev.preventDefault()
+      if (!isSafeHttpUrl(url)) {
+        ev.preventDefault()
+        return
+      }
+      if (isGcpConsole && !isAllowedGcpConsoleSessionUrl(url)) {
+        ev.preventDefault()
+        void shell.openExternal(url)
+      }
     })
     contents.setWindowOpenHandler(({ url }) => {
-      if (isSafeHttpUrl(url)) {
-        send('webview:new-window', { webContentsId: contents.id, url })
+      if (isSafeHttpUrl(url) && allowPopupForWebContents(contents.id)) {
+        if (isGcpConsole && !isAllowedGcpConsoleSessionUrl(url)) {
+          void shell.openExternal(url)
+        } else {
+          send('webview:new-window', { webContentsId: contents.id, url })
+        }
       }
       return { action: 'deny' }
     })
@@ -420,6 +510,35 @@ app.on('certificate-error', (event, _wc, url, _err, _cert, callback) => {
 const STAGED_SA_PREFIX = '__STAGED_SA__:'
 const stagedServiceAccounts = new Map<string, string>()
 
+/** #6: Shared settings side-effect applier used by both settings:save and settings:importConfig. */
+async function applySettingsSideEffects(old: Settings, next: Settings): Promise<void> {
+  if (old.launchAtLogin !== next.launchAtLogin || old.startMinimized !== next.startMinimized) {
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(next.launchAtLogin),
+        args: next.startMinimized ? ['--minimized'] : []
+      })
+    } catch (err) {
+      console.warn('[settings] setLoginItemSettings failed:', (err as Error).message)
+    }
+  }
+  const proxyOrBrowserChanged =
+    JSON.stringify(old.proxy) !== JSON.stringify(next.proxy) || old.browserUseProxy !== next.browserUseProxy
+  if (proxyOrBrowserChanged) {
+    for (const p of knownPartitions) await applyProxy(session.fromPartition(p), true)
+  }
+  const networkChanged =
+    JSON.stringify(old.proxy) !== JSON.stringify(next.proxy) || old.allowDirectFallback !== next.allowDirectFallback
+  const intervalsChanged =
+    old.metricsIntervalMs !== next.metricsIntervalMs || old.servicesIntervalMs !== next.servicesIntervalMs
+  if (networkChanged) {
+    terminalManager.invalidateAll()
+    manager.restartAll()
+  } else if (intervalsChanged) {
+    manager.rescheduleAllPolling()
+  }
+}
+
 function registerIpc(): void {
   ipcMain.handle('app:snapshot', (): AppSnapshot => ({
     vms: store.redactedVms,
@@ -427,13 +546,18 @@ function registerIpc(): void {
     statuses: manager.statuses(),
     infos: manager.infos(),
     services: manager.servicesAll(),
-    billingConfig: store.redactedBilling,
-    billingSummary: store.billingSummary,
     cloudBillingAccounts: store.redactedCloudBillingAccounts,
     cloudBillingSummaries: store.cloudBillingSummaries,
     budgetAlerts: cloudBillingManager.getAlerts(),
     configWarnings: [...store.configWarnings]
   }))
+
+  // N6: Pre-configure partition proxy & session guards BEFORE mounting <webview>
+  ipcMain.handle('webview:preparePartition', async (_e, partition: string) => {
+    if (typeof partition === 'string' && partition.startsWith('persist:')) {
+      await preparePartitionSession(partition)
+    }
+  })
 
   ipcMain.handle('cloudBilling:save', async (_e, acc: CloudBillingAccount) => {
     const incoming: CloudBillingAccount = { ...acc }
@@ -471,44 +595,12 @@ function registerIpc(): void {
 
   ipcMain.handle(
     'cloudBilling:syncGcpConsole',
-    async (_e, payload: { accountId?: string; grants: CreditGrant[]; currency?: string }) => {
+    async (_e, payload: { accountId?: string; billingAccountId?: string; grants: CreditGrant[]; currency?: string }) => {
       const res = await cloudBillingManager.syncGcpConsoleCredits(payload)
       updateTrayMenu()
       return { account: redactCloudBillingAccount(res.account), summary: res.summary }
     }
   )
-
-  ipcMain.handle('billing:save', async (_e, cfg: GcpBillingConfig) => {
-    const incoming: GcpBillingConfig = { ...cfg }
-    let consumedToken: string | null = null
-    if (incoming.serviceAccountJson?.startsWith(STAGED_SA_PREFIX)) {
-      consumedToken = incoming.serviceAccountJson
-      const realJson = stagedServiceAccounts.get(consumedToken)
-      if (!realJson) {
-        throw new Error('已选择的服务账号临时句柄已过期，请重新点击「选择 JSON 文件…」')
-      }
-      incoming.serviceAccountJson = realJson
-    }
-    const res = await billingManager.saveConfig(incoming)
-    if (consumedToken) stagedServiceAccounts.delete(consumedToken)
-    updateTrayMenu()
-    return { config: redactBilling(res.config), summary: res.summary }
-  })
-
-  ipcMain.handle('billing:refresh', async () => {
-    const summary = await billingManager.refresh()
-    updateTrayMenu()
-    return summary
-  })
-
-  ipcMain.handle('billing:syncConsole', async (_e, payload: { grants: CreditGrant[]; currency?: string }) => {
-    const res = await cloudBillingManager.syncGcpConsoleCredits(payload)
-    updateTrayMenu()
-    return {
-      config: redactBilling(store.billing),
-      summary: res.summary
-    }
-  })
 
   ipcMain.handle('dialog:pickJson', async (): Promise<PickedServiceAccountInfo | null> => {
     const r = await dialog.showOpenDialog(win!, {
@@ -535,7 +627,19 @@ function registerIpc(): void {
 
   ipcMain.handle('vm:save', (_e, vm: VmConfig) => {
     if (!vm.id) vm.id = randomUUID()
+    const prev = store.getVm(vm.id) ? { ...store.getVm(vm.id)! } : undefined
     const redacted = manager.saveVm(vm)
+    const next = store.getVm(redacted.id)
+    // #1: Mark interactive SSH pool stale whenever SSH endpoint/credentials/fingerprint changed
+    if (
+      prev &&
+      next &&
+      (['host', 'port', 'username', 'authType', 'privateKeyPath', 'passphrase', 'password', 'hostFingerprint', 'kind'] as const).some(
+        (k) => prev[k] !== next[k]
+      )
+    ) {
+      terminalManager.invalidateVm(redacted.id)
+    }
     updateTrayMenu()
     return redacted
   })
@@ -557,7 +661,12 @@ function registerIpc(): void {
     }
   })
 
-  ipcMain.handle('svc:open', (_e, vmId: string, svcId: string) => manager.openService(vmId, svcId))
+  ipcMain.handle('svc:open', async (_e, vmId: string, svcId: string) => {
+    const res = await manager.openService(vmId, svcId)
+    // N6: Pre-configure partition proxy before the renderer mounts <webview>
+    await preparePartitionSession(res.partition)
+    return res
+  })
   ipcMain.handle('svc:logs', (_e, vmId: string, svcId: string, lines?: number) => manager.logs(vmId, svcId, lines))
   ipcMain.handle('svc:action', (_e, vmId: string, svcId: string, action: 'start' | 'stop' | 'restart') =>
     manager.action(vmId, svcId, action)
@@ -578,26 +687,7 @@ function registerIpc(): void {
   ipcMain.handle('settings:save', async (_e, s: Settings) => {
     const old = store.settings
     store.setSettings(s)
-    if (old.launchAtLogin !== s.launchAtLogin || old.startMinimized !== s.startMinimized) {
-      try {
-        app.setLoginItemSettings({
-          openAtLogin: Boolean(s.launchAtLogin),
-          args: s.startMinimized ? ['--minimized'] : []
-        })
-      } catch (err) {
-        console.warn('[settings] setLoginItemSettings failed:', (err as Error).message)
-      }
-    }
-    for (const p of knownPartitions) await applyProxy(session.fromPartition(p), true)
-    const networkChanged =
-      JSON.stringify(old.proxy) !== JSON.stringify(s.proxy) || old.allowDirectFallback !== s.allowDirectFallback
-    const intervalsChanged =
-      old.metricsIntervalMs !== s.metricsIntervalMs || old.servicesIntervalMs !== s.servicesIntervalMs
-    if (networkChanged) {
-      manager.restartAll()
-    } else if (intervalsChanged) {
-      manager.rescheduleAllPolling()
-    }
+    await applySettingsSideEffects(old, s)
     return s
   })
 
@@ -628,6 +718,8 @@ function registerIpc(): void {
     } catch {
       /* runtime may not exist yet */
     }
+    // #1: Invalidate cached interactive SSH pool so next terminal re-verifies host key
+    terminalManager.invalidateVm(vmId)
     const redacted = redactVm(updated)
     send('vm:config', redacted)
     return redacted
@@ -667,21 +759,34 @@ function registerIpc(): void {
     const bundle = parseImportBundle(raw)
 
     if (bundle.settings) {
+      const oldSettings = store.settings
       const mergedSettings: Settings = {
-        ...store.settings,
+        ...oldSettings,
         ...bundle.settings,
-        proxy: { ...store.settings.proxy, ...(bundle.settings.proxy || {}) },
+        proxy: { ...oldSettings.proxy, ...(bundle.settings.proxy || {}) },
         vmAlertRules: {
           ...DEFAULT_VM_ALERT_RULES,
-          ...(store.settings.vmAlertRules || {}),
+          ...(oldSettings.vmAlertRules || {}),
           ...(bundle.settings.vmAlertRules || {})
         }
       }
       store.setSettings(mergedSettings)
+      await applySettingsSideEffects(oldSettings, mergedSettings)
     }
 
     for (const vm of bundle.vms) {
+      const prev = store.getVm(vm.id) ? { ...store.getVm(vm.id)! } : undefined
       manager.saveVm(vm)
+      const next = store.getVm(vm.id)
+      if (
+        prev &&
+        next &&
+        (['host', 'port', 'username', 'authType', 'privateKeyPath', 'hostFingerprint', 'kind'] as const).some(
+          (k) => prev[k] !== next[k]
+        )
+      ) {
+        terminalManager.invalidateVm(vm.id)
+      }
     }
     cloudBillingManager.importAccounts(bundle.cloudBillingAccounts)
     updateTrayMenu()
@@ -778,7 +883,18 @@ function registerIpc(): void {
       win.webContents.send('term:exit', payload)
     }
   })
-  terminalManager.on('vm-updated', (vm) => send('vm:config', vm))
+  terminalManager.on('vm-updated', (vm: VmConfig) => {
+    // N4: Immediately sync updated VM record (e.g. TOFU hostFingerprint) into VmManager runtime
+    const latest = store.getVm(vm.id)
+    if (latest) {
+      try {
+        manager.rt(vm.id).vm = latest
+      } catch {
+        /* runtime may not exist */
+      }
+    }
+    send('vm:config', vm)
+  })
 
   manager.on('status', (s) => {
     send('vm:status', s)
@@ -788,10 +904,6 @@ function registerIpc(): void {
   manager.on('info', (id, info) => send('vm:info', id, info))
   manager.on('metrics', (id, m) => send('vm:metrics', id, m))
   manager.on('services', (id, list) => send('vm:services', id, list))
-  billingManager.on('summary', (s) => {
-    send('billing:summary', s)
-    updateTrayMenu()
-  })
   cloudBillingManager.on('updated', (accountId, summary) => {
     send('cloudBilling:updated', accountId, summary)
     updateTrayMenu()

@@ -4,8 +4,6 @@ import type {
   BudgetAlertItem,
   CloudBillingAccount,
   CloudBillingSummary,
-  GcpBillingConfig,
-  GcpBillingSummary,
   Metrics,
   Service,
   Settings,
@@ -55,8 +53,6 @@ export const state = reactive({
   metrics: {} as Record<string, Metrics>,
   history: {} as Record<string, Sample[]>,
   services: {} as Record<string, Service[]>,
-  billingConfig: null as GcpBillingConfig | null,
-  billingSummary: null as GcpBillingSummary | null,
   cloudBillingAccounts: [] as CloudBillingAccount[],
   cloudBillingSummaries: {} as Record<string, CloudBillingSummary>,
   budgetAlerts: [] as BudgetAlertItem[],
@@ -176,7 +172,35 @@ export function openBilling(): void {
   state.activeTab = 'home'
 }
 
-export function openGcpConsoleTab(url: string, title: string): void {
+const ALLOWED_GCP_SESSION_HOSTS = new Set([
+  'console.cloud.google.com',
+  'console.developers.google.com',
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
+  'gds.google.com',
+  'signin.google.com',
+  'payments.google.com',
+  'pay.google.com',
+  'cloud.google.com'
+])
+
+export function isAllowedGcpSessionUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'https:') return false
+    const host = u.hostname.toLowerCase()
+    return (
+      ALLOWED_GCP_SESSION_HOSTS.has(host) ||
+      host.endsWith('.console.cloud.google.com') ||
+      host.endsWith('.accounts.google.com')
+    )
+  } catch {
+    return false
+  }
+}
+
+export async function openGcpConsoleTab(url: string, title: string): Promise<void> {
   try {
     const u = new URL(url)
     if (
@@ -194,6 +218,8 @@ export function openGcpConsoleTab(url: string, title: string): void {
     state.activeTab = existing.id
     return
   }
+  // N6: Pre-configure partition proxy and domain guard before mounting <webview>
+  await window.api.prepareWebviewPartition('persist:gcp-console').catch(() => {})
   const tab: Tab = {
     id: `t${Date.now()}${Math.random().toString(16).slice(2, 6)}`,
     tabType: 'browser',
@@ -275,6 +301,8 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void> 
   }
 }
 
+const MAX_BROWSER_TABS = 24
+
 export function openUrlTab(from: Tab, url: string): void {
   try {
     const parsed = new URL(url)
@@ -282,10 +310,23 @@ export function openUrlTab(from: Tab, url: string): void {
   } catch {
     return
   }
+  // #2: Never allow non-Google popups to inherit the authenticated persist:gcp-console partition
+  if (from.partition === 'persist:gcp-console' && !isAllowedGcpSessionUrl(url)) {
+    void window.api.openExternal(url)
+    return
+  }
+  // N7: Cap total open browser tabs to defend against popup flooding
+  const browserCount = state.tabs.filter((t) => t.tabType === 'browser').length
+  if (browserCount >= MAX_BROWSER_TABS) {
+    toast(`内置浏览器标签页已达上限 (${MAX_BROWSER_TABS})，请先关闭部分标签`, 'info')
+    return
+  }
   const tab: Tab = {
     ...from,
     id: `t${Date.now()}${Math.random().toString(16).slice(2, 6)}`,
     tabType: 'browser',
+    // N8: Clear svcId so popup tabs never impersonate the parent service tab in dedupe checks
+    svcId: null,
     url,
     title: url.replace(/^https?:\/\//, '').slice(0, 40),
     wcId: undefined
@@ -321,8 +362,6 @@ export async function initStore(): Promise<void> {
   for (const s of snap.statuses) state.statuses[s.vmId] = s
   state.infos = snap.infos
   state.services = snap.services
-  state.billingConfig = snap.billingConfig
-  state.billingSummary = snap.billingSummary
   if (snap.configWarnings?.length) {
     for (const w of snap.configWarnings) toast(w, 'error')
   }
@@ -337,12 +376,15 @@ export async function initStore(): Promise<void> {
     const i = state.vms.findIndex((v) => v.id === vm.id)
     if (i >= 0) state.vms[i] = vm
   })
-  api.onBillingSummary((s) => {
-    state.billingSummary = s
-  })
   api.onCloudBillingUpdated((accountId, s) => {
-    if (s) state.cloudBillingSummaries[accountId] = s
-    else delete state.cloudBillingSummaries[accountId]
+    // B2: Ignore stale update events for accounts that have already been deleted
+    if (!s) {
+      delete state.cloudBillingSummaries[accountId]
+      return
+    }
+    if (state.cloudBillingAccounts.some((a) => a.id === accountId)) {
+      state.cloudBillingSummaries[accountId] = s
+    }
   })
   api.onCloudBillingDeleted((accountId) => {
     state.cloudBillingAccounts = state.cloudBillingAccounts.filter((a) => a.id !== accountId)
@@ -356,8 +398,8 @@ export async function initStore(): Promise<void> {
   })
   api.onWebviewNewWindow(({ webContentsId, url }) => {
     const from = state.tabs.find((t) => t.wcId === webContentsId)
+    // N7: Drop popups from unregistered/unready webContents instead of blindly launching OS browser
     if (from) openUrlTab(from, url)
-    else void api.openExternal(url)
   })
   state.ready = true
 }

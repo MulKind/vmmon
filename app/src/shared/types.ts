@@ -238,8 +238,6 @@ export interface AppSnapshot {
   statuses: VmStatus[]
   infos: Record<string, AgentInfo>
   services: Record<string, Service[]>
-  billingConfig: GcpBillingConfig
-  billingSummary: GcpBillingSummary | null
   cloudBillingAccounts: CloudBillingAccount[]
   cloudBillingSummaries: Record<string, CloudBillingSummary>
   budgetAlerts: BudgetAlertItem[]
