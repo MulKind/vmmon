@@ -37,6 +37,8 @@ function partitionFor(vmId: string, svcId: string): string {
 /** Live runtime for one VM. */
 class VmRuntime {
   session: SshSession | null = null
+  private pendingSession: SshSession | null = null
+  private gen = 0
   agent: AgentClient | null = null
   status: VmStatus
   info: AgentInfo | null = null
@@ -47,7 +49,7 @@ class VmRuntime {
   private agentProbeTimer: NodeJS.Timeout | null = null
   private backoff = 3000
   private metricFails = 0
-  private busy = { m: false, s: false, attach: false }
+  private busy = { m: false, s: false, attachGen: -1 }
   private wasConnected = false
 
   constructor(
@@ -96,13 +98,17 @@ class VmRuntime {
 
   stop(): void {
     this.stopped = true
+    this.gen++
     this.clearTimers()
     if (this.retry) clearTimeout(this.retry)
     this.retry = null
     this.agent?.destroy()
     this.agent = null
+    this.pendingSession?.end()
+    this.pendingSession = null
     this.session?.end()
     this.session = null
+    this.busy.attachGen = -1
     this.setStatus('disconnected')
   }
 
@@ -115,35 +121,45 @@ class VmRuntime {
     }
   }
 
-  private scheduleAgentProbe(): void {
-    if (this.stopped || this.agentProbeTimer) return
+  private scheduleAgentProbe(expectedGen: number): void {
+    if (this.stopped || this.gen !== expectedGen || this.agentProbeTimer) return
     this.agentProbeTimer = setInterval(() => {
-      if (this.stopped || !this.session?.connected || this.status.state === 'connected') return
-      void this.attachAgent()
+      if (this.stopped || this.gen !== expectedGen || !this.session?.connected || this.status.state === 'connected') return
+      void this.attachAgent(expectedGen)
     }, 15000)
   }
 
-  private scheduleReconnect(): void {
-    if (this.stopped || this.retry) return
+  private scheduleReconnect(expectedGen: number): void {
+    if (this.stopped || this.gen !== expectedGen || this.retry) return
     const wait = this.backoff
     this.backoff = Math.min(this.backoff * 2, 60000)
     this.retry = setTimeout(() => {
       this.retry = null
+      if (this.stopped || this.gen !== expectedGen) return
       void this.connect()
     }, wait)
   }
 
   async connect(): Promise<void> {
     if (this.stopped) return
+    const myGen = ++this.gen
     this.clearTimers()
+    if (this.retry) {
+      clearTimeout(this.retry)
+      this.retry = null
+    }
     this.agent?.destroy()
     this.agent = null
+    this.pendingSession?.end()
+    this.pendingSession = null
     this.session?.end()
     this.session = null
+    this.busy.attachGen = -1
 
     if (this.vm.kind === 'demo') {
       this.setStatus('connecting')
       await new Promise((r) => setTimeout(r, 400))
+      if (this.stopped || this.gen !== myGen) return
       this.info = demo.demoInfo(this.vm.id, this.vm.name)
       this.mgr.emit('info', this.vm.id, this.info)
       this.setStatus('connected')
@@ -153,10 +169,12 @@ class VmRuntime {
 
     this.setStatus('connecting')
     const session = new SshSession(this.vm)
+    this.pendingSession = session
     try {
       await session.connect(store.settings.proxy, {
         allowDirectFallback: store.settings.allowDirectFallback,
         onPinFingerprint: (fp) => {
+          if (this.gen !== myGen) return
           const updated = store.patchVm(this.vm.id, { hostFingerprint: fp })
           if (updated) {
             this.vm = updated
@@ -165,88 +183,100 @@ class VmRuntime {
         }
       })
     } catch (e) {
+      if (this.pendingSession === session) this.pendingSession = null
+      session.end()
+      if (this.stopped || this.gen !== myGen) return
       this.setStatus('error', 'SSH 连接失败: ' + (e as Error).message)
       if (!/主机公钥指纹不匹配/i.test((e as Error).message)) {
-        this.scheduleReconnect()
+        this.scheduleReconnect(myGen)
       }
       return
     }
-    if (this.stopped) {
+    if (this.pendingSession === session) this.pendingSession = null
+    if (this.stopped || this.gen !== myGen) {
       session.end()
       return
     }
     this.session = session
     session.on('forward-mode', (mode: 'direct-tcpip' | 'exec-relay') => {
-      if (this.session !== session) return
+      if (this.gen !== myGen || this.session !== session) return
       if (this.status.resolvedForwardMode !== mode) {
         this.status = { ...this.status, resolvedForwardMode: mode }
         this.mgr.emit('status', this.status)
       }
     })
     session.on('close', () => {
-      if (this.session !== session) return
+      if (this.gen !== myGen || this.session !== session) return
       this.clearTimers()
       this.agent?.destroy()
       this.agent = null
       this.session = null
       if (!this.stopped) {
         this.setStatus('error', 'SSH 连接已断开，正在重连…')
-        this.scheduleReconnect()
+        this.scheduleReconnect(myGen)
       }
     })
-    await this.attachAgent()
+    await this.attachAgent(myGen)
   }
 
   /** Open tunnel to the agent and verify it; sets no-agent state when missing. */
-  async attachAgent(): Promise<void> {
+  async attachAgent(expectedGen = this.gen): Promise<void> {
     const session = this.session
-    if (!session || this.busy.attach) return
-    this.busy.attach = true
+    if (!session || this.stopped || this.gen !== expectedGen) return
+    if (this.busy.attachGen === expectedGen) return
+    this.busy.attachGen = expectedGen
     try {
       if (!this.vm.agentToken) {
-        const tok = await this.readRemoteToken()
+        const tok = await this.readRemoteToken(session)
+        if (this.stopped || this.gen !== expectedGen) return
         if (tok) this.vm = store.patchVm(this.vm.id, { agentToken: tok }) || this.vm
       }
       if (!this.vm.agentToken) {
         this.setStatus('no-agent', 'VM 上未检测到 VMMon Agent，请点击“安装 Agent”')
-        this.scheduleAgentProbe()
+        this.scheduleAgentProbe(expectedGen)
         return
       }
       const t = await session.openTunnel('agent', '127.0.0.1', this.vm.agentPort || 9527)
+      if (this.stopped || this.gen !== expectedGen) return
       this.agent?.destroy()
-      this.agent = new AgentClient(t.localPort, this.vm.agentToken)
+      const agent = new AgentClient(t.localPort, this.vm.agentToken)
+      this.agent = agent
       try {
-        this.info = await this.agent.get<AgentInfo>('/api/v1/info')
+        this.info = await agent.get<AgentInfo>('/api/v1/info')
       } catch (e) {
+        if (this.stopped || this.gen !== expectedGen) return
         if (e instanceof AgentHttpError && e.status === 401) {
-          const tok = await this.readRemoteToken()
+          const tok = await this.readRemoteToken(session)
+          if (this.stopped || this.gen !== expectedGen) return
           if (tok && tok !== this.vm.agentToken) {
             this.vm = store.patchVm(this.vm.id, { agentToken: tok }) || this.vm
-            this.agent?.destroy()
-            this.agent = new AgentClient(t.localPort, tok)
-            this.info = await this.agent.get<AgentInfo>('/api/v1/info')
+            agent.destroy()
+            const nextAgent = new AgentClient(t.localPort, tok)
+            this.agent = nextAgent
+            this.info = await nextAgent.get<AgentInfo>('/api/v1/info')
           } else throw new Error('Agent Token 无效')
         } else throw e
       }
+      if (this.stopped || this.gen !== expectedGen) return
       this.mgr.emit('info', this.vm.id, this.info)
       this.backoff = 3000
       this.metricFails = 0
       this.setStatus('connected')
       this.startPolling()
     } catch (e) {
+      if (this.stopped || this.gen !== expectedGen) return
       const msg = (e as Error).message || String(e)
       const missing = /ECONNRESET|socket hang up|Connection refused|ECONNREFUSED|Channel open failure/i.test(msg)
       this.setStatus('no-agent', missing ? 'Agent 未运行（端口无响应），请安装或重启 Agent' : 'Agent 错误: ' + msg)
-      this.scheduleAgentProbe()
+      this.scheduleAgentProbe(expectedGen)
     } finally {
-      this.busy.attach = false
+      if (this.busy.attachGen === expectedGen) this.busy.attachGen = -1
     }
   }
 
-  private async readRemoteToken(): Promise<string | undefined> {
-    if (!this.session) return undefined
+  private async readRemoteToken(session: SshSession): Promise<string | undefined> {
     try {
-      const r = await this.session.exec('sudo -n cat /etc/vmmon-agent/config.json 2>/dev/null || cat /etc/vmmon-agent/config.json 2>/dev/null', { timeoutMs: 10000 })
+      const r = await session.exec('sudo -n cat /etc/vmmon-agent/config.json 2>/dev/null || cat /etc/vmmon-agent/config.json 2>/dev/null', { timeoutMs: 10000 })
       const j = JSON.parse(r.stdout || '{}') as { token?: string }
       return j.token || undefined
     } catch {
@@ -274,11 +304,13 @@ class VmRuntime {
   private async pollMetrics(): Promise<void> {
     if (this.busy.m) return
     this.busy.m = true
+    const myGen = this.gen
     try {
       let m: Metrics
       if (this.vm.kind === 'demo') m = demo.demoMetrics(this.vm.id)
       else if (this.agent) m = await this.agent.get<Metrics>('/api/v1/metrics', 5000)
       else return
+      if (this.stopped || this.gen !== myGen) return
       this.metricFails = 0
       if (this.status.state !== 'connected') this.setStatus('connected')
       this.mgr.emit('metrics', this.vm.id, m)
@@ -287,6 +319,7 @@ class VmRuntime {
         for (const a of alerts) notificationHub.notify(a)
       }
     } catch (e) {
+      if (this.stopped || this.gen !== myGen) return
       this.metricFails++
       if (this.metricFails === 3) this.setStatus('error', '获取指标失败: ' + (e as Error).message)
       if (this.metricFails >= 6) {
@@ -301,11 +334,13 @@ class VmRuntime {
   async pollServices(): Promise<void> {
     if (this.busy.s) return
     this.busy.s = true
+    const myGen = this.gen
     try {
       let list: Service[]
       if (this.vm.kind === 'demo') list = demo.demoServices(this.vm.id).map((x) => ({ ...x }))
       else if (this.agent) list = (await this.agent.get<{ services: Service[] }>('/api/v1/services', 8000)).services || []
       else return
+      if (this.stopped || this.gen !== myGen) return
       this.services = list
       this.mgr.emit('services', this.vm.id, list)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
@@ -313,6 +348,7 @@ class VmRuntime {
         for (const a of alerts) notificationHub.notify(a)
       }
     } catch (e) {
+      if (this.stopped || this.gen !== myGen) return
       console.warn(`[${this.vm.name}] services poll failed`, (e as Error).message)
     } finally {
       this.busy.s = false

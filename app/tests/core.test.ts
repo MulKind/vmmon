@@ -855,6 +855,8 @@ describe('SSH exec-relay fallback classification and security boundaries', () =>
     const cmd = buildExecRelayCommand(9527)
     assert.match(cmd, /^python3 -u -c "import base64,sys;exec\(base64\.b64decode\('[A-Za-z0-9+/=]+'\)\)" 9527$/)
     assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('("127.0.0.1", port)'))
+    assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('sock_read_eof and not to_out and stdin_eof and not to_sock'))
+    assert.ok(EXEC_RELAY_PYTHON_SCRIPT.includes('half_close_deadline'))
     assert.ok(!cmd.includes('Bearer'))
   })
 

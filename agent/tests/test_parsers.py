@@ -458,6 +458,35 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                 finally:
                     conn.close()
 
+                # 4b. H-01: Persistent HTTP/1.1 Keep-Alive reuses the same TCP socket across requests
+                ka = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    auth_hdr = {"Authorization": "Bearer " + cfg["token"]}
+                    ka.request("GET", "/api/v1/health")
+                    r1 = ka.getresponse()
+                    r1.read()
+                    self.assertEqual(r1.status, 200)
+                    self.assertEqual((r1.getheader("Connection") or "").lower(), "keep-alive")
+                    fd1 = ka.sock.fileno() if ka.sock else -1
+
+                    ka.request("GET", "/api/v1/info", headers=auth_hdr)
+                    r2 = ka.getresponse()
+                    r2.read()
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual((r2.getheader("Connection") or "").lower(), "keep-alive")
+                    fd2 = ka.sock.fileno() if ka.sock else -2
+                    self.assertEqual(fd1, fd2)
+                    self.assertGreaterEqual(fd1, 0)
+
+                    # Unauthenticated POST must force Connection: close so unread body cannot desync
+                    ka.request("POST", "/api/v1/services/systemd:nginx/action", body=b'{"action":"restart"}')
+                    r3 = ka.getresponse()
+                    r3.read()
+                    self.assertEqual(r3.status, 401)
+                    self.assertEqual((r3.getheader("Connection") or "").lower(), "close")
+                finally:
+                    ka.close()
+
                 # 5. Crashed container (non-zero _exit_code) stays 'down' across health checks and strips '_' keys
                 state._services_cache = {
                     "ts": 1732000000.0,
@@ -676,6 +705,24 @@ class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
         self.assertEqual(cg_mem["available"], gib - 500 * mib)
         self.assertEqual(cg_mem["cached"], 200 * mib)
         self.assertAlmostEqual(cg_mem["percent"], round((500 / 1024) * 100.0, 1))
+
+        # H-09: memory.current == 0 is valid (0% used), whereas missing/unparseable falls back to host_mem untouched
+        self.assertEqual(vmmon_agent.parse_cgroup_v2_memory_current("0\n"), 0)
+        cg_zero = vmmon_agent.apply_cgroup_v2_memory(host_mem, str(gib), "0\n", "file 0\n")
+        self.assertEqual(cg_zero["total"], gib)
+        self.assertEqual(cg_zero["used"], 0)
+        self.assertEqual(cg_zero["cached"], 0)
+        self.assertEqual(cg_zero["percent"], 0.0)
+        self.assertEqual(vmmon_agent.apply_cgroup_v2_memory(host_mem, str(gib), None), host_mem)
+        self.assertEqual(vmmon_agent.apply_cgroup_v2_memory(host_mem, str(gib), "bad\n"), host_mem)
+
+        # H-08: cgroup v2 cpu.stat usage_usec delta relative to container quota cores
+        cpu_stat = "usage_usec 4500000\nuser_usec 3000000\nsystem_usec 1500000\n"
+        self.assertEqual(vmmon_agent.parse_cgroup_v2_cpu_usage_usec(cpu_stat), 4500000)
+        # 2 cores saturated for 1.0s = 2,000,000 usec -> 100.0%
+        self.assertAlmostEqual(vmmon_agent.compute_cgroup_cpu_percent(2500000, 4500000, 1.0, 2.0), 100.0)
+        # 0.5 core quota using 250,000 usec in 1.0s -> 50.0%
+        self.assertAlmostEqual(vmmon_agent.compute_cgroup_cpu_percent(0, 250000, 1.0, 0.5), 50.0)
 
 
 if __name__ == "__main__":

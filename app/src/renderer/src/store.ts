@@ -237,14 +237,24 @@ export function openTerminalTab(
   state.activeTab = tab.id
 }
 
+const pendingServiceTabs = new Set<string>()
+
 export async function openServiceTab(vmId: string, svc: Service): Promise<void> {
   const existing = state.tabs.find((t) => t.tabType === 'browser' && t.vmId === vmId && t.svcId === svc.id)
   if (existing) {
     state.activeTab = existing.id
     return
   }
+  const key = `${vmId}|${svc.id}`
+  if (pendingServiceTabs.has(key)) return
+  pendingServiceTabs.add(key)
   try {
     const r = await window.api.openService(vmId, svc.id)
+    const dup = state.tabs.find((t) => t.tabType === 'browser' && t.vmId === vmId && t.svcId === svc.id)
+    if (dup) {
+      state.activeTab = dup.id
+      return
+    }
     const vm = vmById(vmId)
     const tab: Tab = {
       id: `t${Date.now()}${Math.random().toString(16).slice(2, 6)}`,
@@ -260,6 +270,8 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void> 
     state.activeTab = tab.id
   } catch (e) {
     toast('打开失败: ' + errMsg(e), 'error')
+  } finally {
+    pendingServiceTabs.delete(key)
   }
 }
 

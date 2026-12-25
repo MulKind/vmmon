@@ -1469,14 +1469,13 @@ export class CloudBillingManager extends EventEmitter {
       }
     }
 
-    const nextVer = (this.versions.get(id) || 0) + 1
-    this.versions.set(id, nextVer)
-    this.inflight.delete(id)
-    store.upsertCloudBillingAccount(candidate)
-    this.scheduleAccountTimer(candidate)
-    notificationHub.clearCooldown(`billing:${id}:`)
-
     if (candidate.mode === 'unconfigured') {
+      const nextVer = (this.versions.get(id) || 0) + 1
+      this.versions.set(id, nextVer)
+      this.inflight.delete(id)
+      store.upsertCloudBillingAccount(candidate)
+      this.scheduleAccountTimer(candidate)
+      notificationHub.clearCooldown(`billing:${id}:`)
       store.deleteCloudBillingSummary(id)
       this.alertsByAccount.delete(id)
       this.emit('alerts', this.getAlerts())
@@ -1484,8 +1483,57 @@ export class CloudBillingManager extends EventEmitter {
       return { account: store.getCloudBillingAccount(id)!, summary: null }
     }
 
-    const summary = await this.refreshAccount(id)
+    // H-06: Verify and fetch summary using the in-memory candidate BEFORE persisting to disk,
+    // so a failed first sync never leaves an orphan persisted account or stale timer behind.
+    const snapVer = (this.versions.get(id) || 0) + 1
+    this.versions.set(id, snapVer)
+    const summary = await this.fetchSummaryForAccount(candidate)
+    if ((this.versions.get(id) || 0) !== snapVer) {
+      throw new Error('保存期间该账户配置已被更新，请重试')
+    }
+    if (summary.currency && summary.currency !== candidate.currency) {
+      candidate.currency = summary.currency
+    }
+
+    this.inflight.delete(id)
+    store.upsertCloudBillingAccount(candidate)
+    store.setCloudBillingSummary(id, summary)
+    this.scheduleAccountTimer(candidate)
+    notificationHub.clearCooldown(`billing:${id}:`)
+    this.updateAccountAlerts(candidate, summary, true)
+    this.emit('updated', id, summary)
     return { account: store.getCloudBillingAccount(id)!, summary }
+  }
+
+  /**
+   * H-07: Import accounts through the manager lifecycle so versions, inflight promises,
+   * timers, stale summaries, and alerts stay consistent with persisted storage.
+   */
+  importAccounts(accounts: CloudBillingAccount[]): void {
+    for (const raw of accounts) {
+      const id = raw.id || randomUUID()
+      const existing = store.getCloudBillingAccount(id)
+      const merged = mergeCloudBillingSecrets({ ...raw, id }, existing)
+      let candidate = merged
+      if (candidate.provider === 'custom') {
+        try {
+          candidate = normalizeCustomProvider(candidate)
+        } catch {
+          /* Keep sanitized imported account even if optional custom fields need editing */
+        }
+      }
+      if (!Array.isArray(candidate.creditGrants)) candidate.creditGrants = []
+      const nextVer = (this.versions.get(id) || 0) + 1
+      this.versions.set(id, nextVer)
+      this.inflight.delete(id)
+      store.upsertCloudBillingAccount(candidate)
+      store.deleteCloudBillingSummary(id)
+      this.alertsByAccount.delete(id)
+      notificationHub.clearCooldown(`billing:${id}:`)
+      this.scheduleAccountTimer(candidate)
+      this.emit('updated', id, null)
+    }
+    this.emit('alerts', this.getAlerts())
   }
 
   deleteAccount(id: string): void {
@@ -1517,26 +1565,29 @@ export class CloudBillingManager extends EventEmitter {
     return store.cloudBillingSummaries
   }
 
+  private async fetchSummaryForAccount(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+    if (acc.mode === 'demo') {
+      return buildDemoCloudSummary(acc)
+    }
+    if (acc.mode === 'api') {
+      if (acc.provider === 'gcp') return fetchGcpAccountSummary(acc)
+      if (acc.provider === 'aws') return fetchAwsAccountSummary(acc)
+      if (acc.provider === 'azure') return fetchAzureAccountSummary(acc)
+      if (acc.provider === 'aliyun') return fetchAliyunAccountSummary(acc)
+      if (acc.provider === 'tencent') return fetchTencentAccountSummary(acc)
+      if (acc.provider === 'huawei') return fetchHuaweiAccountSummary(acc)
+      if (acc.provider === 'custom') return fetchCustomBilling(acc)
+      throw new Error(`不支持的云厂商: ${acc.provider}`)
+    }
+    throw new Error('该云账户尚未配置数据源')
+  }
+
   private async doRefreshAccount(id: string): Promise<CloudBillingSummary> {
     const snapVer = this.versions.get(id) || 0
     const acc = store.getCloudBillingAccount(id)
     if (!acc) throw new Error('云账单账户不存在')
 
-    let summary: CloudBillingSummary
-    if (acc.mode === 'demo') {
-      summary = buildDemoCloudSummary(acc)
-    } else if (acc.mode === 'api') {
-      if (acc.provider === 'gcp') summary = await fetchGcpAccountSummary(acc)
-      else if (acc.provider === 'aws') summary = await fetchAwsAccountSummary(acc)
-      else if (acc.provider === 'azure') summary = await fetchAzureAccountSummary(acc)
-      else if (acc.provider === 'aliyun') summary = await fetchAliyunAccountSummary(acc)
-      else if (acc.provider === 'tencent') summary = await fetchTencentAccountSummary(acc)
-      else if (acc.provider === 'huawei') summary = await fetchHuaweiAccountSummary(acc)
-      else if (acc.provider === 'custom') summary = await fetchCustomBilling(acc)
-      else throw new Error(`不支持的云厂商: ${acc.provider}`)
-    } else {
-      throw new Error('该云账户尚未配置数据源')
-    }
+    const summary = await this.fetchSummaryForAccount(acc)
 
     if ((this.versions.get(id) || 0) !== snapVer) {
       return store.cloudBillingSummaries[id] || summary

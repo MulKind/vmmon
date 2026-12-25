@@ -683,9 +683,7 @@ function registerIpc(): void {
     for (const vm of bundle.vms) {
       manager.saveVm(vm)
     }
-    for (const acc of bundle.cloudBillingAccounts) {
-      store.upsertCloudBillingAccount(acc)
-    }
+    cloudBillingManager.importAccounts(bundle.cloudBillingAccounts)
     updateTrayMenu()
     return {
       ok: true,

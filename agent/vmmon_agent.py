@@ -44,7 +44,7 @@ except ImportError:  # Windows compatibility for tests
     pwd = None  # type: ignore
 
 
-AGENT_VERSION = "0.3.4"
+AGENT_VERSION = "0.3.5"
 DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
@@ -289,6 +289,36 @@ def parse_cgroup_v2_cpu_max(text: Optional[str]) -> Optional[float]:
     return quota / period
 
 
+def parse_cgroup_v2_cpu_usage_usec(text: Optional[str]) -> Optional[int]:
+    """
+    Parse usage_usec from /sys/fs/cgroup/cpu.stat.
+    """
+    if not text:
+        return None
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == "usage_usec":
+            try:
+                val = int(parts[1])
+                return val if val >= 0 else None
+            except ValueError:
+                return None
+    return None
+
+
+def compute_cgroup_cpu_percent(
+    prev_usec: int, curr_usec: int, dt: float, quota_cores: float
+) -> float:
+    """
+    Compute container CPU utilization percentage relative to cgroup v2 quota cores.
+    """
+    if dt <= 0 or quota_cores <= 0:
+        return 0.0
+    delta_usec = max(0, curr_usec - prev_usec)
+    pct = (delta_usec / (dt * 1_000_000.0 * quota_cores)) * 100.0
+    return round(max(0.0, min(100.0, pct)), 1)
+
+
 def parse_cgroup_v2_memory_limit(text: Optional[str]) -> Optional[int]:
     """
     Parse /sys/fs/cgroup/memory.max (integer bytes, or None when unlimited/'max').
@@ -305,6 +335,22 @@ def parse_cgroup_v2_memory_limit(text: Optional[str]) -> Optional[int]:
     return val if val > 0 else None
 
 
+def parse_cgroup_v2_memory_current(text: Optional[str]) -> Optional[int]:
+    """
+    Parse /sys/fs/cgroup/memory.current (non-negative integer bytes; 0 is valid).
+    """
+    if not text:
+        return None
+    s = text.strip()
+    if not s:
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
 def apply_cgroup_v2_memory(
     mem: Dict[str, Any],
     limit_text: Optional[str],
@@ -314,7 +360,8 @@ def apply_cgroup_v2_memory(
     """
     When running inside a memory-limited cgroup v2 container (e.g. LXC / Docker),
     override host /proc/meminfo totals with container cgroup v2 limits and usage.
-    Falls back untouched when unlimited or unavailable.
+    Falls back untouched when limit or current usage is unavailable/unlimited
+    (never mixes host used memory with container limit).
     """
     limit_bytes = parse_cgroup_v2_memory_limit(limit_text)
     if limit_bytes is None:
@@ -323,36 +370,34 @@ def apply_cgroup_v2_memory(
     if host_total > 0 and limit_bytes >= host_total:
         return mem
 
+    cur_bytes = parse_cgroup_v2_memory_current(current_text)
+    if cur_bytes is None:
+        return mem
+
     out = dict(mem)
     out["total"] = limit_bytes
-    cur_bytes = parse_cgroup_v2_memory_limit(current_text)
-    if cur_bytes is not None:
-        inactive_file = 0
-        file_cache = 0
-        if stat_text:
-            for line in stat_text.splitlines():
-                parts = line.strip().split()
-                if len(parts) == 2:
-                    try:
-                        v = int(parts[1])
-                    except ValueError:
-                        continue
-                    if parts[0] == "inactive_file":
-                        inactive_file = v
-                    elif parts[0] == "file":
-                        file_cache = v
-        # Match Docker/systemd-cgtop working-set semantics: subtract reclaimable inactive file cache
-        used = max(0, min(limit_bytes, cur_bytes - inactive_file))
-        available = max(0, limit_bytes - used)
-        out["used"] = used
-        out["available"] = available
-        out["cached"] = file_cache if file_cache > 0 else out.get("cached", 0)
-        out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
-    else:
-        used = min(limit_bytes, int(out.get("used", 0) or 0))
-        out["used"] = used
-        out["available"] = max(0, limit_bytes - used)
-        out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
+    inactive_file = 0
+    file_cache: Optional[int] = None
+    if stat_text:
+        for line in stat_text.splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2:
+                try:
+                    v = int(parts[1])
+                except ValueError:
+                    continue
+                if parts[0] == "inactive_file":
+                    inactive_file = max(0, v)
+                elif parts[0] == "file":
+                    file_cache = max(0, v)
+    # Match Docker/systemd-cgtop working-set semantics: subtract reclaimable inactive file cache
+    used = max(0, min(limit_bytes, cur_bytes - inactive_file))
+    available = max(0, limit_bytes - used)
+    out["used"] = used
+    out["available"] = available
+    if file_cache is not None:
+        out["cached"] = file_cache
+    out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
     return out
 
 
@@ -2063,6 +2108,7 @@ class AgentState:
         # Previous sampler snapshots for delta calculations
         self._prev_sample_mono: Optional[float] = None
         self._prev_cpu_stat: Optional[Dict[str, Any]] = None
+        self._prev_cg_cpu_usec: Optional[int] = None
         self._prev_diskstats: Dict[str, Dict[str, int]] = {}
         self._prev_netdev: Dict[str, Dict[str, int]] = {}
         self._prev_proc_ticks: Dict[int, int] = {}
@@ -2326,7 +2372,7 @@ class AgentState:
         uptime = self._read_uptime()
         load = self._read_loadavg()
 
-        # CPU
+        # CPU (use cgroup v2 cpu.stat delta against cpu.max quota when container-limited)
         stat_text = read_text_file("/proc/stat") or ""
         curr_cpu_stat = parse_proc_stat(stat_text)
         if self._prev_cpu_stat is not None and dt > 0:
@@ -2339,6 +2385,25 @@ class AgentState:
                 "iowait": 0.0,
                 "steal": 0.0,
             }
+
+        host_cpu_count = os.cpu_count() or 1
+        cg_cpu_quota = parse_cgroup_v2_cpu_max(read_text_file("/sys/fs/cgroup/cpu.max"))
+        curr_cg_usec = (
+            parse_cgroup_v2_cpu_usage_usec(read_text_file("/sys/fs/cgroup/cpu.stat"))
+            if (cg_cpu_quota is not None and cg_cpu_quota < host_cpu_count)
+            else None
+        )
+        if cg_cpu_quota is not None and cg_cpu_quota < host_cpu_count and curr_cg_usec is not None:
+            if self._prev_cg_cpu_usec is not None and dt > 0:
+                cpu_metrics["percent"] = compute_cgroup_cpu_percent(
+                    self._prev_cg_cpu_usec, curr_cg_usec, dt, cg_cpu_quota
+                )
+            else:
+                cpu_metrics["percent"] = 0.0
+            cpu_metrics["per_core"] = []
+            self._prev_cg_cpu_usec = curr_cg_usec
+        else:
+            self._prev_cg_cpu_usec = None
 
         # Memory (prefer cgroup v2 container quota when lower than host RAM)
         meminfo_text = read_text_file("/proc/meminfo") or ""
@@ -3741,25 +3806,34 @@ SERVICE_ACTION_RE = re.compile(r"^/api/v1/services/([^/]+)/action$")
 
 class AgentRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60.0
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Quiet normal polling requests; log only errors
         pass
 
-    def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
-        # Strip private helper keys starting with '_' from service dicts
+    def _send_json(
+        self, status_code: int, payload: Dict[str, Any], force_close: bool = False
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn_hdr = (self.headers.get("Connection") or "").lower()
+        want_close = force_close or conn_hdr == "close" or self.request_version < "HTTP/1.1"
+        self.close_connection = want_close
         try:
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
+            if want_close:
+                self.send_header("Connection", "close")
+            else:
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Keep-Alive", "timeout=60")
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, OSError):
-            # Client closed the SSH tunnel socket early; ignore quietly
-            pass
+            # Client closed the SSH tunnel socket early; close this connection cleanly
+            self.close_connection = True
 
     def _check_auth(self) -> bool:
         state: AgentState = self.server.agent_state  # type: ignore
@@ -3839,7 +3913,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
 
         if not self._check_auth():
-            self._send_json(401, {"error": "unauthorized"})
+            self._send_json(401, {"error": "unauthorized"}, force_close=True)
             return
 
         state: AgentState = self.server.agent_state  # type: ignore
@@ -3847,9 +3921,13 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         m_action = SERVICE_ACTION_RE.match(path)
         if m_action:
             service_id = urllib.parse.unquote(m_action.group(1))
-            content_len = int(self.headers.get("Content-Length") or 0)
+            try:
+                content_len = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length"}, force_close=True)
+                return
             if content_len <= 0 or content_len > 65536:
-                self._send_json(400, {"error": "invalid request body"})
+                self._send_json(400, {"error": "invalid request body"}, force_close=True)
                 return
             raw_body = self.rfile.read(content_len)
             try:
@@ -3862,7 +3940,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status_code, resp)
             return
 
-        self._send_json(404, {"error": "not found"})
+        self._send_json(404, {"error": "not found"}, force_close=True)
 
 
 class AgentHTTPServer(ThreadingHTTPServer):
