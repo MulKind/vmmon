@@ -60,6 +60,7 @@ import {
   signHuaweiSdkHmac,
   signTencentTc3
 } from '../src/main/cloudSigners.ts'
+import { SshSession } from '../src/main/ssh.ts'
 
 describe('SSH host key TOFU verification', () => {
   it('pins fingerprint on first connection and rejects mismatched key', () => {
@@ -114,13 +115,34 @@ describe('Credential DTO redaction and secret merging', () => {
     assert.equal(merged.hostFingerprint, 'SHA256:pinned123')
     assert.equal('hasPassword' in merged, false)
 
-    // Changing host automatically clears stale hostFingerprint
+    // H-02: Changing host, port, or username clears stale hostFingerprint AND blocks secret inheritance
     const hostChanged = mergeVmSecrets({ ...dto, host: '35.1.2.3' }, stored)
     assert.equal(hostChanged.hostFingerprint, undefined)
+    assert.equal(hostChanged.password, undefined)
+    assert.equal(hostChanged.passphrase, undefined)
+    assert.equal(hostChanged.agentToken, undefined)
 
-    // Explicit reset via empty string clears hostFingerprint
+    const portChanged = mergeVmSecrets({ ...dto, port: 2222, hostFingerprint: undefined }, stored)
+    assert.equal(portChanged.hostFingerprint, undefined)
+    assert.equal(portChanged.password, undefined)
+    assert.equal(portChanged.passphrase, undefined)
+    assert.equal(portChanged.agentToken, undefined)
+
+    const userChanged = mergeVmSecrets({ ...dto, username: 'otheruser' }, stored)
+    assert.equal(userChanged.hostFingerprint, undefined)
+    assert.equal(userChanged.password, undefined)
+    assert.equal(userChanged.passphrase, undefined)
+    assert.equal(userChanged.agentToken, undefined)
+
+    // Explicit new credentials on a changed endpoint are accepted
+    const hostWithNewPass = mergeVmSecrets({ ...dto, host: '35.1.2.3', password: 'new-host-password' }, stored)
+    assert.equal(hostWithNewPass.password, 'new-host-password')
+    assert.equal(hostWithNewPass.agentToken, undefined)
+
+    // Explicit reset via empty string clears hostFingerprint while keeping secrets on same endpoint
     const fpReset = mergeVmSecrets({ ...dto, hostFingerprint: '' }, stored)
     assert.equal(fpReset.hostFingerprint, undefined)
+    assert.equal(fpReset.password, 'top-secret-password')
   })
 
   it('strips serviceAccountJson from GcpBillingConfig DTO and preserves it on edit', () => {
@@ -980,5 +1002,129 @@ describe('Billing edge-case hardening (M-08..M-12)', () => {
     assert.ok(expAlert.message.includes('USD 5.00'))
     assert.ok(expAlert.message.includes('2026-12-27'))
     assert.ok(!expAlert.message.includes('105.00'))
+  })
+
+  it('triggers credit-low when custom API explicitly returns 0 credit balance (M-08) and separates multi-date expiries (L-02)', () => {
+    const nowTs = Date.parse('2026-12-25T12:00:00Z')
+    const acc: CloudBillingAccount = {
+      id: 'c-zero',
+      name: 'Zero Credit Cloud',
+      provider: 'custom',
+      mode: 'api',
+      currency: 'USD',
+      creditLowThreshold: 10,
+      autoRefreshMinutes: 60,
+      creditGrants: []
+    }
+    const zeroCredit: CloudBillingSummary = {
+      accountId: acc.id,
+      accountName: acc.name,
+      provider: 'custom',
+      fetchedAt: nowTs,
+      mode: 'bigquery',
+      currency: 'USD',
+      invoiceMonth: '202612',
+      account: null,
+      accounts: [],
+      cashBalance: null,
+      hasCreditBalanceData: true,
+      monthGrossCost: 2,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 2,
+      prevMonthGrossCost: 0,
+      prevMonthNetCost: 0,
+      totalCreditGranted: 0,
+      totalCreditUsed: 0,
+      totalCreditRemaining: 0,
+      earliestExpiry: null,
+      dailyBurnRate7d: 0.5,
+      estimatedRunwayDays: null,
+      grantsBreakdown: [],
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: []
+    }
+    const lowAlerts = evaluateBillingAlerts(acc, zeroCredit, nowTs)
+    assert.equal(lowAlerts.some((a) => a.kind === 'credit-low'), true)
+
+    // L-02: Two grants expiring on different dates within 7 days must not conflate total onto earliest day
+    const multiDate: CloudBillingSummary = {
+      ...zeroCredit,
+      totalCreditGranted: 25,
+      totalCreditRemaining: 25,
+      grantsBreakdown: [
+        { id: 'g1', name: 'Soonest', total: 5, used: 0, remaining: 5, expiresAt: '2026-12-27', expired: false },
+        { id: 'g2', name: 'LaterInWeek', total: 20, used: 0, remaining: 20, expiresAt: '2026-12-30', expired: false }
+      ]
+    }
+    const expAlert = evaluateBillingAlerts(acc, multiDate, nowTs).find((a) => a.kind === 'credit-expiring')
+    assert.ok(expAlert)
+    assert.ok(expAlert.message.includes('USD 25.00'))
+    assert.ok(expAlert.message.includes('USD 5.00'))
+    assert.ok(expAlert.message.includes('2026-12-27'))
+    assert.ok(!expAlert.message.includes('USD 25.00 赠金将在 2 天内'))
+  })
+
+  it('honours clear* secret flags on single merge without restoring secrets (H-01) and refreshes relay deadline on writes (L-01)', () => {
+    const existingAws: CloudBillingAccount = {
+      id: 'aws-1',
+      name: 'AWS Prod',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      autoRefreshMinutes: 720,
+      creditGrants: [],
+      awsAccessKeyId: 'AKIAEXAMPLE',
+      awsSecretAccessKey: 'SECRET-AWS-KEY',
+      awsSessionToken: 'SESSION-TOK'
+    }
+    const dto = redactCloudBillingAccount(existingAws)
+    const cleared = mergeCloudBillingSecrets({ ...dto, mode: 'unconfigured', clearAwsSecret: true }, existingAws)
+    assert.equal(cleared.awsSecretAccessKey, undefined)
+    assert.equal(cleared.awsSessionToken, undefined)
+    assert.equal('clearAwsSecret' in cleared, false)
+
+    // L-01: Relay script refreshes half_close_deadline on both sock.send and os.write progress
+    const deadlineUpdates = EXEC_RELAY_PYTHON_SCRIPT.match(/half_close_deadline = time\.monotonic\(\) \+ HALF_CLOSE_GRACE/g) || []
+    assert.ok(deadlineUpdates.length >= 6, `expected >= 6 deadline updates (2 half-close + 2 reads + 2 writes), got ${deadlineUpdates.length}`)
+    assert.equal(EXPECTED_AGENT_VERSION, '0.3.7')
+  })
+})
+
+describe('SSH openTunnel concurrent target switching (H-03)', () => {
+  it('serializes concurrent target switches for the same key and never leaks orphaned listeners', async () => {
+    const vm: VmConfig = {
+      id: 'vm-tunnel-race',
+      name: 'Race Test',
+      kind: 'ssh',
+      host: '127.0.0.1',
+      port: 22,
+      username: 'tester',
+      authType: 'key',
+      agentPort: 9527
+    }
+    const session = new SshSession(vm)
+    try {
+      const results = await Promise.all([
+        session.openTunnel('svc-key', '127.0.0.1', 18001),
+        session.openTunnel('svc-key', '127.0.0.1', 18002),
+        session.openTunnel('svc-key', '127.0.0.1', 18003)
+      ])
+      const activeMap = (session as unknown as { tunnels: Map<string, { server: { listening: boolean } }> }).tunnels
+      assert.equal(activeMap.size, 1)
+      const winner = activeMap.get('svc-key')
+      assert.ok(winner)
+      const listeningCount = results.filter((t) => t.server.listening).length
+      assert.equal(listeningCount, 1, 'exactly one net.Server must remain listening after concurrent target switches')
+      assert.equal(winner.server.listening, true)
+    } finally {
+      session.end()
+    }
+    const afterEnd = (session as unknown as { tunnels: Map<string, unknown> }).tunnels
+    assert.equal(afterEnd.size, 0)
   })
 })

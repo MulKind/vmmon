@@ -44,7 +44,7 @@ except ImportError:  # Windows compatibility for tests
     pwd = None  # type: ignore
 
 
-AGENT_VERSION = "0.3.6"
+AGENT_VERSION = "0.3.7"
 DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
@@ -378,6 +378,105 @@ def resolve_cgroup_v2_container_dir(
     return candidate if os.path.isdir(candidate) else cgroup_root
 
 
+def iter_cgroup_v2_ancestors(
+    cg_dir: str, cgroup_root: str = "/sys/fs/cgroup"
+) -> List[str]:
+    """
+    M-07: Walk from cg_dir up to cgroup_root (inclusive, closest directory first)
+    so ancestor cgroup limits stricter than the current directory are always respected.
+    """
+    norm_root = os.path.normpath(cgroup_root)
+    norm_dir = os.path.normpath(cg_dir or norm_root)
+    dirs: List[str] = []
+    seen = set()
+    cur = norm_dir
+    while cur and cur not in seen:
+        seen.add(cur)
+        dirs.append(cur)
+        if cur == norm_root:
+            break
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        try:
+            if os.path.commonpath([norm_root, parent]) != norm_root:
+                break
+        except ValueError:
+            break
+        cur = parent
+    if norm_root not in seen and os.path.isdir(norm_root):
+        dirs.append(norm_root)
+    return dirs
+
+
+def read_effective_cgroup_v2_cpu_max(
+    cg_dir: str, cgroup_root: str = "/sys/fs/cgroup"
+) -> Optional[float]:
+    """M-07: Return the strictest (minimum) positive cpu.max quota along the cgroup v2 hierarchy."""
+    best: Optional[float] = None
+    for d in iter_cgroup_v2_ancestors(cg_dir, cgroup_root):
+        val = parse_cgroup_v2_cpu_max(read_text_file(os.path.join(d, "cpu.max")))
+        if val is not None and (best is None or val < best):
+            best = val
+    return best
+
+
+def read_effective_cgroup_v2_memory_limit(
+    cg_dir: str, cgroup_root: str = "/sys/fs/cgroup"
+) -> Optional[int]:
+    """M-07: Return the strictest (minimum) positive memory.max along the cgroup v2 hierarchy."""
+    best: Optional[int] = None
+    for d in iter_cgroup_v2_ancestors(cg_dir, cgroup_root):
+        val = parse_cgroup_v2_memory_limit(read_text_file(os.path.join(d, "memory.max")))
+        if val is not None and (best is None or val < best):
+            best = val
+    return best
+
+
+def read_effective_cgroup_v2_swap_limit_text(
+    cg_dir: str, cgroup_root: str = "/sys/fs/cgroup"
+) -> Optional[str]:
+    """
+    M-07: Return the strictest finite memory.swap.max (including 0) along the hierarchy,
+    or 'max' if only unlimited swap settings are observed, or None if unavailable.
+    """
+    best: Optional[int] = None
+    saw_max = False
+    for d in iter_cgroup_v2_ancestors(cg_dir, cgroup_root):
+        raw = read_text_file(os.path.join(d, "memory.swap.max"))
+        if not raw:
+            continue
+        s = raw.strip()
+        if s == "max":
+            saw_max = True
+            continue
+        val = parse_cgroup_v2_memory_current(s)
+        if val is not None and (best is None or val < best):
+            best = val
+    if best is not None:
+        return str(best)
+    if saw_max:
+        return "max"
+    return None
+
+
+def resolve_effective_cpu_limit(
+    host_cpu_count: int, sched_cpus: int, cg_cpu_max: Optional[float]
+) -> Tuple[float, bool]:
+    """
+    M-06: Determine (effective_cpu_cores, use_cgroup_cpu_stat).
+    Use cgroup v2 cpu.stat whenever a container is CPU-constrained by either cpu.max
+    (even when cpu.max == sched_cpus) or cpuset/affinity (sched_cpus < host_cpu_count).
+    """
+    host_n = max(1, int(host_cpu_count or 1))
+    sched_n = max(1, min(host_n, int(sched_cpus or host_n)))
+    if cg_cpu_max is not None and cg_cpu_max > 0:
+        return min(float(sched_n), cg_cpu_max), True
+    if sched_n < host_n:
+        return float(sched_n), True
+    return float(sched_n), False
+
+
 def get_sched_cpu_count(host_cpu_count: int) -> int:
     """M-15: Respect Linux cpuset / scheduler affinity when smaller than os.cpu_count()."""
     if hasattr(os, "sched_getaffinity"):
@@ -399,58 +498,79 @@ def apply_cgroup_v2_memory(
     swap_current_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    When running inside a memory-limited cgroup v2 container (e.g. LXC / Docker),
+    When running inside a memory- or swap-limited cgroup v2 container (e.g. LXC / Docker),
     override host /proc/meminfo totals with container cgroup v2 limits, cache, and swap.
-    Falls back untouched when limit or current usage is unavailable/unlimited
-    (never mixes host used memory, cache, buffers, or swap with container limits).
+    Falls back cleanly when limits are unavailable, while handling independent swap limits
+    and memory.swap.max=max with non-zero memory.swap.current (M-07).
     """
-    limit_bytes = parse_cgroup_v2_memory_limit(limit_text)
-    if limit_bytes is None:
-        return mem
     host_total = int(mem.get("total", 0) or 0)
-    if host_total > 0 and limit_bytes >= host_total:
-        return mem
-
+    limit_bytes = parse_cgroup_v2_memory_limit(limit_text)
     cur_bytes = parse_cgroup_v2_memory_current(current_text)
-    if cur_bytes is None:
-        return mem
+    mem_limited = (
+        limit_bytes is not None
+        and (host_total <= 0 or limit_bytes < host_total)
+        and cur_bytes is not None
+    )
 
     out = dict(mem)
-    out["total"] = limit_bytes
-    inactive_file = 0
-    file_cache: Optional[int] = None
-    if stat_text:
-        for line in stat_text.splitlines():
-            parts = line.strip().split()
-            if len(parts) == 2:
-                try:
-                    v = int(parts[1])
-                except ValueError:
-                    continue
-                if parts[0] == "inactive_file":
-                    inactive_file = max(0, v)
-                elif parts[0] == "file":
-                    file_cache = max(0, v)
-    # Match Docker/systemd-cgtop working-set semantics: subtract reclaimable inactive file cache
-    used = max(0, min(limit_bytes, cur_bytes - inactive_file))
-    available = max(0, limit_bytes - used)
-    out["used"] = used
-    out["available"] = available
-    # M-13: Never leak host cache, buffers, or swap into container memory stats
-    out["cached"] = file_cache if file_cache is not None else 0
-    out["buffers"] = 0
+    modified = False
 
-    swap_max = parse_cgroup_v2_memory_current(swap_max_text) if swap_max_text and swap_max_text.strip() != "max" else None
+    if mem_limited and limit_bytes is not None and cur_bytes is not None:
+        modified = True
+        out["total"] = limit_bytes
+        inactive_file = 0
+        file_cache: Optional[int] = None
+        if stat_text:
+            for line in stat_text.splitlines():
+                parts = line.strip().split()
+                if len(parts) == 2:
+                    try:
+                        v = int(parts[1])
+                    except ValueError:
+                        continue
+                    if parts[0] == "inactive_file":
+                        inactive_file = max(0, v)
+                    elif parts[0] == "file":
+                        file_cache = max(0, v)
+        # Match Docker/systemd-cgtop working-set semantics: subtract reclaimable inactive file cache
+        used = max(0, min(limit_bytes, cur_bytes - inactive_file))
+        available = max(0, limit_bytes - used)
+        out["used"] = used
+        out["available"] = available
+        # M-13: Never leak host cache or buffers into container memory stats
+        out["cached"] = file_cache if file_cache is not None else 0
+        out["buffers"] = 0
+        out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
+
+    # M-07: Evaluate cgroup v2 swap independently so swap limits work even when memory.max is unlimited,
+    # and memory.swap.max=max preserves non-zero memory.swap.current without leaking host swap_used.
+    swap_max_raw = swap_max_text.strip() if swap_max_text else ""
     swap_cur = parse_cgroup_v2_memory_current(swap_current_text)
-    if swap_max is not None and swap_max > 0:
-        out["swap_total"] = swap_max
-        out["swap_used"] = min(swap_max, swap_cur or 0)
-    else:
+    host_swap_total = int(mem.get("swap_total", 0) or 0)
+
+    if swap_max_raw and swap_max_raw != "max":
+        swap_max = parse_cgroup_v2_memory_current(swap_max_raw)
+        if swap_max is not None:
+            if mem_limited or swap_max == 0 or host_swap_total == 0 or swap_max < host_swap_total:
+                out["swap_total"] = swap_max
+                out["swap_used"] = min(swap_max, swap_cur or 0)
+                modified = True
+        elif mem_limited:
+            out["swap_total"] = 0
+            out["swap_used"] = 0
+    elif swap_max_raw == "max":
+        if swap_cur is not None and swap_cur > 0:
+            out["swap_used"] = swap_cur
+            out["swap_total"] = max(host_swap_total, swap_cur)
+            modified = True
+        elif mem_limited:
+            out["swap_total"] = 0
+            out["swap_used"] = 0
+    elif mem_limited:
         out["swap_total"] = 0
         out["swap_used"] = 0
 
-    out["percent"] = round((used / limit_bytes) * 100.0, 1) if limit_bytes > 0 else 0.0
-    return out
+    return out if modified else mem
 
 
 def is_ignored_net_interface(name: str) -> bool:
@@ -2161,7 +2281,10 @@ class AgentState:
         self._prev_sample_mono: Optional[float] = None
         self._prev_cpu_stat: Optional[Dict[str, Any]] = None
         self._prev_cg_cpu_usec: Optional[int] = None
-        self._cgroup_dir: str = resolve_cgroup_v2_container_dir(read_text_file("/proc/self/cgroup"))
+        self._cgroup_root: str = "/sys/fs/cgroup"
+        self._cgroup_dir: str = resolve_cgroup_v2_container_dir(
+            read_text_file("/proc/self/cgroup"), self._cgroup_root
+        )
         self._prev_diskstats: Dict[str, Dict[str, int]] = {}
         self._prev_netdev: Dict[str, Dict[str, int]] = {}
         self._prev_proc_ticks: Dict[int, int] = {}
@@ -2247,25 +2370,25 @@ class AgentState:
         for t in threads:
             t.start()
 
-    def _read_effective_cpu_quota(self) -> Tuple[int, Optional[float]]:
-        """Return (sched_cpus, cgroup_quota_cores_if_lower) consistently for info & metrics."""
+    def _read_effective_cpu_quota(self) -> Tuple[float, bool]:
+        """M-06 & M-07: Return (effective_cores, use_cgroup_cpu_stat) consistently for info & metrics."""
         host_cpu_count = os.cpu_count() or 1
         sched_cpus = get_sched_cpu_count(host_cpu_count)
-        cg_cpu = parse_cgroup_v2_cpu_max(read_text_file(os.path.join(self._cgroup_dir, "cpu.max")))
-        if cg_cpu is not None and cg_cpu < sched_cpus:
-            return sched_cpus, cg_cpu
-        return sched_cpus, None
+        cg_cpu = read_effective_cgroup_v2_cpu_max(self._cgroup_dir, self._cgroup_root)
+        return resolve_effective_cpu_limit(host_cpu_count, sched_cpus, cg_cpu)
 
     def _read_memory_metrics(self) -> Dict[str, Any]:
-        """L-05: Unified memory reader shared by sample_info_once and sample_metrics_once."""
+        """L-05 & M-07: Unified memory reader traversing ancestor cgroup v2 limits."""
         meminfo_text = read_text_file("/proc/meminfo") or ""
         cg = self._cgroup_dir
+        mem_limit = read_effective_cgroup_v2_memory_limit(cg, self._cgroup_root)
+        swap_max_text = read_effective_cgroup_v2_swap_limit_text(cg, self._cgroup_root)
         return apply_cgroup_v2_memory(
             parse_proc_meminfo(meminfo_text),
-            read_text_file(os.path.join(cg, "memory.max")),
+            str(mem_limit) if mem_limit is not None else None,
             read_text_file(os.path.join(cg, "memory.current")),
             read_text_file(os.path.join(cg, "memory.stat")),
-            read_text_file(os.path.join(cg, "memory.swap.max")),
+            swap_max_text,
             read_text_file(os.path.join(cg, "memory.swap.current")),
         )
 
@@ -2278,12 +2401,9 @@ class AgentState:
         kernel = platform.release()
         arch = platform.machine() or "unknown"
         cpu_model = self._read_cpu_model()
-        sched_cpus, cg_cpu = self._read_effective_cpu_quota()
-        if cg_cpu is not None:
-            rounded = round(cg_cpu, 2)
-            cpu_count: Any = int(rounded) if rounded == int(rounded) else rounded
-        else:
-            cpu_count = sched_cpus
+        effective_cores, _use_cg = self._read_effective_cpu_quota()
+        rounded = round(effective_cores, 2)
+        cpu_count: Any = int(rounded) if rounded == int(rounded) else rounded
 
         mem_parsed = self._read_memory_metrics()
         mem_total = mem_parsed.get("total", 0)
@@ -2454,16 +2574,16 @@ class AgentState:
                 "steal": 0.0,
             }
 
-        _sched_cpus, cg_cpu_quota = self._read_effective_cpu_quota()
+        effective_cores, use_cg_cpu = self._read_effective_cpu_quota()
         curr_cg_usec = (
             parse_cgroup_v2_cpu_usage_usec(read_text_file(os.path.join(self._cgroup_dir, "cpu.stat")))
-            if cg_cpu_quota is not None
+            if use_cg_cpu
             else None
         )
-        if cg_cpu_quota is not None and curr_cg_usec is not None:
+        if use_cg_cpu and curr_cg_usec is not None:
             if self._prev_cg_cpu_usec is not None and dt > 0:
                 cpu_metrics["percent"] = compute_cgroup_cpu_percent(
-                    self._prev_cg_cpu_usec, curr_cg_usec, dt, cg_cpu_quota
+                    self._prev_cg_cpu_usec, curr_cg_usec, dt, effective_cores
                 )
             else:
                 cpu_metrics["percent"] = 0.0
@@ -3991,10 +4111,16 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid request body"}, force_close=True)
                 return
             raw_body = self.rfile.read(content_len)
+            if len(raw_body) != content_len:
+                self._send_json(400, {"error": "incomplete request body"}, force_close=True)
+                return
             try:
                 body_obj = json.loads(raw_body.decode("utf-8"))
             except Exception:
                 self._send_json(400, {"error": "invalid JSON body"})
+                return
+            if not isinstance(body_obj, dict):
+                self._send_json(400, {"error": "JSON body must be an object"})
                 return
             action = str(body_obj.get("action") or "").strip().lower()
             status_code, resp = state.perform_service_action(service_id, action)

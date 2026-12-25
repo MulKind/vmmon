@@ -11,7 +11,7 @@ import {
   shouldFallbackToExecRelay,
   validateExecRelayTarget,
   verifyOrPinHostKey
-} from './coreLogic'
+} from './coreLogic.ts'
 
 export { computeHostFingerprint, shouldFallbackToExecRelay, validateExecRelayTarget, verifyOrPinHostKey }
 
@@ -152,6 +152,7 @@ export interface Tunnel {
 
 /** One SSH connection to a VM, with exec/sftp/port-forward helpers. Emits 'close' and 'forward-mode'. */
 export class SshSession extends EventEmitter {
+  vm: VmConfig
   client = new Client()
   connected = false
   forwardMode: 'unknown' | 'direct-tcpip' | 'exec-relay'
@@ -162,8 +163,9 @@ export class SshSession extends EventEmitter {
   private activeServiceRelays = 0
   private relayWaiters: Array<{ priority: 'agent' | 'service'; grant: () => void; cancel: (reason: string) => void }> = []
 
-  constructor(public vm: VmConfig) {
+  constructor(vm: VmConfig) {
     super()
+    this.vm = vm
     this.forwardMode =
       vm.forwardMode === 'direct' ? 'direct-tcpip' : vm.forwardMode === 'exec-relay' ? 'exec-relay' : 'unknown'
   }
@@ -642,137 +644,159 @@ export class SshSession extends EventEmitter {
     onClose?: (localPort: number) => void,
     priority: 'agent' | 'service' = 'service'
   ): Promise<Tunnel> {
-    if (this.closed) throw new Error('SSH 会话已关闭')
+    // H-03: Serialize concurrent openTunnel calls per key via a loop so target switches
+    // can never race to bind two net.Server instances or leak an orphaned listener.
+    while (true) {
+      if (this.closed) throw new Error('SSH 会话已关闭')
 
-    const existing = this.tunnels.get(key)
-    if (existing && existing.remotePort === remotePort && existing.remoteHost === remoteHost) {
-      if (onClose) existing.onClose = onClose
-      return existing
-    }
-
-    const pending = this.pendingTunnels.get(key)
-    if (pending) {
-      if (pending.remoteHost === remoteHost && pending.remotePort === remotePort) {
-        const t = await pending.promise
-        if (onClose) t.onClose = onClose
-        return t
+      const existing = this.tunnels.get(key)
+      if (existing && existing.remotePort === remotePort && existing.remoteHost === remoteHost) {
+        if (onClose) existing.onClose = onClose
+        return existing
       }
-      await pending.promise.catch(() => {})
-    }
 
-    if (this.tunnels.has(key)) this.closeTunnel(key)
+      const pending = this.pendingTunnels.get(key)
+      if (pending) {
+        if (pending.remoteHost === remoteHost && pending.remotePort === remotePort) {
+          const t = await pending.promise
+          if (!this.closed && this.tunnels.get(key) === t) {
+            if (onClose) t.onClose = onClose
+            return t
+          }
+          continue
+        }
+        await pending.promise.catch(() => {})
+        continue
+      }
 
-    const createPromise = (async (): Promise<Tunnel> => {
-      const sockets = new Set<net.Socket>()
-      const server = net.createServer({ allowHalfOpen: true }, (local) => {
-        sockets.add(local)
-        local.on('error', () => local.destroy())
-        local.on('close', () => sockets.delete(local))
-        local.setNoDelay(true)
-        // Pause until the remote channel is ready so early request bytes are not lost before piping
-        local.pause()
+      if (this.tunnels.has(key)) this.closeTunnel(key)
 
-        this.openStream(remoteHost, remotePort, local, priority)
-          .then(({ stream: remote, release }) => {
-            let released = false
-            let graceTimer: NodeJS.Timeout | null = null
-            const clearGrace = (): void => {
-              if (graceTimer) {
-                clearTimeout(graceTimer)
-                graceTimer = null
+      let createPromise!: Promise<Tunnel>
+      createPromise = (async (): Promise<Tunnel> => {
+        const sockets = new Set<net.Socket>()
+        const server = net.createServer({ allowHalfOpen: true }, (local) => {
+          sockets.add(local)
+          local.on('error', () => local.destroy())
+          local.on('close', () => sockets.delete(local))
+          local.setNoDelay(true)
+          // Pause until the remote channel is ready so early request bytes are not lost before piping
+          local.pause()
+
+          this.openStream(remoteHost, remotePort, local, priority)
+            .then(({ stream: remote, release }) => {
+              let released = false
+              let graceTimer: NodeJS.Timeout | null = null
+              const clearGrace = (): void => {
+                if (graceTimer) {
+                  clearTimeout(graceTimer)
+                  graceTimer = null
+                }
               }
-            }
-            const done = (): void => {
-              clearGrace()
-              if (released) return
-              released = true
-              release?.()
-            }
-            if (local.destroyed) {
-              remote.destroy()
-              done()
-              return
-            }
-
-            // Bidirectional pipe with proper TCP/SSH half-open EOF semantics (do not destroy while flushing)
-            local.pipe(remote, { end: true })
-            remote.pipe(local, { end: true })
-            local.resume()
-
-            const killBoth = (): void => {
-              local.destroy()
-              remote.destroy()
-              done()
-            }
-            const armGraceClose = (): void => {
-              if (graceTimer) return
-              graceTimer = setTimeout(() => {
-                if (!local.destroyed) local.destroy()
-                if (!remote.destroyed) remote.destroy()
-                done()
-              }, 5000)
-            }
-
-            local.on('error', killBoth)
-            remote.on('error', killBoth)
-            local.on('close', (hadError) => {
-              if (hadError) {
+              const done = (): void => {
+                clearGrace()
+                if (released) return
+                released = true
+                release?.()
+              }
+              if (local.destroyed) {
                 remote.destroy()
                 done()
                 return
               }
-              if (!remote.writableEnded) remote.end()
-              armGraceClose()
-            })
-            remote.on('close', () => {
-              if (!local.writableEnded) local.end()
-              done()
-              if (!local.destroyed) armGraceClose()
-            })
-          })
-          .catch((err) => {
-            if (!local.destroyed) {
-              console.warn(`[ssh tunnel ${this.vm.name}:${remotePort}] openStream failed:`, (err as Error).message)
-              local.destroy()
-            }
-          })
-      })
 
-      const listen = (p: number): Promise<number> =>
-        new Promise((resolve, reject) => {
-          server.once('error', reject)
-          server.listen(p, '127.0.0.1', () => {
-            server.removeListener('error', reject)
-            resolve((server.address() as net.AddressInfo).port)
-          })
+              // Bidirectional pipe with proper TCP/SSH half-open EOF semantics (do not destroy while flushing)
+              local.pipe(remote, { end: true })
+              remote.pipe(local, { end: true })
+              local.resume()
+
+              const killBoth = (): void => {
+                local.destroy()
+                remote.destroy()
+                done()
+              }
+              const armGraceClose = (): void => {
+                if (graceTimer) return
+                graceTimer = setTimeout(() => {
+                  if (!local.destroyed) local.destroy()
+                  if (!remote.destroyed) remote.destroy()
+                  done()
+                }, 5000)
+              }
+
+              local.on('error', killBoth)
+              remote.on('error', killBoth)
+              local.on('close', (hadError) => {
+                if (hadError) {
+                  remote.destroy()
+                  done()
+                  return
+                }
+                if (!remote.writableEnded) remote.end()
+                armGraceClose()
+              })
+              remote.on('close', () => {
+                if (!local.writableEnded) local.end()
+                done()
+                if (!local.destroyed) armGraceClose()
+              })
+            })
+            .catch((err) => {
+              if (!local.destroyed) {
+                console.warn(`[ssh tunnel ${this.vm.name}:${remotePort}] openStream failed:`, (err as Error).message)
+                local.destroy()
+              }
+            })
         })
 
-      let localPort: number
-      try {
-        localPort = await listen(preferredPort || 0)
-      } catch {
-        localPort = await listen(0)
-      }
-      if (this.closed) {
-        try {
-          server.close()
-        } catch {
-          /* ignore */
+        const destroyServer = (): void => {
+          for (const s of [...sockets]) {
+            try {
+              s.destroy()
+            } catch {
+              /* ignore */
+            }
+          }
+          sockets.clear()
+          try {
+            server.close()
+          } catch {
+            /* ignore */
+          }
         }
-        throw new Error('SSH 会话在隧道监听完成前已关闭')
-      }
-      server.on('error', (e) => console.warn(`[ssh tunnel ${key}]`, e.message))
-      const t: Tunnel = { key, localPort, remoteHost, remotePort, server, sockets, onClose }
-      this.tunnels.set(key, t)
-      return t
-    })()
 
-    this.pendingTunnels.set(key, { remoteHost, remotePort, promise: createPromise })
-    try {
-      return await createPromise
-    } finally {
-      if (this.pendingTunnels.get(key)?.promise === createPromise) {
-        this.pendingTunnels.delete(key)
+        const listen = (p: number): Promise<number> =>
+          new Promise((resolve, reject) => {
+            server.once('error', reject)
+            server.listen(p, '127.0.0.1', () => {
+              server.removeListener('error', reject)
+              resolve((server.address() as net.AddressInfo).port)
+            })
+          })
+
+        let localPort: number
+        try {
+          localPort = await listen(preferredPort || 0)
+        } catch {
+          localPort = await listen(0)
+        }
+        if (this.closed || this.pendingTunnels.get(key)?.promise !== createPromise) {
+          destroyServer()
+          throw new Error(this.closed ? 'SSH 会话在隧道监听完成前已关闭' : '隧道创建所有权已变更')
+        }
+        if (this.tunnels.has(key)) this.closeTunnel(key)
+        server.on('error', (e) => console.warn(`[ssh tunnel ${key}]`, e.message))
+        const t: Tunnel = { key, localPort, remoteHost, remotePort, server, sockets, onClose }
+        this.tunnels.set(key, t)
+        return t
+      })()
+
+      this.pendingTunnels.set(key, { remoteHost, remotePort, promise: createPromise })
+      try {
+        return await createPromise
+      } finally {
+        if (this.pendingTunnels.get(key)?.promise === createPromise) {
+          this.pendingTunnels.delete(key)
+        }
       }
     }
   }
@@ -800,6 +824,7 @@ export class SshSession extends EventEmitter {
 
   closeTunnels(): void {
     this.drainRelayWaiters()
+    this.pendingTunnels.clear()
     for (const k of [...this.tunnels.keys()]) this.closeTunnel(k)
   }
 

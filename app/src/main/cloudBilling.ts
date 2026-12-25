@@ -1192,6 +1192,8 @@ async function fetchCustomBilling(rawAcc: CloudBillingAccount): Promise<CloudBil
   const estimatedRunwayDays =
     fig.dailyBurn > 0.005 && availablePool > 0 ? Math.floor(availablePool / fig.dailyBurn) : null
 
+  const hasCreditBalanceData = fig.creditRemaining !== null || (acc.creditGrants?.length || 0) > 0
+
   return finalizeSummary(acc, {
     fetchedAt: Date.now(),
     mode: 'bigquery',
@@ -1205,6 +1207,7 @@ async function fetchCustomBilling(rawAcc: CloudBillingAccount): Promise<CloudBil
     },
     accounts: [],
     cashBalance: fig.cashBalance === null ? null : Number(fig.cashBalance.toFixed(2)),
+    hasCreditBalanceData,
     monthGrossCost: monthGross,
     monthPromoDeduction: monthPromo,
     monthOtherDiscounts: 0,
@@ -1366,7 +1369,10 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
 export class CloudBillingManager extends EventEmitter {
   private timers = new Map<string, NodeJS.Timeout>()
   private inflight = new Map<string, Promise<CloudBillingSummary>>()
-  private versions = new Map<string, number>()
+  /** M-01: Committed store config version (bumped only on persisted commit/delete/import/sync). */
+  private commitVersions = new Map<string, number>()
+  /** M-01: Monotonic sequence for in-flight saveAccount calls so concurrent saves never overwrite each other. */
+  private saveSeqs = new Map<string, number>()
   private alertsByAccount = new Map<string, BudgetAlertItem[]>()
 
   init(): void {
@@ -1492,39 +1498,45 @@ export class CloudBillingManager extends EventEmitter {
     }
 
     if (candidate.mode === 'unconfigured') {
-      const nextVer = (this.versions.get(id) || 0) + 1
-      this.versions.set(id, nextVer)
+      this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
+      this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)
       this.inflight.delete(id)
-      store.upsertCloudBillingAccount(candidate)
-      this.scheduleAccountTimer(candidate)
+      // H-01 & M-02: Commit pre-merged candidate and delete stale summary atomically in one disk write
+      const committed = store.commitCloudBillingAccount(candidate, null)
+      this.scheduleAccountTimer(committed)
       notificationHub.clearCooldown(`billing:${id}:`)
-      store.deleteCloudBillingSummary(id)
       this.alertsByAccount.delete(id)
       this.emit('alerts', this.getAlerts())
       this.emit('updated', id, null)
-      return { account: store.getCloudBillingAccount(id)!, summary: null }
+      return { account: committed, summary: null }
     }
 
-    // H-06: Verify and fetch summary using the in-memory candidate BEFORE persisting to disk,
-    // so a failed first sync never leaves an orphan persisted account or stale timer behind.
-    const snapVer = (this.versions.get(id) || 0) + 1
-    this.versions.set(id, snapVer)
+    // H-06 & M-01: Fetch summary with the in-memory candidate BEFORE persisting; track save sequence
+    // separately from commitVersions so any refresh started against the old store config is invalidated
+    // at commit time.
+    const mySaveSeq = (this.saveSeqs.get(id) || 0) + 1
+    this.saveSeqs.set(id, mySaveSeq)
+    const baseCommitVer = this.commitVersions.get(id) || 0
     const summary = await this.fetchSummaryForAccount(candidate)
-    if ((this.versions.get(id) || 0) !== snapVer) {
+    if (
+      this.saveSeqs.get(id) !== mySaveSeq ||
+      (this.commitVersions.get(id) || 0) !== baseCommitVer
+    ) {
       throw new Error('保存期间该账户配置已被更新，请重试')
     }
     if (summary.currency && summary.currency !== candidate.currency) {
       candidate.currency = summary.currency
     }
 
+    this.commitVersions.set(id, baseCommitVer + 1)
     this.inflight.delete(id)
-    store.upsertCloudBillingAccount(candidate)
-    store.setCloudBillingSummary(id, summary)
-    this.scheduleAccountTimer(candidate)
+    // H-01 & M-02: Single atomic disk write for pre-merged account + new summary
+    const committed = store.commitCloudBillingAccount(candidate, summary)
+    this.scheduleAccountTimer(committed)
     notificationHub.clearCooldown(`billing:${id}:`)
-    this.updateAccountAlerts(candidate, summary, true)
+    this.updateAccountAlerts(committed, summary, true)
     this.emit('updated', id, summary)
-    return { account: store.getCloudBillingAccount(id)!, summary }
+    return { account: committed, summary }
   }
 
   /**
@@ -1545,14 +1557,13 @@ export class CloudBillingManager extends EventEmitter {
         }
       }
       if (!Array.isArray(candidate.creditGrants)) candidate.creditGrants = []
-      const nextVer = (this.versions.get(id) || 0) + 1
-      this.versions.set(id, nextVer)
+      this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
+      this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)
       this.inflight.delete(id)
-      store.upsertCloudBillingAccount(candidate)
-      store.deleteCloudBillingSummary(id)
+      const committed = store.commitCloudBillingAccount(candidate, null)
       this.alertsByAccount.delete(id)
       notificationHub.clearCooldown(`billing:${id}:`)
-      this.scheduleAccountTimer(candidate)
+      this.scheduleAccountTimer(committed)
       this.emit('updated', id, null)
     }
     this.emit('alerts', this.getAlerts())
@@ -1563,7 +1574,8 @@ export class CloudBillingManager extends EventEmitter {
     if (t) clearInterval(t)
     this.timers.delete(id)
     this.inflight.delete(id)
-    this.versions.set(id, (this.versions.get(id) || 0) + 1)
+    this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
+    this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)
     this.alertsByAccount.delete(id)
     store.deleteCloudBillingAccount(id)
     notificationHub.clearCooldown(`billing:${id}:`)
@@ -1605,22 +1617,24 @@ export class CloudBillingManager extends EventEmitter {
   }
 
   private async doRefreshAccount(id: string): Promise<CloudBillingSummary> {
-    const snapVer = this.versions.get(id) || 0
+    const snapVer = this.commitVersions.get(id) || 0
     const acc = store.getCloudBillingAccount(id)
     if (!acc) throw new Error('云账单账户不存在')
 
     const summary = await this.fetchSummaryForAccount(acc)
 
-    if ((this.versions.get(id) || 0) !== snapVer) {
+    if ((this.commitVersions.get(id) || 0) !== snapVer) {
       return store.cloudBillingSummaries[id] || summary
     }
 
     const latest = store.getCloudBillingAccount(id)
+    let activeAcc = latest || acc
     if (latest && summary.currency && summary.currency !== latest.currency) {
-      store.upsertCloudBillingAccount({ ...latest, currency: summary.currency })
+      activeAcc = store.commitCloudBillingAccount({ ...latest, currency: summary.currency }, summary)
+    } else {
+      store.setCloudBillingSummary(id, summary)
     }
-    store.setCloudBillingSummary(id, summary)
-    this.updateAccountAlerts(latest || acc, summary, true)
+    this.updateAccountAlerts(activeAcc, summary, true)
     this.emit('updated', id, summary)
     return summary
   }
@@ -1655,13 +1669,14 @@ export class CloudBillingManager extends EventEmitter {
       creditGrants: payload.grants,
       consoleSyncedAt: now
     }
-    this.versions.set(updated.id, (this.versions.get(updated.id) || 0) + 1)
+    this.saveSeqs.set(updated.id, (this.saveSeqs.get(updated.id) || 0) + 1)
+    this.commitVersions.set(updated.id, (this.commitVersions.get(updated.id) || 0) + 1)
     this.inflight.delete(updated.id)
-    store.upsertCloudBillingAccount(updated)
 
     if (updated.mode === 'api' && updated.gcpServiceAccountJson) {
-      const summary = await this.refreshAccount(updated.id)
-      return { account: store.getCloudBillingAccount(updated.id)!, summary }
+      const committed = store.commitCloudBillingAccount(updated, undefined)
+      const summary = await this.refreshAccount(committed.id)
+      return { account: store.getCloudBillingAccount(committed.id)!, summary }
     }
 
     const todayIso = isoDate(new Date())
@@ -1709,10 +1724,10 @@ export class CloudBillingManager extends EventEmitter {
       topSkus: [],
       warnings: ['赠金余额已从 GCP 控制台页面同步。配置 BigQuery 导出后可进一步查看每日账单与 SKU 明细。']
     })
-    store.setCloudBillingSummary(updated.id, summary)
-    this.updateAccountAlerts(updated, summary, true)
-    this.emit('updated', updated.id, summary)
-    return { account: store.getCloudBillingAccount(updated.id)!, summary }
+    const committed = store.commitCloudBillingAccount(updated, summary)
+    this.updateAccountAlerts(committed, summary, true)
+    this.emit('updated', committed.id, summary)
+    return { account: committed, summary }
   }
 }
 

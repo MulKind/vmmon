@@ -317,6 +317,8 @@ export const EXEC_RELAY_PYTHON_SCRIPT = [
   '                        n = sock.send(to_sock)',
   '                        if n > 0:',
   '                            del to_sock[:n]',
+  '                            if half_close_deadline is not None:',
+  '                                half_close_deadline = time.monotonic() + HALF_CLOSE_GRACE',
   '                    except BlockingIOError:',
   '                        pass',
   '                    except OSError:',
@@ -328,6 +330,8 @@ export const EXEC_RELAY_PYTHON_SCRIPT = [
   '                    n = os.write(out_fd, to_out)',
   '                    if n > 0:',
   '                        del to_out[:n]',
+  '                        if half_close_deadline is not None:',
+  '                            half_close_deadline = time.monotonic() + HALF_CLOSE_GRACE',
   '                except BlockingIOError:',
   '                    pass',
   '                except OSError as exc:',
@@ -376,16 +380,23 @@ export function redactBilling(cfg: GcpBillingConfig): GcpBillingConfig {
 export function mergeVmSecrets(incoming: VmConfig, existing?: VmConfig): VmConfig {
   const merged: VmConfig = sanitizeVmHost({ ...incoming })
   if (existing) {
-    if (!merged.password && !merged.clearPassword) merged.password = existing.password
-    if (!merged.passphrase && !merged.clearPassphrase) merged.passphrase = existing.passphrase
-    if (!merged.agentToken && !merged.clearAgentToken) merged.agentToken = existing.agentToken
+    const endpointChanged =
+      existing.host !== merged.host ||
+      (existing.port || 22) !== (merged.port || 22) ||
+      (existing.username || '') !== (merged.username || '')
 
-    const endpointChanged = existing.host !== merged.host || (existing.port || 22) !== (merged.port || 22)
+    // H-02: Never auto-inherit SSH secrets or Agent tokens across host/port/username changes
+    if (!endpointChanged) {
+      if (!merged.password && !merged.clearPassword) merged.password = existing.password
+      if (!merged.passphrase && !merged.clearPassphrase) merged.passphrase = existing.passphrase
+      if (!merged.agentToken && !merged.clearAgentToken) merged.agentToken = existing.agentToken
+    }
+
     if (merged.hostFingerprint === '') {
       merged.hostFingerprint = undefined
     } else if (endpointChanged && merged.hostFingerprint === existing.hostFingerprint) {
       merged.hostFingerprint = undefined
-    } else if (merged.hostFingerprint === undefined) {
+    } else if (!endpointChanged && merged.hostFingerprint === undefined) {
       merged.hostFingerprint = existing.hostFingerprint
     }
   } else if (merged.hostFingerprint === '') {

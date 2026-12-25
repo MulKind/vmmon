@@ -504,6 +504,8 @@ export interface CloudBillingSummary extends GcpBillingSummary {
   provider: CloudProvider
   /** Available cash / prepaid account balance (natively reported by Aliyun & Tencent) */
   cashBalance?: number | null
+  /** True when the provider explicitly reported credit balance data (including an explicit 0) */
+  hasCreditBalanceData?: boolean
   /** Budget progress status when monthlyBudget is configured */
   budgetStatus?: BudgetStatus | null
 }

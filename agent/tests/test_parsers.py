@@ -487,6 +487,47 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                 finally:
                     ka.close()
 
+                # 4c. M-05: Non-dict JSON POST payloads return 400 cleanly; short body returns 400 + Connection: close
+                for bad_body in (b"[]", b"null", b"123", b'"restart"'):
+                    conn_post = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    try:
+                        conn_post.request(
+                            "POST",
+                            "/api/v1/services/systemd:nginx/action",
+                            body=bad_body,
+                            headers={"Authorization": "Bearer " + cfg["token"], "Content-Type": "application/json"},
+                        )
+                        r_bad = conn_post.getresponse()
+                        r_bad.read()
+                        self.assertEqual(r_bad.status, 400)
+                    finally:
+                        conn_post.close()
+
+                import socket as _sock
+                raw_sock = _sock.create_connection(("127.0.0.1", port), timeout=2)
+                try:
+                    req_bytes = (
+                        "POST /api/v1/services/systemd:nginx/action HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        f"Authorization: Bearer {cfg['token']}\r\n"
+                        "Content-Length: 40\r\n"
+                        "\r\n"
+                        "{\"a\":"
+                    ).encode("ascii")
+                    raw_sock.sendall(req_bytes)
+                    raw_sock.shutdown(_sock.SHUT_WR)
+                    raw_resp = b""
+                    while True:
+                        chunk = raw_sock.recv(4096)
+                        if not chunk:
+                            break
+                        raw_resp += chunk
+                    resp_text = raw_resp.decode("utf-8", errors="replace")
+                    self.assertIn("400", resp_text.splitlines()[0])
+                    self.assertIn("connection: close", resp_text.lower())
+                finally:
+                    raw_sock.close()
+
                 # 5. Crashed container (non-zero _exit_code) stays 'down' across health checks and strips '_' keys
                 state._services_cache = {
                     "ts": 1732000000.0,
@@ -753,6 +794,73 @@ class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
                 ),
                 lxc_dir,
             )
+
+        # M-06: cpuset-only and cpu.max == sched_cpus must still use cgroup v2 cpu.stat
+        self.assertEqual(vmmon_agent.resolve_effective_cpu_limit(8, 8, None), (8.0, False))
+        self.assertEqual(vmmon_agent.resolve_effective_cpu_limit(8, 2, None), (2.0, True))
+        self.assertEqual(vmmon_agent.resolve_effective_cpu_limit(8, 2, 2.0), (2.0, True))
+        self.assertEqual(vmmon_agent.resolve_effective_cpu_limit(8, 4, 1.5), (1.5, True))
+        self.assertEqual(vmmon_agent.resolve_effective_cpu_limit(8, 2, 4.0), (2.0, True))
+
+        # M-07: Ancestor cgroup v2 hierarchy walks up for stricter memory.max / cpu.max / memory.swap.max
+        with tempfile.TemporaryDirectory() as cg_root:
+            parent_dir = os.path.join(cg_root, "lxc.payload.ct100")
+            child_dir = os.path.join(parent_dir, "user.slice")
+            os.makedirs(child_dir, exist_ok=True)
+            with open(os.path.join(parent_dir, "memory.max"), "w", encoding="utf-8") as f:
+                f.write(f"{2 * gib}\n")
+            with open(os.path.join(child_dir, "memory.max"), "w", encoding="utf-8") as f:
+                f.write("max\n")
+            with open(os.path.join(parent_dir, "cpu.max"), "w", encoding="utf-8") as f:
+                f.write("150000 100000\n")
+            with open(os.path.join(child_dir, "cpu.max"), "w", encoding="utf-8") as f:
+                f.write("300000 100000\n")
+            with open(os.path.join(parent_dir, "memory.swap.max"), "w", encoding="utf-8") as f:
+                f.write(f"{256 * mib}\n")
+            with open(os.path.join(child_dir, "memory.swap.max"), "w", encoding="utf-8") as f:
+                f.write("max\n")
+            self.assertEqual(vmmon_agent.read_effective_cgroup_v2_memory_limit(child_dir, cg_root), 2 * gib)
+            self.assertAlmostEqual(vmmon_agent.read_effective_cgroup_v2_cpu_max(child_dir, cg_root) or 0.0, 1.5)
+            self.assertEqual(
+                vmmon_agent.read_effective_cgroup_v2_swap_limit_text(child_dir, cg_root),
+                str(256 * mib),
+            )
+
+        # M-07: Independent swap limit applies even when memory.max is unlimited
+        cg_swap_only = vmmon_agent.apply_cgroup_v2_memory(
+            host_with_swap,
+            "max\n",
+            str(512 * mib),
+            None,
+            str(512 * mib),
+            str(128 * mib),
+        )
+        self.assertEqual(cg_swap_only["total"], host_with_swap["total"])
+        self.assertEqual(cg_swap_only["swap_total"], 512 * mib)
+        self.assertEqual(cg_swap_only["swap_used"], 128 * mib)
+
+        # M-07: memory.swap.max=max preserves non-zero memory.swap.current while avoiding host swap_used leak on 0
+        cg_swap_max_used = vmmon_agent.apply_cgroup_v2_memory(
+            host_with_swap,
+            str(gib),
+            str(256 * mib),
+            "file 0\n",
+            "max\n",
+            str(64 * mib),
+        )
+        self.assertEqual(cg_swap_max_used["swap_total"], 8 * gib)
+        self.assertEqual(cg_swap_max_used["swap_used"], 64 * mib)
+
+        cg_swap_max_zero = vmmon_agent.apply_cgroup_v2_memory(
+            host_with_swap,
+            str(gib),
+            str(256 * mib),
+            "file 0\n",
+            "max\n",
+            "0\n",
+        )
+        self.assertEqual(cg_swap_max_zero["swap_total"], 0)
+        self.assertEqual(cg_swap_max_zero["swap_used"], 0)
 
 
 if __name__ == "__main__":

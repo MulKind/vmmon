@@ -247,21 +247,21 @@ class Store {
     }
   }
 
-  private save(): void {
+  private save(data: StoreData = this.data): void {
     const out: StoreData = {
-      ...this.data,
-      vms: this.data.vms.map((vm) => {
+      ...data,
+      vms: data.vms.map((vm) => {
         const c: VmConfig = { ...vm }
         for (const f of SECRET_FIELDS) if (c[f]) c[f] = encrypt(c[f] as string)
         return c
       }),
       billing: {
-        ...this.data.billing,
-        serviceAccountJson: this.data.billing.serviceAccountJson
-          ? encrypt(this.data.billing.serviceAccountJson)
+        ...data.billing,
+        serviceAccountJson: data.billing.serviceAccountJson
+          ? encrypt(data.billing.serviceAccountJson)
           : undefined
       },
-      cloudBillingAccounts: (this.data.cloudBillingAccounts || []).map((acc) => {
+      cloudBillingAccounts: (data.cloudBillingAccounts || []).map((acc) => {
         const c: CloudBillingAccount = { ...acc }
         for (const f of CLOUD_SECRET_FIELDS) if (c[f]) c[f] = encrypt(c[f] as string)
         return c
@@ -387,21 +387,75 @@ class Store {
     return this.cloudBillingAccounts.find((a) => a.id === id)
   }
 
+  private stripCloudDtoFlags(acc: CloudBillingAccount): CloudBillingAccount {
+    const cleaned: CloudBillingAccount = { ...acc }
+    delete cleaned.hasGcpKey
+    delete cleaned.clearGcpKey
+    delete cleaned.hasAwsSecret
+    delete cleaned.clearAwsSecret
+    delete cleaned.hasAzureSecret
+    delete cleaned.clearAzureSecret
+    delete cleaned.hasAliyunSecret
+    delete cleaned.clearAliyunSecret
+    delete cleaned.hasTencentSecret
+    delete cleaned.clearTencentSecret
+    delete cleaned.hasHuaweiSecret
+    delete cleaned.clearHuaweiSecret
+    delete cleaned.hasCustomSecret
+    delete cleaned.clearCustomSecret
+    return cleaned
+  }
+
+  /**
+   * H-01 & M-02: Atomically persist a pre-merged cloud billing account together with its summary update
+   * in a single disk write without re-merging secrets (so explicit clear* removals stay cleared),
+   * and only swap in-memory state after the disk write succeeds.
+   * summary: CloudBillingSummary -> set; null -> delete; undefined -> keep existing.
+   */
+  commitCloudBillingAccount(
+    preMergedAcc: CloudBillingAccount,
+    summary?: CloudBillingSummary | null
+  ): CloudBillingAccount {
+    const cleaned = this.stripCloudDtoFlags(preMergedAcc)
+    const nextAccounts = [...(this.data.cloudBillingAccounts || [])]
+    const idx = nextAccounts.findIndex((a) => a.id === cleaned.id)
+    if (idx >= 0) nextAccounts[idx] = cleaned
+    else nextAccounts.push(cleaned)
+
+    const nextSummaries: Record<string, CloudBillingSummary> = { ...(this.data.cloudBillingSummaries || {}) }
+    if (summary === null) {
+      delete nextSummaries[cleaned.id]
+    } else if (summary !== undefined) {
+      nextSummaries[cleaned.id] = summary
+    }
+
+    const nextData: StoreData = {
+      ...this.data,
+      cloudBillingAccounts: nextAccounts,
+      cloudBillingSummaries: nextSummaries
+    }
+    this.save(nextData)
+    this.data = nextData
+    return cleaned
+  }
+
   upsertCloudBillingAccount(acc: CloudBillingAccount): CloudBillingAccount {
-    if (!this.data.cloudBillingAccounts) this.data.cloudBillingAccounts = []
     const existing = this.getCloudBillingAccount(acc.id)
     const merged = mergeCloudBillingSecrets(acc, existing)
-    const idx = this.data.cloudBillingAccounts.findIndex((a) => a.id === merged.id)
-    if (idx >= 0) this.data.cloudBillingAccounts[idx] = merged
-    else this.data.cloudBillingAccounts.push(merged)
-    this.save()
-    return merged
+    return this.commitCloudBillingAccount(merged, undefined)
   }
 
   deleteCloudBillingAccount(id: string): void {
-    this.data.cloudBillingAccounts = this.cloudBillingAccounts.filter((a) => a.id !== id)
-    if (this.data.cloudBillingSummaries) delete this.data.cloudBillingSummaries[id]
-    this.save()
+    const nextAccounts = this.cloudBillingAccounts.filter((a) => a.id !== id)
+    const nextSummaries: Record<string, CloudBillingSummary> = { ...(this.data.cloudBillingSummaries || {}) }
+    delete nextSummaries[id]
+    const nextData: StoreData = {
+      ...this.data,
+      cloudBillingAccounts: nextAccounts,
+      cloudBillingSummaries: nextSummaries
+    }
+    this.save(nextData)
+    this.data = nextData
   }
 
   get cloudBillingSummaries(): Record<string, CloudBillingSummary> {
@@ -409,16 +463,22 @@ class Store {
   }
 
   setCloudBillingSummary(id: string, summary: CloudBillingSummary): void {
-    if (!this.data.cloudBillingSummaries) this.data.cloudBillingSummaries = {}
-    this.data.cloudBillingSummaries[id] = summary
-    this.save()
+    const nextSummaries: Record<string, CloudBillingSummary> = {
+      ...(this.data.cloudBillingSummaries || {}),
+      [id]: summary
+    }
+    const nextData: StoreData = { ...this.data, cloudBillingSummaries: nextSummaries }
+    this.save(nextData)
+    this.data = nextData
   }
 
   deleteCloudBillingSummary(id: string): void {
-    if (this.data.cloudBillingSummaries) {
-      delete this.data.cloudBillingSummaries[id]
-      this.save()
-    }
+    if (!this.data.cloudBillingSummaries || !(id in this.data.cloudBillingSummaries)) return
+    const nextSummaries: Record<string, CloudBillingSummary> = { ...this.data.cloudBillingSummaries }
+    delete nextSummaries[id]
+    const nextData: StoreData = { ...this.data, cloudBillingSummaries: nextSummaries }
+    this.save(nextData)
+    this.data = nextData
   }
 }
 

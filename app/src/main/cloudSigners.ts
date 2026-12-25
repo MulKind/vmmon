@@ -420,9 +420,10 @@ export function evaluateBillingAlerts(
     })
   }
 
-  // M-09: Only trigger low-balance alert when the summary actually carries cash or credit data
+  // M-09 & M-08: Trigger low-balance alert when the summary carries cash or explicit credit balance data (including 0)
   const hasBalanceData =
     summary.cashBalance != null ||
+    Boolean(summary.hasCreditBalanceData) ||
     (summary.grantsBreakdown && summary.grantsBreakdown.length > 0) ||
     (summary.totalCreditGranted || 0) > 0 ||
     (summary.totalCreditRemaining || 0) > 0
@@ -456,16 +457,25 @@ export function evaluateBillingAlerts(
       .sort((a, b) => a.daysLeft - b.daysLeft)
     if (expiringGrants.length > 0) {
       const soonest = expiringGrants[0]
-      const expiringAmount = expiringGrants.reduce((sum, x) => sum + x.grant.remaining, 0)
+      const soonestDate = soonest.grant.expiresAt
+      const soonestAmount = expiringGrants
+        .filter((x) => x.grant.expiresAt === soonestDate)
+        .reduce((sum, x) => sum + x.grant.remaining, 0)
+      const totalExpiring7d = expiringGrants.reduce((sum, x) => sum + x.grant.remaining, 0)
+      const allSameDate = expiringGrants.every((x) => x.grant.expiresAt === soonestDate)
+      // L-02: Never conflate grants expiring on later dates onto the soonest expiry date
+      const message = allSameDate
+        ? `仍有 ${cur} ${soonestAmount.toFixed(2)} 赠金将在 ${soonest.daysLeft} 天内（${soonestDate}）到期。`
+        : `7 天内共有 ${cur} ${totalExpiring7d.toFixed(2)} 赠金即将到期，其中最早一批 ${cur} ${soonestAmount.toFixed(2)} 将在 ${soonest.daysLeft} 天内（${soonestDate}）到期。`
       alerts.push({
-        id: `billing:${account.id}:${soonest.grant.expiresAt}:credit-expiring`,
+        id: `billing:${account.id}:${soonestDate}:credit-expiring`,
         accountId: account.id,
         accountName: account.name,
         provider: account.provider,
         level: 'warn',
         kind: 'credit-expiring',
         title: `赠金即将到期 (${label})`,
-        message: `仍有 ${cur} ${expiringAmount.toFixed(2)} 赠金将在 ${soonest.daysLeft} 天内（最早 ${soonest.grant.expiresAt}）到期。`,
+        message,
         ts: nowTs
       })
     }
