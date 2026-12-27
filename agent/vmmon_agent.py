@@ -2354,6 +2354,8 @@ class AgentState:
         # Background caches for docker stats, stopped container inspect, tcp listen count & health checks
         self._docker_stats_cache: Dict[str, Dict[str, Any]] = {}
         self._container_inspect_cache: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
+        self._last_docker_services: List[Dict[str, Any]] = []
+        self._docker_fail_streak: int = 0
         self._cached_tcp_listen_count: int = 0
         self._known_systemd_units: Optional[set] = None
         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
@@ -3120,15 +3122,29 @@ class AgentState:
 
         # 1. Docker services
         if self.docker.is_available():
-            for svc in self._discover_docker_services(
+            docker_svcs = self._discover_docker_services(
                 docker_listeners, bt_admin_path, now_ts
-            ):
+            )
+            if docker_svcs is None:
+                self._docker_fail_streak += 1
+                if self._docker_fail_streak <= 3 and self._last_docker_services:
+                    docker_svcs = [dict(s) for s in self._last_docker_services]
+                else:
+                    self._last_docker_services = []
+                    docker_svcs = []
+            else:
+                self._docker_fail_streak = 0
+                self._last_docker_services = [dict(s) for s in docker_svcs]
+            for svc in docker_svcs:
                 if svc["id"] in hidden_set or svc["name"] in hidden_set:
                     continue
                 for p in svc["ports"]:
                     claimed_host_ports.add(p["host_port"])
                 services.append(svc)
                 lookup[svc["id"]] = svc
+        else:
+            self._docker_fail_streak = 0
+            self._last_docker_services = []
 
         # 2. systemd services
         self._known_systemd_units = None
@@ -3225,13 +3241,15 @@ class AgentState:
         docker_listeners: Dict[str, List[Dict[str, Any]]],
         bt_admin_path: Optional[str],
         now_ts: float,
-    ) -> List[Dict[str, Any]]:
+    ) -> Optional[List[Dict[str, Any]]]:
         results: List[Dict[str, Any]] = []
         try:
             containers = self.docker.list_containers(all_containers=True)
+            if not isinstance(containers, list):
+                return None
         except Exception as exc:
             logger.debug("Docker list_containers failed: %s", exc)
-            return results
+            return None
 
         seen_container_ids: set = set()
         for c in containers:

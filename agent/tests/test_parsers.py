@@ -998,6 +998,34 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
     def test_failed_unit_listing_does_not_reclassify_everything(self) -> None:
         self.assertEqual(self._discover_units(1, ""), set())
 
+    def test_docker_list_failure_reuses_last_services_up_to_3_cycles(self) -> None:
+        st = self._state()
+        container = {
+            "Id": "b" * 64, "Names": ["/redis"], "Image": "redis:7", "State": "running",
+            "Status": "Up", "Ports": [{"PrivatePort": 6379, "PublicPort": 6379, "Type": "tcp", "IP": "127.0.0.1"}],
+        }
+        inspect = {"State": {"Status": "running", "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}}
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "inspect_container", return_value=inspect
+        ), mock.patch.object(st, "_scan_listening_sockets", return_value=[]), mock.patch(
+            "os.path.isdir", return_value=False
+        ):
+            with mock.patch.object(st.docker, "list_containers", return_value=[container]):
+                self.assertEqual([s["id"] for s in st.discover_services_once()], ["docker:redis"])
+
+            # 1..3 consecutive failures reuse the previous Docker list
+            with mock.patch.object(st.docker, "list_containers", side_effect=RuntimeError("socket timeout")):
+                for _ in range(3):
+                    self.assertEqual([s["id"] for s in st.discover_services_once()], ["docker:redis"])
+                # 4th consecutive failure clears stale Docker services
+                self.assertEqual(st.discover_services_once(), [])
+
+            # Recovery restores services; a genuine empty list clears immediately
+            with mock.patch.object(st.docker, "list_containers", return_value=[container]):
+                self.assertEqual([s["id"] for s in st.discover_services_once()], ["docker:redis"])
+            with mock.patch.object(st.docker, "list_containers", return_value=[]):
+                self.assertEqual(st.discover_services_once(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
