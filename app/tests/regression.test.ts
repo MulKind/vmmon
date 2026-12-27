@@ -129,6 +129,63 @@ describe('refreshAll', () => {
   })
 })
 
+describe('vm and service alerts', () => {
+  it('skips hidden services when evaluating service-down alerts (B2)', async () => {
+    const sent: { key: string }[] = []
+    const onNotify = (ev: { key: string }): void => {
+      sent.push(ev)
+    }
+    notificationHub.setConfigProvider(() => ({ enabled: true, defaultCooldownMs: 1 }))
+    notificationHub.clearCooldown()
+    notificationHub.on('notify', onNotify)
+    const prevRules = store.settings.vmAlertRules
+    store.settings.vmAlertRules = {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 90,
+      alertOnOffline: false,
+      alertOnServiceDown: true
+    }
+    try {
+      manager.saveVm(
+        vm({
+          id: 'b2-vm',
+          name: 'b2-vm',
+          kind: 'ssh',
+          serviceOverrides: { 'docker:hidden-svc': { hidden: true } }
+        })
+      )
+      const rt = manager.rt('b2-vm') as unknown as {
+        stop: () => void
+        stopped: boolean
+        agent: { get: () => Promise<unknown>; destroy: () => void } | null
+        pollServices: () => Promise<void>
+      }
+      rt.stop()
+      rt.stopped = false
+      rt.agent = {
+        destroy: () => {},
+        get: async () => ({
+          services: [
+            { id: 'docker:hidden-svc', name: 'hidden-svc', display_name: 'Hidden', health: 'down', status: 'stopped' },
+            { id: 'docker:visible-svc', name: 'visible-svc', display_name: 'Visible', health: 'down', status: 'stopped' }
+          ]
+        })
+      }
+      await rt.pollServices()
+      assert.deepEqual(
+        sent.map((s) => s.key),
+        ['svc:b2-vm:docker:visible-svc:down']
+      )
+    } finally {
+      notificationHub.off('notify', onNotify)
+      store.settings.vmAlertRules = prevRules
+      manager.deleteVm('b2-vm')
+    }
+  })
+})
+
 describe('silent SSH link', () => {
   it('reports an error quickly, reconnects, and lets a service tunnel be reopened on the same URL', { timeout: 90_000 }, async () => {
     store.load()

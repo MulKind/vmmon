@@ -409,7 +409,9 @@ class VmRuntime {
       this.services = list
       this.mgr.emit('services', this.vm.id, list)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
-        const alerts = evaluateServiceAlerts(this.vm.id, this.vm.name, list, store.settings.vmAlertRules)
+        const overrides = this.vm.serviceOverrides || {}
+        const visible = list.filter((s) => !overrides[s.id]?.hidden)
+        const alerts = evaluateServiceAlerts(this.vm.id, this.vm.name, visible, store.settings.vmAlertRules)
         for (const a of alerts) notificationHub.notify(a)
       }
     } catch (e) {
