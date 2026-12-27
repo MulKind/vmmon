@@ -22,6 +22,8 @@ import type {
 const AGENT_FILES = ['vmmon_agent.py', 'install.sh', 'uninstall.sh', 'vmmon-agent.service']
 const METRIC_SUSTAIN_MS = 60_000
 const SERVICE_DOWN_SUSTAIN_MS = 20_000
+const AUTH_RETRY_DELAY_MS = 60_000
+const MAX_KEY_AUTH_RETRIES = 5
 
 export function agentDir(): string {
   const candidates = [
@@ -50,6 +52,7 @@ class VmRuntime {
   private retry: NodeJS.Timeout | null = null
   private agentProbeTimer: NodeJS.Timeout | null = null
   private backoff = 3000
+  private authFailCount = 0
   private metricFails = 0
   private busyMetricsToken: object | null = null
   private busyServicesToken: object | null = null
@@ -120,6 +123,8 @@ class VmRuntime {
     this.session?.end()
     this.session = null
     this.activeAttach = null
+    this.authFailCount = 0
+    this.backoff = 3000
     this.clearAlertTimers()
     this.setStatus('disconnected')
   }
@@ -146,10 +151,10 @@ class VmRuntime {
     }, 15000)
   }
 
-  private scheduleReconnect(expectedGen: number): void {
+  private scheduleReconnect(expectedGen: number, delayMs?: number): void {
     if (this.stopped || this.gen !== expectedGen || this.retry) return
-    const wait = this.backoff
-    this.backoff = Math.min(this.backoff * 2, 60000)
+    const wait = delayMs ?? this.backoff
+    if (delayMs === undefined) this.backoff = Math.min(this.backoff * 2, 60000)
     this.retry = setTimeout(() => {
       this.retry = null
       if (this.stopped || this.gen !== expectedGen) return
@@ -209,12 +214,36 @@ class VmRuntime {
       if (this.pendingSession === session) this.pendingSession = null
       session.end()
       if (this.stopped || this.gen !== myGen) return
-      this.setStatus('error', 'SSH 连接失败: ' + (e as Error).message)
-      if (!/主机公钥指纹不匹配/i.test((e as Error).message)) {
-        this.scheduleReconnect(myGen)
+      const err = e as Error & { level?: string }
+      const msg = err.message || String(e)
+      const isAuthErr = err.level === 'client-authentication' || /authentication methods failed/i.test(msg)
+      if (/主机公钥指纹不匹配/i.test(msg)) {
+        this.setStatus('error', 'SSH 连接失败: ' + msg)
+        return
       }
+      if (isAuthErr) {
+        if (this.vm.authType === 'password') {
+          this.setStatus('error', 'SSH 密码认证失败，已停止自动重连，请编辑虚拟机修改凭据后重试')
+          return
+        }
+        this.authFailCount++
+        if (this.authFailCount > MAX_KEY_AUTH_RETRIES) {
+          this.setStatus(
+            'error',
+            `SSH 密钥/Agent 认证连续失败 ${MAX_KEY_AUTH_RETRIES} 次，已停止自动重连，请检查凭据或编辑虚拟机后重试`
+          )
+          return
+        }
+        this.setStatus('error', `SSH 认证失败（${this.authFailCount}/${MAX_KEY_AUTH_RETRIES}），60 秒后重试…`)
+        this.scheduleReconnect(myGen, AUTH_RETRY_DELAY_MS)
+        return
+      }
+      this.authFailCount = 0
+      this.setStatus('error', 'SSH 连接失败: ' + msg)
+      this.scheduleReconnect(myGen)
       return
     }
+    this.authFailCount = 0
     if (this.pendingSession === session) this.pendingSession = null
     if (this.stopped || this.gen !== myGen) {
       session.end()

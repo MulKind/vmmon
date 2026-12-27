@@ -273,6 +273,103 @@ describe('vm and service alerts', () => {
   })
 })
 
+describe('ssh auth failure handling (B5)', () => {
+  it('tries a wrong password only once per connection and stops retrying', async () => {
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const methodsAttempted: string[] = []
+    const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        methodsAttempted.push(ctx.method)
+        ctx.reject(['password', 'keyboard-interactive'])
+      })
+    })
+    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
+    const sshPort = (sshd.address() as net.AddressInfo).port
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    try {
+      manager.saveVm(
+        vm({
+          id: 'b5-pwd',
+          name: 'b5-pwd',
+          kind: 'ssh',
+          host: '127.0.0.1',
+          port: sshPort,
+          authType: 'password',
+          password: 'wrong-password'
+        })
+      )
+      const rt = manager.rt('b5-pwd') as unknown as { status: { state: string; message?: string }; retry: unknown }
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline && rt.status.state !== 'error') await sleep(50)
+      assert.equal(rt.status.state, 'error')
+      assert.match(rt.status.message || '', /停止自动重连/)
+      assert.equal(rt.retry, null, 'password auth failure must not schedule reconnect')
+      const pwdAttempts = methodsAttempted.filter((m) => m === 'password' || m === 'keyboard-interactive')
+      assert.deepEqual(pwdAttempts, ['password'], 'wrong password must be attempted only once')
+    } finally {
+      manager.deleteVm('b5-pwd')
+      sshd.close()
+    }
+  })
+
+  it('retries key auth at most 5 times before stopping', async () => {
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const clientKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const keyPath = join(dir, 'b5-test-key')
+    writeFileSync(keyPath, clientKey.private)
+    const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        ctx.reject(['publickey'])
+      })
+    })
+    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
+    const sshPort = (sshd.address() as net.AddressInfo).port
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    try {
+      manager.saveVm(
+        vm({
+          id: 'b5-key',
+          name: 'b5-key',
+          kind: 'ssh',
+          host: '127.0.0.1',
+          port: sshPort,
+          authType: 'key',
+          privateKeyPath: keyPath,
+          password: undefined
+        })
+      )
+      const rt = manager.rt('b5-key') as unknown as {
+        status: { state: string; message?: string }
+        retry: NodeJS.Timeout | null
+        connect: () => Promise<void>
+      }
+      // Wait for initial failure (retry 1/5 scheduled)
+      const waitErr = async (): Promise<void> => {
+        const deadline = Date.now() + 5000
+        while (Date.now() < deadline && rt.status.state !== 'error') await sleep(30)
+      }
+      await waitErr()
+      assert.ok(rt.retry !== null, 'first key auth failure should schedule retry 1/5')
+      assert.match(rt.status.message || '', /1\/5/)
+
+      // Trigger the remaining 5 retries immediately via connect()
+      for (let i = 2; i <= 5; i++) {
+        await rt.connect()
+        assert.ok(rt.retry !== null, `key auth failure ${i}/5 should still schedule retry`)
+        assert.match(rt.status.message || '', new RegExp(`${i}/5`))
+      }
+      await rt.connect()
+      assert.equal(rt.retry, null, 'after 5 retries, key auth must stop retrying')
+      assert.match(rt.status.message || '', /停止自动重连/)
+    } finally {
+      manager.deleteVm('b5-key')
+      sshd.close()
+    }
+  })
+})
+
 describe('silent SSH link', () => {
   it('reports an error quickly, reconnects, and lets a service tunnel be reopened on the same URL', { timeout: 90_000 }, async () => {
     store.load()

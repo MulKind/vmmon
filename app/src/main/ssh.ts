@@ -309,7 +309,12 @@ export class SshSession extends EventEmitter {
       } catch (e) {
         lastErr = e as Error
         // Never retry direct vs proxy on authentication failure or SSH host key mismatch
-        if (/authentication methods failed|主机公钥指纹不匹配/i.test(lastErr.message)) break
+        if (
+          (lastErr as { level?: string })?.level === 'client-authentication' ||
+          /authentication methods failed|主机公钥指纹不匹配/i.test(lastErr.message)
+        ) {
+          break
+        }
         this.client = new Client()
       }
     }
@@ -359,6 +364,35 @@ export class SshSession extends EventEmitter {
       } else if (vm.authType === 'password') {
         cfg.password = vm.password
         cfg.tryKeyboard = true
+        // Query server auth methods via 'none', then attempt at most ONE password-bearing method
+        // (prefer 'password', else 'keyboard-interactive') so a wrong password is never sent twice.
+        let queriedNone = false
+        let passwordMethodTried = false
+        cfg.authHandler = (authsLeft, _partialSuccess, next) => {
+          if (!queriedNone) {
+            queriedNone = true
+            next('none')
+            return
+          }
+          if (passwordMethodTried) {
+            next(false as never)
+            return
+          }
+          passwordMethodTried = true
+          if (Array.isArray(authsLeft) && authsLeft.length > 0) {
+            if (authsLeft.includes('password')) {
+              next('password')
+              return
+            }
+            if (authsLeft.includes('keyboard-interactive')) {
+              next('keyboard-interactive')
+              return
+            }
+            next(false as never)
+            return
+          }
+          next('password')
+        }
       } else {
         cfg.agent = process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : process.env.SSH_AUTH_SOCK
       }
