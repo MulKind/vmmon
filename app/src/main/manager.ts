@@ -718,9 +718,10 @@ export class VmManager extends EventEmitter {
         log(`上传 ${f} …`)
         await s.upload(join(dir, f), `${tmpDir}/${f}`)
       }
-      log('执行安装脚本（sudo）…')
+      log('执行安装脚本…')
       let token = ''
-      const r = await s.exec(`sudo -n sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py' 2>&1`, {
+      const installCmd = `if [ "$(id -u)" -eq 0 ]; then sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py'; else sudo -n sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py'; fi 2>&1`
+      const r = await s.exec(installCmd, {
         timeoutMs: 180000,
         onLine: (l) => {
           const m = /^VMMON_TOKEN=([0-9a-fA-F]+)\s*$/.exec(l.trim())
