@@ -1098,7 +1098,7 @@ describe('Billing edge-case hardening (M-08..M-12)', () => {
     // L-01: Relay script refreshes half_close_deadline on both sock.send and os.write progress
     const deadlineUpdates = EXEC_RELAY_PYTHON_SCRIPT.match(/half_close_deadline = time\.monotonic\(\) \+ HALF_CLOSE_GRACE/g) || []
     assert.ok(deadlineUpdates.length >= 6, `expected >= 6 deadline updates (2 half-close + 2 reads + 2 writes), got ${deadlineUpdates.length}`)
-    assert.equal(EXPECTED_AGENT_VERSION, '0.3.8')
+    assert.equal(EXPECTED_AGENT_VERSION, '0.3.9')
   })
 })
 

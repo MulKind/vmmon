@@ -44,7 +44,7 @@ except ImportError:  # Windows compatibility for tests
     pwd = None  # type: ignore
 
 
-AGENT_VERSION = "0.3.8"
+AGENT_VERSION = "0.3.9"
 DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
