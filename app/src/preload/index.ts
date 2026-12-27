@@ -4,6 +4,7 @@ import type {
   AppSnapshot,
   BudgetAlertItem,
   CloudBillingAccount,
+  CloudBillingRefreshAllResult,
   CloudBillingSummary,
   CreditGrant,
   ExportImportResult,
@@ -81,7 +82,7 @@ const api = {
   deleteCloudBillingAccount: (id: string): Promise<void> => ipcRenderer.invoke('cloudBilling:delete', id),
   refreshCloudBillingAccount: (id: string): Promise<CloudBillingSummary | null> =>
     ipcRenderer.invoke('cloudBilling:refresh', id),
-  refreshAllCloudBilling: (): Promise<Record<string, CloudBillingSummary>> =>
+  refreshAllCloudBilling: (): Promise<CloudBillingRefreshAllResult> =>
     ipcRenderer.invoke('cloudBilling:refreshAll'),
   syncGcpConsoleCredits: (payload: {
     accountId?: string

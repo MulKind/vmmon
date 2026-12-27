@@ -170,8 +170,12 @@ async function refreshAll(): Promise<void> {
   refreshing.value = true
   try {
     const res = await window.api.refreshAllCloudBilling()
-    state.cloudBillingSummaries = res
-    toast('多云账单已刷新', 'ok')
+    state.cloudBillingSummaries = res.summaries
+    if (!res.failures.length) toast('多云账单已刷新', 'ok')
+    else {
+      const names = res.failures.map((x) => `${x.accountName}: ${x.message}`).join('；')
+      toast(`${res.failures.length}/${res.attempted} 个账户刷新失败，仍显示旧数据。${names}`, 'error')
+    }
   } catch (e) {
     toast('刷新失败: ' + errMsg(e), 'error')
   } finally {
@@ -509,7 +513,7 @@ onBeforeUnmount(() => {
           <!-- Unified 4-cell KPI Strip (neutral amounts; only budget status colored) -->
           <div class="kpi-strip card">
             <div class="kpi-cell">
-              <div class="kl">{{ fmtYm(bs.invoiceMonth) }} 净应付</div>
+              <div class="kl">{{ fmtYm(bs.invoiceMonth) }} 净应付 · 更新于 {{ new Date(bs.fetchedAt).toLocaleString() }}</div>
               <div class="kv display-num">{{ money(bs.monthNetCost, bs.currency) }}</div>
               <div class="ks muted">
                 抵扣 -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts, bs.currency) }}

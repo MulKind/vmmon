@@ -140,8 +140,12 @@ const allItems = computed<PaletteItem[]>(() => {
         void window.api
           .refreshAllCloudBilling()
           .then((res) => {
-            state.cloudBillingSummaries = res
-            toast('多云账单已刷新', 'ok')
+            state.cloudBillingSummaries = res.summaries
+            if (!res.failures.length) toast('多云账单已刷新', 'ok')
+            else {
+              const names = res.failures.map((x) => `${x.accountName}: ${x.message}`).join('；')
+              toast(`${res.failures.length}/${res.attempted} 个账户刷新失败，仍显示旧数据。${names}`, 'error')
+            }
           })
           .catch((e) => toast('刷新失败: ' + errMsg(e), 'error'))
       }

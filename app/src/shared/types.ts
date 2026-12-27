@@ -508,6 +508,12 @@ export interface CloudBillingSummary extends GcpBillingSummary {
   budgetStatus?: BudgetStatus | null
 }
 
+export interface CloudBillingRefreshAllResult {
+  summaries: Record<string, CloudBillingSummary>
+  attempted: number
+  failures: { accountId: string; accountName: string; message: string }[]
+}
+
 export interface BudgetAlertItem {
   id: string
   accountId: string

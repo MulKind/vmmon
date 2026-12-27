@@ -12,6 +12,7 @@ process.env.VMMON_TEST_USERDATA = dir
 const cfgFile = join(dir, 'vmmon-config.json')
 const { store } = await import('../src/main/store.ts')
 const { manager } = await import('../src/main/manager.ts')
+const { cloudBillingManager } = await import('../src/main/cloudBilling.ts')
 const signers = await import('../src/main/cloudSigners.ts')
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -80,6 +81,18 @@ describe('config file recovery', () => {
     g.__decryptFails = false
     store.upsertVm(vm({ host: 'other', password: undefined }))
     assert.equal(disk().vms[0].password, undefined)
+  })
+})
+
+describe('refreshAll', () => {
+  it('reports accounts that failed', async () => {
+    store.commitCloudBillingAccount({
+      id: 'c', name: 'c', provider: 'custom', mode: 'api', currency: 'USD', autoRefreshMinutes: 0, creditGrants: [],
+      customFetchMode: 'api', customApiUrl: 'http://127.0.0.1:9/x', customAuthType: 'none', customFieldMap: { monthGrossPath: 'a' }
+    } as never)
+    const r = (await cloudBillingManager.refreshAll()) as never as { attempted: number; failures: { accountId: string }[] }
+    assert.equal(r.attempted, 1)
+    assert.equal(r.failures[0].accountId, 'c')
   })
 })
 

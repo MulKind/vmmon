@@ -35,6 +35,7 @@ import { notificationHub } from './notifier'
 import type {
   BudgetAlertItem,
   CloudBillingAccount,
+  CloudBillingRefreshAllResult,
   CloudBillingSummary,
   CloudProvider,
   CreditGrant,
@@ -1576,10 +1577,20 @@ export class CloudBillingManager extends EventEmitter {
     return p
   }
 
-  async refreshAll(): Promise<Record<string, CloudBillingSummary>> {
+  async refreshAll(): Promise<CloudBillingRefreshAllResult> {
     const targets = store.cloudBillingAccounts.filter((a) => a.mode === 'demo' || (a.mode === 'api' && this.hasCredentials(a)))
-    await Promise.allSettled(targets.map((a) => this.refreshAccount(a.id)))
-    return store.cloudBillingSummaries
+    const settled = await Promise.allSettled(targets.map((a) => this.refreshAccount(a.id)))
+    const failures: CloudBillingRefreshAllResult['failures'] = []
+    settled.forEach((r, i) => {
+      if (r.status === 'rejected') {
+        failures.push({
+          accountId: targets[i].id,
+          accountName: targets[i].name,
+          message: (r.reason as Error)?.message || String(r.reason)
+        })
+      }
+    })
+    return { summaries: store.cloudBillingSummaries, attempted: targets.length, failures }
   }
 
   private async fetchSummaryForAccount(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
