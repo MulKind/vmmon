@@ -1921,6 +1921,28 @@ ALWAYS_SKIP_SYSTEMD_UNITS = {
 }
 
 
+# Units that only launch other programs. A listener found in their cgroup is a user's program, not the unit itself.
+LAUNCHER_SYSTEMD_UNITS = {
+    "cron",
+    "crond",
+    "atd",
+    "rc-local",
+    "ssh",
+    "sshd",
+    "cloud-init",
+    "cloud-final",
+    "google-startup-scripts",
+}
+
+
+def is_launcher_systemd_unit(unit_name: str) -> bool:
+    """Return True if programs started by unit_name should be reported as standalone processes."""
+    u = unit_name.strip().lower()
+    if u.endswith(".service"):
+        u = u[:-8]
+    return u in LAUNCHER_SYSTEMD_UNITS or u.startswith("user@")
+
+
 def is_system_systemd_unit(unit_name: str) -> bool:
     """Return True if unit_name is an obvious OS/system service."""
     u = unit_name.strip().lower()
@@ -2333,6 +2355,7 @@ class AgentState:
         self._docker_stats_cache: Dict[str, Dict[str, Any]] = {}
         self._container_inspect_cache: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
         self._cached_tcp_listen_count: int = 0
+        self._known_systemd_units: Optional[set] = None
         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
         # B6 & B7: Cache of HTTP probe results with monotonic timestamp (for negative TTL) and service instance fingerprints
         self._probed_web_cache: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
@@ -3076,7 +3099,7 @@ class AgentState:
 
         for lst in listeners:
             # Skip sshd (port 22) and the agent itself
-            if lst["port"] == 22 or lst["comm"] == "sshd":
+            if lst["port"] == 22 or lst["comm"].startswith("sshd"):
                 continue
             if lst["pid"] == agent_pid or lst["port"] == agent_port:
                 continue
@@ -3108,6 +3131,7 @@ class AgentState:
                 lookup[svc["id"]] = svc
 
         # 2. systemd services
+        self._known_systemd_units = None
         if os.path.isdir("/run/systemd/system"):
             for svc in self._discover_systemd_services(
                 systemd_listeners, bt_admin_path, system_uptime
@@ -3118,6 +3142,15 @@ class AgentState:
                     claimed_host_ports.add(p["host_port"])
                 services.append(svc)
                 lookup[svc["id"]] = svc
+
+        # 2b. Listeners in the cgroup of a launcher (cron, startup script, user@) or of a unit the system
+        # manager does not know (systemd --user) belong to no reported unit: show them as processes.
+        # Skipped when `systemctl list-units` failed, otherwise every unit would briefly look unknown.
+        known_units = self._known_systemd_units
+        if known_units is not None:
+            for unit_full, unit_listeners in systemd_listeners.items():
+                if unit_full not in known_units or is_launcher_systemd_unit(unit_full):
+                    unclaimed_listeners.extend(unit_listeners)
 
         # 3. Remaining listening processes
         for svc in self._discover_process_services(
@@ -3384,6 +3417,7 @@ class AgentState:
             if proc.returncode != 0 and not proc.stdout:
                 return results
             units = parse_systemctl_list_units(proc.stdout)
+            self._known_systemd_units = {u["unit"] for u in units}
         except Exception as exc:
             logger.debug("systemctl list-units failed: %s", exc)
             return results

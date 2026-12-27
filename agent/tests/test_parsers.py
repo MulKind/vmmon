@@ -936,6 +936,13 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
     def _state() -> "vmmon_agent.AgentState":
         return vmmon_agent.AgentState({"port": 9527, "check_interval": 10})
 
+    @staticmethod
+    def _listener(port: int, comm: str, unit: Optional[str]) -> dict:
+        return {
+            "port": port, "proto": "tcp", "bind": "0.0.0.0", "host_port": port, "inode": port, "pid": port,
+            "comm": comm, "cmdline": comm, "docker_id": None, "systemd_unit": unit,
+        }
+
     def _discover_docker(self, network_mode: str) -> dict:
         st = self._state()
         container = {
@@ -966,6 +973,30 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
         with mock.patch.object(vmmon_agent, "probe_tcp_port", return_value={"ok": True}) as probe:
             self._state()._probe_single_service(svc)
         self.assertEqual(probe.call_args[1]["host"], "10.0.0.5")
+
+    def _discover_units(self, returncode: int, stdout: str) -> set:
+        st = self._state()
+        listeners = [
+            self._listener(3100, "myapp", "myapp.service"),
+            self._listener(3200, "gostartup", "google-startup-scripts.service"),
+            self._listener(3300, "cronapp", "cron.service"),
+            self._listener(53, "resolver", "systemd-resolved.service"),
+        ]
+        result = mock.Mock(returncode=returncode, stdout=stdout, stderr="")
+        with mock.patch.object(st.docker, "is_available", return_value=False), mock.patch.object(
+            st, "_scan_listening_sockets", return_value=listeners
+        ), mock.patch("os.path.isdir", return_value=True), mock.patch("subprocess.run", return_value=result):
+            return {p["port"] for s in st.discover_services_once() for p in s["ports"]}
+
+    def test_listeners_of_launchers_and_user_units_are_reported(self) -> None:
+        units = "\n".join(
+            "{} loaded active running x".format(u)
+            for u in ("google-startup-scripts.service", "cron.service", "systemd-resolved.service")
+        )
+        self.assertEqual(self._discover_units(0, units), {3100, 3200, 3300})
+
+    def test_failed_unit_listing_does_not_reclassify_everything(self) -> None:
+        self.assertEqual(self._discover_units(1, ""), set())
 
 
 if __name__ == "__main__":
