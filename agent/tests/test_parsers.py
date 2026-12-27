@@ -1026,6 +1026,27 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
             with mock.patch.object(st.docker, "list_containers", return_value=[]):
                 self.assertEqual(st.discover_services_once(), [])
 
+    def test_frpc_and_npc_clients_have_no_default_web_endpoint(self) -> None:
+        frpc = vmmon_agent.match_fingerprint(unit="frpc.service", cmdline="/usr/bin/frpc -c /etc/frp/frpc.toml")
+        self.assertTrue(frpc["matched"])
+        self.assertEqual(frpc["kind"], "frpc")
+        self.assertIsNone(frpc["web"])
+
+        frps = vmmon_agent.match_fingerprint(unit="frps.service")
+        self.assertTrue(frps["matched"])
+        self.assertEqual(frps["kind"], "frp")
+        self.assertEqual(frps["web"]["port"], 7500)
+
+        npc = vmmon_agent.match_fingerprint(unit="npc.service", cmdline="/usr/bin/npc -server=1.2.3.4:8024")
+        self.assertTrue(npc["matched"])
+        self.assertEqual(npc["kind"], "npc")
+        self.assertIsNone(npc["web"])
+
+        nps = vmmon_agent.match_fingerprint(unit="nps.service")
+        self.assertTrue(nps["matched"])
+        self.assertEqual(nps["kind"], "nps")
+        self.assertEqual(nps["web"]["port"], 8080)
+
 
 if __name__ == "__main__":
     unittest.main()
