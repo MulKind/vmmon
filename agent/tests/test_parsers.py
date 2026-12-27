@@ -13,6 +13,8 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from typing import Optional
+from unittest import mock
 
 # Ensure agent directory is on sys.path
 AGENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -925,6 +927,45 @@ class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
         other = dict(state._services_cache["services"][0], container={"id": "bbbb33334444", "health": None})
         fp2 = state._service_instance_key(other)
         self.assertNotEqual(fp1, fp2)
+
+
+class TestServiceVisibilityAndProbeHost(unittest.TestCase):
+    """Regression tests for false 'down' states and services that were never reported."""
+
+    @staticmethod
+    def _state() -> "vmmon_agent.AgentState":
+        return vmmon_agent.AgentState({"port": 9527, "check_interval": 10})
+
+    def _discover_docker(self, network_mode: str) -> dict:
+        st = self._state()
+        container = {
+            "Id": "a" * 64, "Names": ["/grafana"], "Image": "grafana/grafana:11", "State": "running",
+            "Status": "Up", "Ports": [{"PrivatePort": 3000, "Type": "tcp"}],
+        }
+        inspect = {"State": {"Status": "running", "Pid": 0}, "HostConfig": {"NetworkMode": network_mode}}
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "list_containers", return_value=[container]
+        ), mock.patch.object(st.docker, "inspect_container", return_value=inspect), mock.patch.object(
+            st, "_scan_listening_sockets", return_value=[]
+        ), mock.patch("os.path.isdir", return_value=False):
+            return st.discover_services_once()[0]
+
+    def test_unpublished_container_has_no_web_endpoint(self) -> None:
+        self.assertIsNone(self._discover_docker("proxy_default")["web"])
+        self.assertEqual(self._discover_docker("host")["web"]["port"], 3000)
+
+    def test_probe_uses_the_bind_address(self) -> None:
+        self.assertEqual(vmmon_agent.probe_host_for_bind("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(vmmon_agent.probe_host_for_bind("::"), "127.0.0.1")
+        self.assertEqual(vmmon_agent.probe_host_for_bind("::1"), "::1")
+        self.assertEqual(vmmon_agent.probe_host_for_bind("10.0.0.5"), "10.0.0.5")
+        svc = {
+            "id": "process:x", "category": "database", "source": "process", "web": None,
+            "ports": [{"port": 5432, "host_port": 5432, "proto": "tcp", "bind": "10.0.0.5"}],
+        }
+        with mock.patch.object(vmmon_agent, "probe_tcp_port", return_value={"ok": True}) as probe:
+            self._state()._probe_single_service(svc)
+        self.assertEqual(probe.call_args[1]["host"], "10.0.0.5")
 
 
 if __name__ == "__main__":

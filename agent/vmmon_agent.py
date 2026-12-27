@@ -2174,6 +2174,24 @@ def read_text_file(path: str) -> Optional[str]:
         return None
 
 
+def probe_host_for_bind(bind: Optional[str]) -> str:
+    """Address the agent must connect to in order to reach a listener bound to `bind`."""
+    b = (bind or "").strip().strip("[]")
+    if b in ("", "*", "0.0.0.0", "::", "localhost"):
+        return "127.0.0.1"
+    return b
+
+
+def probe_host_for_port(ports: List[Dict[str, Any]], port: int) -> str:
+    """Find the bind address of host port `port` in a service's port list."""
+    for p in ports:
+        if str(p.get("proto") or "tcp").lower() != "tcp":
+            continue
+        if int(p.get("host_port") or p.get("port") or 0) == port:
+            return probe_host_for_bind(p.get("bind"))
+    return "127.0.0.1"
+
+
 def probe_http_endpoint(
     scheme: str,
     port: int,
@@ -2200,7 +2218,7 @@ def probe_http_endpoint(
             "GET",
             norm_path,
             headers={
-                "Host": "{}:{}".format(host, port),
+                "Host": ("[{}]:{}" if ":" in host else "{}:{}").format(host, port),
                 "User-Agent": "vmmon-agent/" + AGENT_VERSION,
                 "Connection": "close",
             },
@@ -3278,6 +3296,12 @@ class AgentState:
                     bt_admin_path=bt_admin_path,
                 )
 
+                # No published port: the fingerprint's default port is only valid inside the container network,
+                # so probing it on the host gives a false "down" (or hits an unrelated service).
+                network_mode = str((inspect_data.get("HostConfig") or {}).get("NetworkMode") or "")
+                has_tcp_port = any(p["proto"] == "tcp" for p in ports)
+                web = fp["web"] if (has_tcp_port or network_mode == "host") else None
+
                 labels = (
                     (inspect_data.get("Config") or {}).get("Labels")
                     or c.get("Labels")
@@ -3313,7 +3337,7 @@ class AgentState:
                         "status": status,
                         "health": "unknown",
                         "ports": ports,
-                        "web": fp["web"],
+                        "web": web,
                         "check": None,
                         "uptime": uptime,
                         "container": container_info,
@@ -3697,6 +3721,7 @@ class AgentState:
                 scheme=web.get("scheme", "http"),
                 port=int(web["port"]),
                 path=web.get("path", "/"),
+                host=probe_host_for_port(ports, int(web["port"])),
                 timeout=3.0,
             )
             return (sid, chk, probed_updates)
@@ -3713,6 +3738,7 @@ class AgentState:
                 if hp <= 0:
                     continue
                 cache_key = (sid, hp)
+                probe_host = probe_host_for_bind(p.get("bind"))
                 with self.lock:
                     cached_entry = self._probed_web_cache.get(cache_key)
 
@@ -3724,6 +3750,7 @@ class AgentState:
                             cached_web["scheme"],
                             cached_web["port"],
                             cached_web["path"],
+                            host=probe_host,
                             timeout=3.0,
                         )
                         break
@@ -3731,7 +3758,7 @@ class AgentState:
                     if (now_mono - cached_ts) < WEB_PROBE_NEG_TTL:
                         continue
 
-                http_chk = probe_http_endpoint("http", hp, "/", timeout=3.0)
+                http_chk = probe_http_endpoint("http", hp, "/", host=probe_host, timeout=3.0)
                 if http_chk["ok"] and http_chk["code"] is not None:
                     w = {"port": hp, "scheme": "http", "path": "/"}
                     probed_updates[cache_key] = (w, now_mono)
@@ -3739,7 +3766,7 @@ class AgentState:
                     detected_check = http_chk
                     break
 
-                https_chk = probe_http_endpoint("https", hp, "/", timeout=3.0)
+                https_chk = probe_http_endpoint("https", hp, "/", host=probe_host, timeout=3.0)
                 if https_chk["ok"] and https_chk["code"] is not None:
                     w = {"port": hp, "scheme": "https", "path": "/"}
                     probed_updates[cache_key] = (w, now_mono)
@@ -3756,7 +3783,11 @@ class AgentState:
         if tcp_ports:
             hp = int(tcp_ports[0].get("host_port") or tcp_ports[0].get("port") or 0)
             if hp > 0:
-                return (sid, probe_tcp_port(hp, timeout=3.0), probed_updates)
+                return (
+                    sid,
+                    probe_tcp_port(hp, host=probe_host_for_bind(tcp_ports[0].get("bind")), timeout=3.0),
+                    probed_updates,
+                )
 
         # 4. Pure UDP or portless active daemon (e.g. WireGuard UDP 51820): mark healthy while socket/service is active
         if ports or svc.get("source") in ("systemd", "docker"):
