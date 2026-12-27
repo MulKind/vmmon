@@ -2,13 +2,14 @@ import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ssh2 from 'ssh2'
 
 const dir = mkdtempSync(join(tmpdir(), 'vmmon-'))
 process.env.VMMON_TEST_USERDATA = dir
+const cfgFile = join(dir, 'vmmon-config.json')
 const { store } = await import('../src/main/store.ts')
 const { manager } = await import('../src/main/manager.ts')
 const signers = await import('../src/main/cloudSigners.ts')
@@ -18,6 +19,7 @@ const port = (s: net.Server): number => (s.address() as net.AddressInfo).port
 const listen = (s: net.Server): Promise<void> => new Promise((r) => s.listen(0, '127.0.0.1', () => r()))
 const vm = (over = {}): never =>
   ({ id: 'v', name: 'v', kind: 'demo', host: 'h', port: 22, username: 'u', authType: 'password', password: 'ok', agentPort: 9527, ...over }) as never
+const disk = (): { vms: { password?: string }[] } => JSON.parse(readFileSync(cfgFile, 'utf8'))
 
 after(() => setTimeout(() => process.exit(), 200).unref())
 
@@ -36,6 +38,48 @@ describe('billing calendar', () => {
     assert.equal(cal(edge, 0).invoiceMonth, '202611')
     // January rolls back to the previous year
     assert.equal(cal(new Date('2027-01-05T00:00:00Z'), 0).prevMonth, '2026-12')
+  })
+})
+
+describe('config file recovery', () => {
+  it('keeps the damaged file and restores the last good backup', () => {
+    store.load()
+    store.upsertVm(vm())
+    store.load() // a clean start refreshes the backup
+    writeFileSync(cfgFile, readFileSync(cfgFile, 'utf8').slice(0, -5))
+    store.load()
+    assert.equal(store.vms.length, 1)
+    store.setTunnelPort('k', 21000)
+    assert.equal(disk().vms.length, 1)
+    assert.ok(readdirSync(dir).some((f) => f.includes('.corrupt-')))
+  })
+
+  it('treats valid JSON with a wrong shape as damaged and does not poison the backup', () => {
+    store.load()
+    writeFileSync(cfgFile, '{"version":1,"vms":{}}')
+    store.load()
+    assert.equal(store.vms.length, 1)
+    store.setTunnelPort('k', 21001)
+  })
+
+  it('writes ciphertext back unchanged when the keychain is unavailable', () => {
+    const before = disk().vms[0].password
+    const g = globalThis as { __decryptFails?: boolean }
+    g.__decryptFails = true
+    store.load()
+    g.__decryptFails = false
+    store.setTunnelPort('k', 21002)
+    assert.ok(before?.startsWith('enc:'))
+    assert.equal(disk().vms[0].password, before)
+  })
+
+  it('never carries preserved ciphertext over to a different host', () => {
+    const g = globalThis as { __decryptFails?: boolean }
+    g.__decryptFails = true
+    store.load()
+    g.__decryptFails = false
+    store.upsertVm(vm({ host: 'other', password: undefined }))
+    assert.equal(disk().vms[0].password, undefined)
   })
 })
 

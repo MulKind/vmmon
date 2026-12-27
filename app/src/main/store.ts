@@ -1,5 +1,5 @@
 import { app, safeStorage } from 'electron'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
 import { join } from 'path'
 import type {
   CloudBillingAccount,
@@ -129,19 +129,94 @@ function decrypt(v: string | undefined, onFail?: () => void): string | undefined
   }
 }
 
+/** Identity a VM secret belongs to. A preserved ciphertext is never written back for a different endpoint. */
+function vmBinding(vm: VmConfig): string {
+  return JSON.stringify([vm.host, vm.port || 22, vm.username || ''])
+}
+
+function cloudBinding(acc: CloudBillingAccount): string {
+  let origin = ''
+  try {
+    origin = new URL((acc.customApiUrl || '').trim()).origin
+  } catch {
+    /* not a custom API account */
+  }
+  return JSON.stringify([
+    acc.provider,
+    acc.awsAccessKeyId,
+    acc.azureTenantId,
+    acc.azureClientId,
+    acc.aliyunAccessKeyId,
+    acc.tencentSecretId,
+    acc.huaweiAccessKey,
+    origin
+  ])
+}
+
 class Store {
+  /** Ciphertext that could not be decrypted this session, keyed `vm|cloud:<id>:<field>`; written back unchanged. */
+  private undecrypted = new Map<string, { raw: string; binding: string }>()
+  /** Set when the on-disk config is unreadable AND could not be preserved; every save then throws. */
+  private saveBlockedReason: string | null = null
   private file = ''
   private data: StoreData = defaults()
   configWarnings: string[] = []
 
+  private parseConfigFile(path: string): StoreData {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as StoreData
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('config root is not an object')
+    if (parsed.vms !== undefined && !Array.isArray(parsed.vms)) throw new Error('config.vms is not an array')
+    return parsed
+  }
+
+  /** Keep a copy of an unreadable config before anything can overwrite it; block saving if that fails. */
+  private preserveDamagedConfig(): void {
+    if (!existsSync(this.file)) return
+    const keep = `${this.file}.corrupt-${Date.now()}`
+    try {
+      copyFileSync(this.file, keep)
+      try {
+        chmodSync(keep, 0o600)
+      } catch {
+        /* ignore on platforms without POSIX chmod */
+      }
+      this.configWarnings.push(`本地配置文件损坏或读取失败，原文件已保留为 ${keep}`)
+    } catch {
+      this.saveBlockedReason = '本地配置文件无法读取且无法备份。为避免覆盖原有数据，本次运行不会保存任何更改。'
+      this.configWarnings.push(this.saveBlockedReason)
+    }
+  }
+
+  /** Read the config; if it is damaged, keep a copy, then fall back to the last good backup, then to defaults (null). */
+  private readConfigWithRecovery(): StoreData | null {
+    const bak = this.file + '.bak'
+    if (!existsSync(this.file) && !existsSync(bak)) return null
+    try {
+      return this.parseConfigFile(this.file)
+    } catch (e) {
+      console.error('[store] failed to read config', e)
+    }
+    this.preserveDamagedConfig()
+    try {
+      const raw = this.parseConfigFile(bak)
+      this.configWarnings.push('已从上一次的有效备份恢复配置，最近一次启动后的更改可能丢失。')
+      return raw
+    } catch {
+      this.configWarnings.push('没有可用的配置备份，已使用默认配置。')
+      return null
+    }
+  }
+
   load(): void {
     this.configWarnings = []
+    this.undecrypted.clear()
+    this.saveBlockedReason = null
     const dir = app.getPath('userData')
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.file = join(dir, 'vmmon-config.json')
-    if (existsSync(this.file)) {
+    const raw = this.readConfigWithRecovery()
+    if (raw) {
       try {
-        const raw = JSON.parse(readFileSync(this.file, 'utf8')) as StoreData
         const d = defaults()
         let failedVmSecrets = 0
         let failedBillingSecret = false
@@ -159,6 +234,7 @@ class Store {
             for (const f of SECRET_FIELDS) {
               out[f] = decrypt(vm[f], () => {
                 failedVmSecrets++
+                this.undecrypted.set(`vm:${out.id}:${f}`, { raw: vm[f] as string, binding: vmBinding(out) })
               })
             }
             return out
@@ -179,6 +255,7 @@ class Store {
                 for (const f of CLOUD_SECRET_FIELDS) {
                   out[f] = decrypt(acc[f], () => {
                     failedBillingSecret = true
+                    this.undecrypted.set(`cloud:${out.id}:${f}`, { raw: acc[f] as string, binding: cloudBinding(out) })
                   })
                 }
                 return out
@@ -240,19 +317,45 @@ class Store {
           console.warn('[store]', msg)
           this.configWarnings.push(msg)
         }
+        // Refresh the backup only from a config that loaded completely
+        if (existsSync(this.file) && !this.configWarnings.some((w) => w.includes('.corrupt-'))) {
+          try {
+            copyFileSync(this.file, this.file + '.bak')
+            try {
+              chmodSync(this.file + '.bak', 0o600)
+            } catch {
+              /* ignore on platforms without POSIX chmod */
+            }
+          } catch (e) {
+            console.warn('[store] could not update config backup', (e as Error).message)
+          }
+        }
       } catch (e) {
-        console.error('[store] failed to read config, using defaults', e)
-        this.configWarnings.push('本地配置文件损坏或读取失败，已回退为默认配置。')
+        console.error('[store] failed to load config, using defaults', e)
+        this.preserveDamagedConfig()
+        this.data = defaults()
+        this.configWarnings.push('配置内容无效，已回退为默认配置。')
       }
     }
   }
 
+  /** Encrypt a live secret, or write the preserved ciphertext back if it still belongs to the same endpoint. */
+  private secretForDisk(plain: string | undefined, key: string, binding: string): string | undefined {
+    if (plain) {
+      this.undecrypted.delete(key)
+      return encrypt(plain)
+    }
+    const kept = this.undecrypted.get(key)
+    return kept && kept.binding === binding ? kept.raw : undefined
+  }
+
   private save(data: StoreData = this.data): void {
+    if (this.saveBlockedReason) throw new Error(this.saveBlockedReason)
     const out: StoreData = {
       ...data,
       vms: data.vms.map((vm) => {
         const c: VmConfig = { ...vm }
-        for (const f of SECRET_FIELDS) if (c[f]) c[f] = encrypt(c[f] as string)
+        for (const f of SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `vm:${vm.id}:${f}`, vmBinding(vm))
         return c
       }),
       billing: {
@@ -263,7 +366,7 @@ class Store {
       },
       cloudBillingAccounts: (data.cloudBillingAccounts || []).map((acc) => {
         const c: CloudBillingAccount = { ...acc }
-        for (const f of CLOUD_SECRET_FIELDS) if (c[f]) c[f] = encrypt(c[f] as string)
+        for (const f of CLOUD_SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
         return c
       })
     }
@@ -335,6 +438,7 @@ class Store {
   deleteVm(id: string): void {
     this.data.vms = this.data.vms.filter((v) => v.id !== id)
     for (const k of Object.keys(this.data.tunnelPorts)) if (k.startsWith(id + '|')) delete this.data.tunnelPorts[k]
+    for (const f of SECRET_FIELDS) this.undecrypted.delete(`vm:${id}:${f}`)
     this.save()
   }
 
@@ -456,6 +560,7 @@ class Store {
     }
     this.save(nextData)
     this.data = nextData
+    for (const f of CLOUD_SECRET_FIELDS) this.undecrypted.delete(`cloud:${id}:${f}`)
   }
 
   get cloudBillingSummaries(): Record<string, CloudBillingSummary> {
