@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { CreditGrant } from '@shared/types'
 import type { Tab } from '../store'
-import { state, openVm, openBilling, isAllowedGcpSessionUrl, errMsg, toast } from '../store'
+import { state, openVm, openBilling, isAllowedGcpSessionUrl, reviveTunnelUrl, errMsg, toast } from '../store'
 import ServicePanel from './ServicePanel.vue'
 import Icon from './Icon.vue'
 
@@ -284,10 +284,46 @@ function go(): void {
   void wv.value?.loadURL(u)
 }
 
-function reload(): void {
-  errText.value = ''
-  wv.value?.reload()
+/** URL of the failed or current page; webview.getURL() is not reliable after a failed load. */
+let lastFailedUrl = ''
+
+async function reload(): Promise<void> {
+  const el = wv.value
+  if (!el) return
+  const hadError = Boolean(errText.value)
+  const cur = (hadError && lastFailedUrl) || el.getURL() || props.tab.url
+  try {
+    const next = await reviveTunnelUrl(props.tab, cur)
+    errText.value = ''
+    if (hadError || next !== cur) await el.loadURL(next).catch(() => {}) // did-fail-load reports the error
+    else el.reload()
+  } catch (e) {
+    toast('重新打开隧道失败: ' + errMsg(e), 'error')
+  }
 }
+
+/** Open the service again from its saved settings (scheme / port / path may have changed). */
+async function reopenFromSettings(): Promise<void> {
+  if (!props.tab.svcId) return
+  try {
+    const r = await window.api.openService(props.tab.vmId, props.tab.svcId)
+    errText.value = ''
+    await wv.value?.loadURL(r.url).catch(() => {})
+  } catch (e) {
+    toast('重新打开失败: ' + errMsg(e), 'error')
+  }
+}
+
+// After an SSH reconnect the old tunnel is gone. Reopen it at once; reload only a page that already failed,
+// so a form the user is filling in is not lost.
+watch(
+  () => (props.tab.vmId ? state.statuses[props.tab.vmId]?.state : undefined),
+  (now, prev) => {
+    if (now !== 'connected' || prev === 'connected' || !props.tab.tunnelSvcId) return
+    if (errText.value) void reload()
+    else void reviveTunnelUrl(props.tab, wv.value?.getURL() || props.tab.url).catch(() => {})
+  }
+)
 
 function openExt(): void {
   void window.api.openExternal(addr.value)
@@ -318,10 +354,11 @@ onMounted(() => {
     syncNav()
   })
   el.addEventListener('did-fail-load', (e: Event) => {
-    const ev = e as unknown as { errorCode: number; errorDescription: string; isMainFrame: boolean }
+    const ev = e as unknown as { errorCode: number; errorDescription: string; isMainFrame: boolean; validatedURL?: string }
     if (ev.errorCode === -3 || !ev.isMainFrame) return // -3 = ERR_ABORTED
     loading.value = false
     props.tab.loading = false
+    lastFailedUrl = ev.validatedURL || addr.value
     errText.value = `${ev.errorDescription} (${ev.errorCode})`
   })
 })
@@ -398,7 +435,7 @@ onBeforeUnmount(() => {
       </div>
 
       <aside v-if="tab.svcId && showSide" class="side">
-        <ServicePanel :vm-id="tab.vmId" :svc-id="tab.svcId" compact hide-open />
+        <ServicePanel :vm-id="tab.vmId" :svc-id="tab.svcId" compact hide-open @override-saved="reopenFromSettings" />
       </aside>
     </div>
   </div>

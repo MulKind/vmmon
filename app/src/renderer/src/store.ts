@@ -29,6 +29,8 @@ export interface Tab {
   tabType: 'browser' | 'terminal'
   vmId: string
   svcId: string | null
+  /** Service whose SSH tunnel serves this tab; unlike svcId it is kept on popup tabs */
+  tunnelSvcId?: string
   title: string
   url: string
   partition: string
@@ -287,6 +289,7 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void> 
       tabType: 'browser',
       vmId,
       svcId: svc.id,
+      tunnelSvcId: svc.id,
       title: `${r.title} · ${vm?.name ?? ''}`,
       url: r.url,
       partition: r.partition,
@@ -299,6 +302,29 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void> 
   } finally {
     pendingServiceTabs.delete(key)
   }
+}
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Reopen the SSH tunnel behind a tab (tunnels die with the SSH session) and return the URL to load.
+ * The page the user is on is kept; only scheme and local port follow the new tunnel.
+ */
+export async function reviveTunnelUrl(tab: Tab, currentUrl: string): Promise<string> {
+  if (!tab.tunnelSvcId || !isLoopbackUrl(currentUrl)) return currentUrl
+  const r = await window.api.openService(tab.vmId, tab.tunnelSvcId)
+  if (!isLoopbackUrl(r.url)) return r.url
+  const next = new URL(currentUrl)
+  const base = new URL(r.url)
+  next.protocol = base.protocol
+  next.host = base.host
+  return next.toString()
 }
 
 const MAX_BROWSER_TABS = 24

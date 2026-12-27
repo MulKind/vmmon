@@ -10,7 +10,7 @@ const props = withDefaults(
   defineProps<{ vmId: string; svcId: string; compact?: boolean; hideOpen?: boolean; showPin?: boolean; pinned?: boolean }>(),
   { compact: false, hideOpen: false, showPin: false, pinned: false }
 )
-const emit = defineEmits<{ close: []; togglePin: [] }>()
+const emit = defineEmits<{ close: []; togglePin: []; overrideSaved: [] }>()
 
 const svc = computed(() => (state.services[props.vmId] || []).find((s) => s.id === props.svcId))
 const vm = computed(() => vmById(props.vmId))
@@ -96,6 +96,7 @@ async function saveOv(): Promise<void> {
   try {
     await window.api.setOverride(props.vmId, props.svcId, clean)
     toast('已保存', 'ok')
+    emit('overrideSaved')
   } catch (e) {
     toast(errMsg(e), 'error')
   }
@@ -106,6 +107,7 @@ async function resetOverride(): Promise<void> {
   Object.keys(ov).forEach((k) => delete (ov as Record<string, unknown>)[k])
   ov.openMode = 'tunnel'
   toast('已恢复默认', 'ok')
+  emit('overrideSaved')
 }
 
 const canControl = computed(() => svc.value && (svc.value.source === 'docker' || svc.value.source === 'systemd'))
