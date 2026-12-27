@@ -945,6 +945,10 @@ if (!gotLock) {
     terminalManager.closeAll()
   })
 
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.klind.vmmon')
+  }
+
   app.whenReady().then(() => {
     Menu.setApplicationMenu(null)
     hardenSessionPermissions(session.defaultSession)
