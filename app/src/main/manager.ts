@@ -20,6 +20,8 @@ import type {
 } from '@shared/types'
 
 const AGENT_FILES = ['vmmon_agent.py', 'install.sh', 'uninstall.sh', 'vmmon-agent.service']
+const METRIC_SUSTAIN_MS = 60_000
+const SERVICE_DOWN_SUSTAIN_MS = 20_000
 
 export function agentDir(): string {
   const candidates = [
@@ -54,6 +56,8 @@ class VmRuntime {
   private attachSeq = 0
   private activeAttach: { gen: number; seq: number } | null = null
   private wasConnected = false
+  private metricAlertSince = new Map<string, number>()
+  private serviceDownSince = new Map<string, number>()
 
   constructor(
     public vm: VmConfig,
@@ -116,7 +120,13 @@ class VmRuntime {
     this.session?.end()
     this.session = null
     this.activeAttach = null
+    this.clearAlertTimers()
     this.setStatus('disconnected')
+  }
+
+  private clearAlertTimers(): void {
+    this.metricAlertSince.clear()
+    this.serviceDownSince.clear()
   }
 
   private clearTimers(): void {
@@ -167,6 +177,7 @@ class VmRuntime {
     this.session?.end()
     this.session = null
     this.activeAttach = null
+    this.clearAlertTimers()
 
     if (this.vm.kind === 'demo') {
       this.setStatus('connecting')
@@ -226,6 +237,7 @@ class VmRuntime {
       this.agent = null
       this.session = null
       this.activeAttach = null
+      this.clearAlertTimers()
       if (!this.stopped) {
         this.setStatus('error', 'SSH 连接已断开，正在重连…')
         this.scheduleReconnect(closeGen)
@@ -352,7 +364,7 @@ class VmRuntime {
     this.startPolling()
   }
 
-  private async pollMetrics(): Promise<void> {
+  private async pollMetrics(now = Date.now()): Promise<void> {
     // B3: Bind poll in-flight guard and write-back check to both generation AND current AgentClient identity
     const agent = this.vm.kind === 'demo' ? null : this.agent
     if (this.vm.kind !== 'demo' && !agent) return
@@ -372,7 +384,25 @@ class VmRuntime {
       this.mgr.emit('metrics', this.vm.id, m)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
         const alerts = evaluateVmMetricAlerts(this.vm.id, this.vm.name, m, store.settings.vmAlertRules)
-        for (const a of alerts) notificationHub.notify(a)
+        const activeSustained = new Set<string>()
+        for (const a of alerts) {
+          if (a.key.endsWith(':cpu-high') || a.key.endsWith(':mem-high')) {
+            activeSustained.add(a.key)
+            const since = this.metricAlertSince.get(a.key)
+            if (since === undefined) {
+              this.metricAlertSince.set(a.key, now)
+            } else if (now - since >= METRIC_SUSTAIN_MS) {
+              notificationHub.notify(a)
+            }
+          } else {
+            notificationHub.notify(a)
+          }
+        }
+        for (const k of [...this.metricAlertSince.keys()]) {
+          if (!activeSustained.has(k)) this.metricAlertSince.delete(k)
+        }
+      } else {
+        this.metricAlertSince.clear()
       }
     } catch (e) {
       if (!isSameOwner()) return
@@ -392,7 +422,7 @@ class VmRuntime {
     }
   }
 
-  async pollServices(): Promise<void> {
+  async pollServices(now = Date.now()): Promise<void> {
     const agent = this.vm.kind === 'demo' ? null : this.agent
     if (this.vm.kind !== 'demo' && !agent) return
     const token = agent || this
@@ -412,7 +442,20 @@ class VmRuntime {
         const overrides = this.vm.serviceOverrides || {}
         const visible = list.filter((s) => !overrides[s.id]?.hidden)
         const alerts = evaluateServiceAlerts(this.vm.id, this.vm.name, visible, store.settings.vmAlertRules)
-        for (const a of alerts) notificationHub.notify(a)
+        const activeDown = new Set(alerts.map((a) => a.key))
+        for (const k of [...this.serviceDownSince.keys()]) {
+          if (!activeDown.has(k)) this.serviceDownSince.delete(k)
+        }
+        for (const a of alerts) {
+          const since = this.serviceDownSince.get(a.key)
+          if (since === undefined) {
+            this.serviceDownSince.set(a.key, now)
+          } else if (now - since >= SERVICE_DOWN_SUSTAIN_MS) {
+            notificationHub.notify(a)
+          }
+        }
+      } else {
+        this.serviceDownSince.clear()
       }
     } catch (e) {
       if (!isSameOwner()) return

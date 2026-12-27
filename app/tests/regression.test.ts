@@ -160,7 +160,7 @@ describe('vm and service alerts', () => {
         stop: () => void
         stopped: boolean
         agent: { get: () => Promise<unknown>; destroy: () => void } | null
-        pollServices: () => Promise<void>
+        pollServices: (now?: number) => Promise<void>
       }
       rt.stop()
       rt.stopped = false
@@ -173,7 +173,8 @@ describe('vm and service alerts', () => {
           ]
         })
       }
-      await rt.pollServices()
+      await rt.pollServices(100_000)
+      await rt.pollServices(120_000)
       assert.deepEqual(
         sent.map((s) => s.key),
         ['svc:b2-vm:docker:visible-svc:down']
@@ -182,6 +183,92 @@ describe('vm and service alerts', () => {
       notificationHub.off('notify', onNotify)
       store.settings.vmAlertRules = prevRules
       manager.deleteVm('b2-vm')
+    }
+  })
+
+  it('requires sustained duration for CPU/memory (60s) and service-down (20s) and resets on recovery/disconnect (B3)', async () => {
+    const sent: { key: string }[] = []
+    const onNotify = (ev: { key: string }): void => {
+      sent.push(ev)
+    }
+    notificationHub.setConfigProvider(() => ({ enabled: true, defaultCooldownMs: 1 }))
+    notificationHub.clearCooldown()
+    notificationHub.on('notify', onNotify)
+    const prevRules = store.settings.vmAlertRules
+    store.settings.vmAlertRules = {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 90,
+      alertOnOffline: false,
+      alertOnServiceDown: true
+    }
+    try {
+      manager.saveVm(vm({ id: 'b3-vm', name: 'b3-vm', kind: 'ssh' }))
+      const rt = manager.rt('b3-vm') as unknown as {
+        stop: () => void
+        stopped: boolean
+        agent: { get: (path: string) => Promise<unknown>; destroy: () => void } | null
+        pollMetrics: (now?: number) => Promise<void>
+        pollServices: (now?: number) => Promise<void>
+      }
+      rt.stop()
+      rt.stopped = false
+
+      let cpuPct = 95
+      let memPct = 95
+      let svcHealth = 'down'
+      const mockAgent = {
+        destroy: () => {},
+        get: async (path: string) => {
+          if (path.includes('metrics')) {
+            return { ts: 1, cpu: { percent: cpuPct }, mem: { percent: memPct }, disks: [], net: { rx_bps: 0, tx_bps: 0 }, disk_io: { read_bps: 0, write_bps: 0 }, load: [0, 0, 0] }
+          }
+          return {
+            services: [{ id: 'docker:api', name: 'api', display_name: 'API', health: svcHealth, status: 'running' }]
+          }
+        }
+      }
+      rt.agent = mockAgent
+
+      // Brief CPU/mem spike + recovery resets the 60s timer
+      await rt.pollMetrics(10_000)
+      await rt.pollMetrics(40_000)
+      assert.equal(sent.length, 0)
+      cpuPct = 20
+      memPct = 20
+      await rt.pollMetrics(45_000) // recovered -> clears start times
+      cpuPct = 96
+      memPct = 96
+      await rt.pollMetrics(50_000) // fresh start at 50_000
+      await rt.pollMetrics(109_000) // 59s -> still not sustained
+      assert.equal(sent.length, 0)
+      await rt.pollMetrics(110_000) // 60s -> triggers both CPU and memory alerts
+      assert.deepEqual(
+        sent.map((s) => s.key).sort(),
+        ['vm:b3-vm:cpu-high', 'vm:b3-vm:mem-high']
+      )
+
+      // Service down must persist 20s and resets on disconnect (stop)
+      sent.length = 0
+      await rt.pollServices(200_000)
+      await rt.pollServices(219_000)
+      assert.equal(sent.length, 0)
+      rt.stop() // disconnect clears timers
+      rt.stopped = false
+      rt.agent = mockAgent
+      await rt.pollServices(225_000) // fresh start after disconnect
+      await rt.pollServices(244_000) // only 19s since reconnect
+      assert.equal(sent.length, 0)
+      await rt.pollServices(245_000) // 20s sustained -> fires
+      assert.deepEqual(
+        sent.map((s) => s.key),
+        ['svc:b3-vm:docker:api:down']
+      )
+    } finally {
+      notificationHub.off('notify', onNotify)
+      store.settings.vmAlertRules = prevRules
+      manager.deleteVm('b3-vm')
     }
   })
 })
