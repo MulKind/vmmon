@@ -22,6 +22,7 @@ import {
   validateBqProjectId
 } from './coreLogic'
 import {
+  billingCalendar,
   computeBudgetStatus,
   evaluateBillingAlerts,
   mergeCloudBillingSecrets,
@@ -45,21 +46,16 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : 0
 }
 
+/** Billing time zones as UTC offsets in minutes */
+const UTC_BILLING = 0
+const CHINA_BILLING = 480
+
 function isoDate(d: Date): string {
   return d.toISOString().slice(0, 10)
 }
 
 function currentYearMonth(d = new Date()): string {
   return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`
-}
-
-function currentDashMonth(d = new Date()): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-}
-
-function prevDashMonth(d = new Date()): string {
-  const p = new Date(d.getFullYear(), d.getMonth() - 1, 1)
-  return `${p.getFullYear()}-${String(p.getMonth() + 1).padStart(2, '0')}`
 }
 
 function toGcpConfig(acc: CloudBillingAccount): GcpBillingConfig {
@@ -163,22 +159,19 @@ async function awsCeRequest(
 }
 
 async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
-  const now = new Date()
-  const tomorrow = new Date(now.getTime() + 86400_000)
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-  const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1)
-  const thirtyDaysAgo = new Date(now.getTime() - 29 * 86400_000)
-  const queryStart = thirtyDaysAgo < prevMonthStart ? thirtyDaysAgo : prevMonthStart
+  const cal = billingCalendar(new Date(), UTC_BILLING)
+  // ISO dates sort lexicographically
+  const queryStart = cal.thirtyDaysAgo < cal.prevMonthStart ? cal.thirtyDaysAgo : cal.prevMonthStart
 
   // Minimize Cost Explorer API calls ($0.01/request): 2 calls total (daily trend + current-month service breakdown)
   const [dailyRes, svcRes] = await Promise.all([
     awsCeRequest(acc, 'GetCostAndUsage', {
-      TimePeriod: { Start: isoDate(queryStart), End: isoDate(tomorrow) },
+      TimePeriod: { Start: queryStart, End: cal.tomorrow },
       Granularity: 'DAILY',
       Metrics: ['UnblendedCost', 'NetUnblendedCost']
     }),
     awsCeRequest(acc, 'GetCostAndUsage', {
-      TimePeriod: { Start: isoDate(monthStart), End: isoDate(tomorrow) },
+      TimePeriod: { Start: cal.monthStart, End: cal.tomorrow },
       Granularity: 'MONTHLY',
       Metrics: ['UnblendedCost', 'NetUnblendedCost'],
       GroupBy: [{ Type: 'DIMENSION', Key: 'SERVICE' }]
@@ -192,8 +185,8 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
   }
 
   const dailyList = (dailyRes.ResultsByTime as CeResultItem[]) || []
-  const curMonthPrefix = currentDashMonth(now)
-  const prevMonthPrefix = prevDashMonth(now)
+  const curMonthPrefix = cal.month
+  const prevMonthPrefix = cal.prevMonth
 
   let currency = (acc.currency || 'USD').toUpperCase()
   let monthGross = 0
@@ -201,7 +194,7 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
   let prevMonthGross = 0
   let prevMonthNet = 0
   const dailyTrend: CloudBillingSummary['dailyTrend'] = []
-  const trendStartIso = isoDate(thirtyDaysAgo)
+  const trendStartIso = cal.thirtyDaysAgo
 
   for (const item of dailyList) {
     const dt = item.TimePeriod?.Start || ''
@@ -257,7 +250,7 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
     fetchedAt: Date.now(),
     mode: 'bigquery',
     currency,
-    invoiceMonth: currentYearMonth(now),
+    invoiceMonth: cal.invoiceMonth,
     account: {
       name: `aws/${acc.name}`,
       displayName: `AWS Cost Explorer (${acc.awsRegion || 'us-east-1'})`,
@@ -327,9 +320,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
   if (!subId) throw new Error('请填写 Azure Subscription ID')
   const token = await getAzureAccessToken(acc)
 
-  const now = new Date()
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-  const thirtyDaysAgo = new Date(now.getTime() - 29 * 86400_000)
+  const cal = billingCalendar(new Date(), UTC_BILLING)
   const queryUrl = `https://management.azure.com/subscriptions/${encodeURIComponent(subId)}/providers/Microsoft.CostManagement/query?api-version=2023-11-01`
 
   const runQuery = async (payload: Record<string, unknown>): Promise<{ columns: { name: string }[]; rows: unknown[][] }> => {
@@ -350,7 +341,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
     runQuery({
       type: 'ActualCost',
       timeframe: 'Custom',
-      timePeriod: { from: `${isoDate(thirtyDaysAgo)}T00:00:00Z`, to: `${isoDate(now)}T23:59:59Z` },
+      timePeriod: { from: `${cal.thirtyDaysAgo}T00:00:00Z`, to: `${cal.today}T23:59:59Z` },
       dataset: {
         granularity: 'Daily',
         aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } }
@@ -359,7 +350,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
     runQuery({
       type: 'ActualCost',
       timeframe: 'Custom',
-      timePeriod: { from: `${isoDate(monthStart)}T00:00:00Z`, to: `${isoDate(now)}T23:59:59Z` },
+      timePeriod: { from: `${cal.monthStart}T00:00:00Z`, to: `${cal.today}T23:59:59Z` },
       dataset: {
         granularity: 'None',
         aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
@@ -369,7 +360,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
   ])
 
   let currency = (acc.currency || 'USD').toUpperCase()
-  const curMonthPrefix = currentDashMonth(now)
+  const curMonthPrefix = cal.month
   let monthGross = 0
   const dailyTrend: CloudBillingSummary['dailyTrend'] = []
 
@@ -414,7 +405,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
     fetchedAt: Date.now(),
     mode: 'bigquery',
     currency,
-    invoiceMonth: currentYearMonth(now),
+    invoiceMonth: cal.invoiceMonth,
     account: {
       name: `subscriptions/${subId}`,
       displayName: `Azure 订阅 (${subId.slice(0, 8)}…)`,
@@ -478,9 +469,9 @@ async function aliyunBssCall(
 }
 
 async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
-  const now = new Date()
-  const curCycle = currentDashMonth(now)
-  const prevCycle = prevDashMonth(now)
+  const cal = billingCalendar(new Date(), CHINA_BILLING)
+  const curCycle = cal.month
+  const prevCycle = cal.prevMonth
   const warnings: string[] = []
 
   const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
@@ -547,7 +538,7 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
     ExpiryTime?: string
   }
   const rawCoupons = (((couponRes?.Data as { CashCoupon?: AliCoupon[] })?.CashCoupon) || []) as AliCoupon[]
-  const todayIso = isoDate(now)
+  const todayIso = cal.today
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
     const total = parseMoneyStr(c.NominalValue)
     const remaining = parseMoneyStr(c.Balance)
@@ -570,7 +561,7 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
   const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
 
-  const dayOfMonth = Math.max(1, now.getDate())
+  const dayOfMonth = cal.dayOfMonth
   const dailyBurnRate7d = monthGross / dayOfMonth
   const availablePool = totalCreditRemaining + cashBalance
   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
@@ -588,7 +579,7 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
     fetchedAt: Date.now(),
     mode: 'bigquery',
     currency,
-    invoiceMonth: currentYearMonth(now),
+    invoiceMonth: cal.invoiceMonth,
     account: {
       name: `aliyun/${acc.name}`,
       displayName: `阿里云账户 (${acc.aliyunAccessKeyId?.slice(0, 8)}***)`,
@@ -657,14 +648,11 @@ async function tencentBillingCall(
 }
 
 async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
-  const now = new Date()
-  const curMonth = currentDashMonth(now)
-  const prevMonth = prevDashMonth(now)
-  const monthStart = `${curMonth}-01 00:00:00`
-  const monthEnd = `${isoDate(now)} 23:59:59`
-  const prevEndDate = new Date(now.getFullYear(), now.getMonth(), 0)
-  const prevStart = `${prevMonth}-01 00:00:00`
-  const prevEnd = `${isoDate(prevEndDate)} 23:59:59`
+  const cal = billingCalendar(new Date(), CHINA_BILLING)
+  const monthStart = `${cal.monthStart} 00:00:00`
+  const monthEnd = `${cal.today} 23:59:59`
+  const prevStart = `${cal.prevMonthStart} 00:00:00`
+  const prevEnd = `${cal.prevMonthEnd} 23:59:59`
   const warnings: string[] = []
 
   const [balRes, curBillRes, prevBillRes, voucherRes] = await Promise.all([
@@ -723,7 +711,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
     EndTime?: string
   }[])
 
-  const todayIso = isoDate(now)
+  const todayIso = cal.today
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawVouchers.map((v, idx) => {
     const total = num(v.VoucherValue) / 100
     const remaining = num(v.VoucherBalance) / 100
@@ -755,7 +743,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
   const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
 
-  const dayOfMonth = Math.max(1, now.getDate())
+  const dayOfMonth = cal.dayOfMonth
   const dailyBurnRate7d = monthGross / dayOfMonth
   const availablePool = totalCreditRemaining + cashBalance
   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
@@ -764,7 +752,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
     fetchedAt: Date.now(),
     mode: 'bigquery',
     currency,
-    invoiceMonth: currentYearMonth(now),
+    invoiceMonth: cal.invoiceMonth,
     account: {
       name: `tencent/${acc.name}`,
       displayName: `腾讯云账户 (${acc.tencentSecretId?.slice(0, 8)}***)`,
@@ -839,9 +827,9 @@ function huaweiMeasureScale(measureId: unknown): number {
 }
 
 async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
-  const now = new Date()
-  const curCycle = currentDashMonth(now)
-  const prevCycle = prevDashMonth(now)
+  const cal = billingCalendar(new Date(), CHINA_BILLING)
+  const curCycle = cal.month
+  const prevCycle = cal.prevMonth
   const warnings: string[] = []
 
   const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
@@ -955,7 +943,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     measure_id?: number
   }
   const rawCoupons = (couponRes?.user_coupons as HwCoupon[]) || []
-  const todayIso = isoDate(now)
+  const todayIso = cal.today
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
     const scale = huaweiMeasureScale(c.measure_id)
     const total = Math.max(0, num(c.face_value) * scale)
@@ -989,7 +977,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
   const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
 
-  const dayOfMonth = Math.max(1, now.getDate())
+  const dayOfMonth = cal.dayOfMonth
   const dailyBurnRate7d = monthGross / dayOfMonth
   const availablePool = totalCreditRemaining + cashBalance
   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
@@ -1007,7 +995,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     fetchedAt: Date.now(),
     mode: 'bigquery',
     currency,
-    invoiceMonth: currentYearMonth(now),
+    invoiceMonth: cal.invoiceMonth,
     account: {
       name: `huawei/${acc.name}`,
       displayName: `华为云 (${acc.huaweiSite === 'intl' ? '国际站' : '中国站'} · ${acc.huaweiAccessKey?.slice(0, 8)}***)`,

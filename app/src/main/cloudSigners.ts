@@ -23,6 +23,51 @@ export function rfc3986Encode(str: string): string {
   return encodeURIComponent(str).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())
 }
 
+// ---------- Provider billing calendar ----------
+
+export interface BillingCalendar {
+  today: string
+  tomorrow: string
+  thirtyDaysAgo: string
+  monthStart: string
+  prevMonthStart: string
+  prevMonthEnd: string
+  /** YYYY-MM */
+  month: string
+  prevMonth: string
+  /** YYYYMM */
+  invoiceMonth: string
+  dayOfMonth: number
+}
+
+/**
+ * Calendar dates in the provider's billing time zone, independent of the PC's time zone.
+ * AWS and Azure bill in UTC (0); Aliyun, Tencent and Huawei (including International site) bill in UTC+8 (480).
+ */
+export function billingCalendar(now: Date, utcOffsetMinutes: number): BillingCalendar {
+  const DAY = 86400_000
+  // Shift once, then only ever use UTC getters / toISOString on the shifted value
+  const s = new Date(now.getTime() + utcOffsetMinutes * 60_000)
+  const iso = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
+  const y = s.getUTCFullYear()
+  const m = s.getUTCMonth()
+  const monthStartMs = Date.UTC(y, m, 1)
+  const prevStart = iso(Date.UTC(y, m - 1, 1))
+  const today = iso(s.getTime())
+  return {
+    today,
+    tomorrow: iso(s.getTime() + DAY),
+    thirtyDaysAgo: iso(s.getTime() - 29 * DAY),
+    monthStart: iso(monthStartMs),
+    prevMonthStart: prevStart,
+    prevMonthEnd: iso(monthStartMs - DAY),
+    month: today.slice(0, 7),
+    prevMonth: prevStart.slice(0, 7),
+    invoiceMonth: today.slice(0, 7).replace('-', ''),
+    dayOfMonth: s.getUTCDate()
+  }
+}
+
 // ---------- AWS Signature Version 4 ----------
 
 export interface AwsV4SignInput {

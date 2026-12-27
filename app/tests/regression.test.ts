@@ -11,6 +11,7 @@ const dir = mkdtempSync(join(tmpdir(), 'vmmon-'))
 process.env.VMMON_TEST_USERDATA = dir
 const { store } = await import('../src/main/store.ts')
 const { manager } = await import('../src/main/manager.ts')
+const signers = await import('../src/main/cloudSigners.ts')
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 const port = (s: net.Server): number => (s.address() as net.AddressInfo).port
@@ -19,6 +20,24 @@ const vm = (over = {}): never =>
   ({ id: 'v', name: 'v', kind: 'demo', host: 'h', port: 22, username: 'u', authType: 'password', password: 'ok', agentPort: 9527, ...over }) as never
 
 after(() => setTimeout(() => process.exit(), 200).unref())
+
+describe('billing calendar', () => {
+  it('does not depend on the PC time zone and respects the provider offset', () => {
+    const cal = (signers as never as { billingCalendar: (d: Date, o: number) => Record<string, unknown> }).billingCalendar
+    const utc = cal(new Date('2026-12-27T15:00:00Z'), 0)
+    assert.equal(utc.monthStart, '2026-12-01')
+    assert.equal(utc.prevMonthStart, '2026-11-01')
+    assert.equal(utc.prevMonthEnd, '2026-11-30')
+    assert.equal(utc.tomorrow, '2026-12-28')
+    // 06:00 on 1 December in Beijing is still 30 November in UTC
+    const edge = new Date('2026-11-30T22:00:00Z')
+    assert.equal(cal(edge, 480).monthStart, '2026-12-01')
+    assert.equal(cal(edge, 480).today, '2026-12-01')
+    assert.equal(cal(edge, 0).invoiceMonth, '202611')
+    // January rolls back to the previous year
+    assert.equal(cal(new Date('2027-01-05T00:00:00Z'), 0).prevMonth, '2026-12')
+  })
+})
 
 describe('silent SSH link', () => {
   it('reports an error quickly, reconnects, and lets a service tunnel be reopened on the same URL', { timeout: 90_000 }, async () => {
