@@ -516,6 +516,7 @@ async function applySettingsSideEffects(old: Settings, next: Settings): Promise<
     try {
       app.setLoginItemSettings({
         openAtLogin: Boolean(next.launchAtLogin),
+        path: process.env.PORTABLE_EXECUTABLE_FILE ?? process.execPath,
         args: next.startMinimized ? ['--minimized'] : []
       })
     } catch (err) {
