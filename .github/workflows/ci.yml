@@ -34,6 +34,9 @@ jobs:
       - name: Run TypeScript & Vue typecheck
         working-directory: app
         run: npm run typecheck
+      - name: Build desktop bundle
+        working-directory: app
+        run: npm run build
       - name: Run desktop unit tests
         working-directory: app
         run: npm test
