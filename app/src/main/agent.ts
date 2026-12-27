@@ -143,6 +143,7 @@ export class AgentClient {
       const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body))
       let gotResponse = false
       let settled = false
+      let hardTimer: NodeJS.Timeout | null = null
       const controller = new AbortController()
       const deadlineMs = Date.now() + timeoutMs
 
@@ -150,6 +151,7 @@ export class AgentClient {
         if (settled) return
         settled = true
         clearTimeout(overallTimer)
+        if (hardTimer) clearTimeout(hardTimer)
         controller.abort()
         reject(err)
       }
@@ -157,6 +159,7 @@ export class AgentClient {
         if (settled) return
         settled = true
         clearTimeout(overallTimer)
+        if (hardTimer) clearTimeout(hardTimer)
         resolve(val)
       }
 
@@ -218,8 +221,12 @@ export class AgentClient {
 
       // Overall request deadline covers both relay-slot queue wait and HTTP response time
       const overallTimer = setTimeout(() => {
+        const err = new Error(`Agent 请求超时: ${path}`)
         controller.abort()
-        req.destroy(new Error(`Agent 请求超时: ${path}`))
+        req.destroy(err)
+        // An ssh2 Channel only emits 'close' after the peer confirms, so on a dead link req 'error' never
+        // fires. Settle here ourselves. The short grace keeps RELAY_SLOT_EXHAUSTED winning when it applies.
+        hardTimer = setTimeout(() => finishReject(err), 250)
       }, timeoutMs)
 
       req.on('timeout', () => {

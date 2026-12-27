@@ -1,0 +1,91 @@
+import { after, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import net from 'node:net'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import ssh2 from 'ssh2'
+
+const dir = mkdtempSync(join(tmpdir(), 'vmmon-'))
+process.env.VMMON_TEST_USERDATA = dir
+const { store } = await import('../src/main/store.ts')
+const { manager } = await import('../src/main/manager.ts')
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+const port = (s: net.Server): number => (s.address() as net.AddressInfo).port
+const listen = (s: net.Server): Promise<void> => new Promise((r) => s.listen(0, '127.0.0.1', () => r()))
+const vm = (over = {}): never =>
+  ({ id: 'v', name: 'v', kind: 'demo', host: 'h', port: 22, username: 'u', authType: 'password', password: 'ok', agentPort: 9527, ...over }) as never
+
+after(() => setTimeout(() => process.exit(), 200).unref())
+
+describe('silent SSH link', () => {
+  it('reports an error quickly, reconnects, and lets a service tunnel be reopened on the same URL', { timeout: 90_000 }, async () => {
+    store.load()
+    const web = http.createServer((_q, r) => r.end('panel'))
+    await listen(web)
+    const svc = {
+      id: 'docker:g', name: 'g', display_name: 'G', kind: 'grafana', status: 'running', health: 'healthy',
+      ports: [{ port: port(web), host_port: port(web), proto: 'tcp', bind: '127.0.0.1' }],
+      web: { port: port(web), scheme: 'http', path: '/' }
+    }
+    const agent = http.createServer((q, r) => {
+      const u = q.url || ''
+      r.end(JSON.stringify(u.includes('services') ? { services: [svc] } : u.includes('info') ? { agent_version: 'x' } : { ts: 1 }))
+    })
+    await listen(agent)
+    const key = ssh2.utils.generateKeyPairSync('ed25519')
+    const sshd = new ssh2.Server({ hostKeys: [key.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (a) => a.accept())
+      c.on('ready', () => {
+        c.on('tcpip', (accept, reject, i) => {
+          const s = net.connect(i.destPort, i.destIP, () => {
+            const ch = accept()
+            ch.on('error', () => {})
+            ch.pipe(s).pipe(ch)
+          })
+          s.on('error', () => reject?.())
+        })
+      })
+    })
+    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
+    // TCP relay that can drop every byte of one connection without closing it
+    let conns = 0
+    const silent = new Set<number>()
+    const relay = net.createServer({ allowHalfOpen: true }, (a) => {
+      const id = ++conns
+      const b = net.connect((sshd.address() as net.AddressInfo).port, '127.0.0.1')
+      a.on('data', (d) => silent.has(id) || b.write(d))
+      b.on('data', (d) => silent.has(id) || a.write(d))
+      a.on('error', () => {})
+      b.on('error', () => {})
+    })
+    await listen(relay)
+
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    const log: { state: string; at: number }[] = []
+    let t0 = Date.now()
+    manager.on('status', (s: { state: string }) => log.push({ state: s.state, at: Date.now() - t0 }))
+    manager.saveVm(vm({ id: 'ssh', kind: 'ssh', host: '127.0.0.1', port: port(relay), agentToken: 't', agentPort: port(agent) }))
+    await sleep(2500)
+    const opened = await manager.openService('ssh', 'docker:g')
+    assert.equal((await fetch(opened.url)).status, 200)
+
+    log.length = 0
+    t0 = Date.now()
+    silent.add(conns)
+    while (Date.now() - t0 < 55_000 && !log.some((s) => s.state === 'connected')) await sleep(250)
+    const err = log.find((s) => s.state === 'error')
+    const ok = log.find((s) => s.state === 'connected')
+    console.log(`error after ${err?.at} ms, reconnected after ${ok?.at} ms`)
+    assert.ok(err && err.at < 25_000, 'error state must appear within 25 s')
+    assert.ok(ok, 'must reconnect within 55 s')
+
+    await sleep(500)
+    const again = await manager.openService('ssh', 'docker:g')
+    assert.equal(again.url, opened.url)
+    assert.equal((await fetch(again.url)).status, 200)
+  })
+})

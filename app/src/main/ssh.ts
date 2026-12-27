@@ -22,6 +22,7 @@ const MAX_EXEC_RELAY_SERVICE_CHANNELS = 3
 const MAX_RELAY_WAITERS = 32
 const RELAY_WAIT_TIMEOUT_MS = 10_000
 const MAX_RELAY_STDERR_BYTES = 2048
+const END_GRACE_MS = 2000
 
 /** Open a raw TCP socket to host:port through an HTTP CONNECT or SOCKS5 proxy (or directly). */
 export function proxySocket(proxy: ProxySettings, host: string, port: number, timeoutMs = 15000): Promise<net.Socket> {
@@ -154,6 +155,8 @@ export class SshSession extends EventEmitter {
   connected = false
   forwardMode: 'unknown' | 'direct-tcpip' | 'exec-relay'
   private closed = false
+  /** Transport below ssh2; needed because Client.destroy() is a no-op once Client.end() was called. */
+  private rawSock: net.Socket | null = null
   private tunnels = new Map<string, Tunnel>()
   private pendingTunnels = new Map<string, { remoteHost: string; remotePort: number; promise: Promise<Tunnel> }>()
   private activeRelays = 0
@@ -319,6 +322,11 @@ export class SshSession extends EventEmitter {
     onPinFingerprint?: (fp: string) => void
   ): Promise<void> {
     const sock = await proxySocket(useProxy, vm.host, vm.port || 22)
+    if (this.closed) {
+      sock.destroy()
+      throw new Error('SSH 会话已关闭')
+    }
+    this.rawSock = sock
     let mismatchError: Error | null = null
     let pendingPin: string | null = null
 
@@ -995,5 +1003,13 @@ export class SshSession extends EventEmitter {
       /* ignore */
     }
     this.connected = false
+    // Client.end() also stops ssh2 keepalive. If the peer never answers the FIN, 'close' would never fire
+    // and VmRuntime would never reconnect, so force the transport down after a short grace period.
+    const sock = this.rawSock
+    if (sock && !sock.destroyed) {
+      const t = setTimeout(() => sock.destroy(), END_GRACE_MS)
+      t.unref?.()
+      sock.once('close', () => clearTimeout(t))
+    }
   }
 }
