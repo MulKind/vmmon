@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events'
-import { randomUUID } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { store } from './store'
 import {
   buildDemoBillingSummary,
@@ -282,6 +282,11 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
 
 const azureTokenCache = new Map<string, { token: string; expiresAt: number }>()
 
+export function azureTokenCacheKey(tenantId: string, clientId: string, clientSecret: string): string {
+  const secretHash = createHash('sha256').update(clientSecret).digest('hex').slice(0, 16)
+  return `${tenantId}:${clientId}:${secretHash}`
+}
+
 async function getAzureAccessToken(acc: CloudBillingAccount): Promise<string> {
   const tenantId = (acc.azureTenantId || '').trim()
   const clientId = (acc.azureClientId || '').trim()
@@ -289,7 +294,7 @@ async function getAzureAccessToken(acc: CloudBillingAccount): Promise<string> {
   if (!tenantId || !clientId || !clientSecret) {
     throw new Error('请填写 Azure Tenant ID、Client ID 与 Client Secret')
   }
-  const cacheKey = `${tenantId}:${clientId}`
+  const cacheKey = azureTokenCacheKey(tenantId, clientId, clientSecret)
   const cached = azureTokenCache.get(cacheKey)
   if (cached && Date.now() < cached.expiresAt - 120_000) return cached.token
 

@@ -12,7 +12,7 @@ process.env.VMMON_TEST_USERDATA = dir
 const cfgFile = join(dir, 'vmmon-config.json')
 const { store } = await import('../src/main/store.ts')
 const { manager } = await import('../src/main/manager.ts')
-const { cloudBillingManager } = await import('../src/main/cloudBilling.ts')
+const { azureTokenCacheKey, cloudBillingManager } = await import('../src/main/cloudBilling.ts')
 const { notificationHub } = await import('../src/main/notifier.ts')
 const signers = await import('../src/main/cloudSigners.ts')
 
@@ -126,6 +126,16 @@ describe('refreshAll', () => {
       notificationHub.off('notify', onNotify)
       cloudBillingManager.deleteAccount('b1-demo')
     }
+  })
+
+  it('includes a hash of clientSecret in Azure token cache keys without storing plaintext (B10)', () => {
+    const k1 = azureTokenCacheKey('tenant-a', 'client-a', 'secret-old')
+    const k2 = azureTokenCacheKey('tenant-a', 'client-a', 'secret-new')
+    const k1Again = azureTokenCacheKey('tenant-a', 'client-a', 'secret-old')
+    assert.equal(k1, k1Again)
+    assert.notEqual(k1, k2)
+    assert.ok(!k1.includes('secret-old'))
+    assert.ok(!k2.includes('secret-new'))
   })
 })
 
