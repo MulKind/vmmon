@@ -13,6 +13,7 @@ const cfgFile = join(dir, 'vmmon-config.json')
 const { store } = await import('../src/main/store.ts')
 const { manager } = await import('../src/main/manager.ts')
 const { cloudBillingManager } = await import('../src/main/cloudBilling.ts')
+const { notificationHub } = await import('../src/main/notifier.ts')
 const signers = await import('../src/main/cloudSigners.ts')
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -93,6 +94,38 @@ describe('refreshAll', () => {
     const r = (await cloudBillingManager.refreshAll()) as never as { attempted: number; failures: { accountId: string }[] }
     assert.equal(r.attempted, 1)
     assert.equal(r.failures[0].accountId, 'c')
+  })
+
+  it('applies a 24h cooldown to billing alerts across repeated refreshes (B1)', async () => {
+    const sent: { key: string; cooldownMs?: number }[] = []
+    const onNotify = (ev: { key: string; cooldownMs?: number }): void => {
+      sent.push(ev)
+    }
+    notificationHub.setConfigProvider(() => ({ enabled: true, defaultCooldownMs: 1 }))
+    notificationHub.clearCooldown()
+    notificationHub.on('notify', onNotify)
+    try {
+      await cloudBillingManager.saveAccount({
+        id: 'b1-demo',
+        name: 'B1 Demo',
+        provider: 'aws',
+        mode: 'demo',
+        currency: 'USD',
+        monthlyBudget: 1,
+        alertThresholds: [80, 100],
+        autoRefreshMinutes: 0,
+        creditGrants: []
+      } as never)
+      const firstCount = sent.length
+      assert.ok(firstCount >= 1, 'initial save should emit budget alert')
+      assert.ok(sent.every((e) => e.cooldownMs === 24 * 3600_000), 'billing alerts must use 24h cooldown')
+      await sleep(10)
+      await cloudBillingManager.refreshAccount('b1-demo')
+      assert.equal(sent.length, firstCount, 'subsequent refresh within 24h must not re-notify')
+    } finally {
+      notificationHub.off('notify', onNotify)
+      cloudBillingManager.deleteAccount('b1-demo')
+    }
   })
 })
 

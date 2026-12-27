@@ -1429,7 +1429,8 @@ export class CloudBillingManager extends EventEmitter {
           level: a.level,
           source: 'billing',
           title: a.title,
-          body: a.message
+          body: a.message,
+          cooldownMs: 24 * 3600_000
         })
       }
     }
