@@ -5,7 +5,7 @@ import { BarChart, LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { CloudBillingAccount, CloudBillingSummary, CloudProvider } from '@shared/types'
-import { state, openGcpConsoleTab, errMsg, toast } from '../store'
+import { state, billingTotalAccounts, openGcpConsoleTab, errMsg, toast } from '../store'
 import { fmtMoney } from '../util'
 import { readChartTheme } from '../theme/chart'
 import BillingHero, { type CurrencyHeroRow } from '../components/BillingHero.vue'
@@ -74,7 +74,7 @@ const selectedAccount = computed(() =>
 const bs = computed(() => (selectedAccount.value ? summariesMap.value[selectedAccount.value.id] || null : null))
 
 const currentMonthLabel = computed(() => {
-  const ym = bs.value?.invoiceMonth || Object.values(summariesMap.value)[0]?.invoiceMonth
+  const ym = bs.value?.invoiceMonth || billingTotalAccounts.value.map((a) => summariesMap.value[a.id]).find(Boolean)?.invoiceMonth
   if (ym && ym.length >= 6) return `${ym.slice(0, 4)}年${ym.slice(4, 6)}月`
   const now = new Date()
   return `${now.getFullYear()}年${String(now.getMonth() + 1).padStart(2, '0')}月`
@@ -85,7 +85,7 @@ const hasCriticalAlert = computed(() => state.budgetAlerts.some((a) => a.level =
 /** Strictly grouped per currency (no FX conversion). */
 const currencyHeroRows = computed<CurrencyHeroRow[]>(() => {
   const map = new Map<string, CurrencyHeroRow>()
-  for (const acc of accounts.value) {
+  for (const acc of billingTotalAccounts.value) {
     const s = summariesMap.value[acc.id]
     if (!s) continue
     const cur = (s.currency || acc.currency || 'USD').toUpperCase()

@@ -184,7 +184,12 @@ function updateTrayMenu(): void {
   }))
 
   const onlineCount = manager.statuses().filter((s) => s.state === 'connected').length
-  const summaries = Object.values(store.cloudBillingSummaries)
+  const accounts = store.cloudBillingAccounts
+  const hasReal = accounts.some((account) => account.mode !== 'demo')
+  const summaries = accounts
+    .filter((account) => !hasReal || account.mode !== 'demo')
+    .map((account) => store.cloudBillingSummaries[account.id])
+    .filter(Boolean)
   const currencyGroups = aggregateMultiCloudByCurrency(summaries)
   const alerts = cloudBillingManager.getAlerts()
   const alertPrefix = alerts.some((a) => a.level === 'critical')

@@ -123,6 +123,12 @@ export function vmById(id: string | null): VmConfig | undefined {
   return state.vms.find((v) => v.id === id)
 }
 
+// Keep demo accounts accessible in the table, but never mix them into real totals.
+export const billingTotalAccounts = computed(() => {
+  const real = state.cloudBillingAccounts.filter((account) => account.mode !== 'demo')
+  return real.length ? real : state.cloudBillingAccounts
+})
+
 export const selectedVm = computed(() => vmById(state.selectedVm))
 
 export function visibleServices(vmId: string): Service[] {

@@ -305,3 +305,27 @@ it('E3: chart selection falls back as configured history shrinks, including sub-
   assert.equal(vm.effectiveWindow.value, null)
   stop()
 })
+
+it('E12: demo-only totals remain available until a real account exists, even before its first refresh', async () => {
+  await setupStore()
+  const accounts = ui.state.cloudBillingAccounts
+  const summaries = ui.state.cloudBillingSummaries
+  accounts.push({ id: 'd', mode: 'demo' } as typeof accounts[number])
+  summaries.d = { currency: 'USD', monthNetCost: 70 } as typeof summaries[string]
+  const billing = setupView('views/BillingView', {})
+  const overview = setupView('views/Overview', {})
+  const totals = () => overview.vm.multiCloudByCurrency.value
+  const rows = () => billing.vm.currencyHeroRows.value
+  assert.equal(totals()[0].net, 70)
+  assert.equal(rows().length, 1)
+  accounts.push({ id: 'r', mode: 'api' } as typeof accounts[number])
+  assert.equal(totals().length, 0)
+  assert.equal(rows().length, 0)
+  summaries.r = { currency: 'USD', monthNetCost: 12 } as typeof summaries[string]
+  assert.equal(totals()[0].net, 12)
+  assert.equal(rows()[0].items.length, 1)
+  assert.equal(rows()[0].items[0].account.id, 'r')
+  assert.equal(billing.vm.accounts.value.length, 2)
+  overview.stop()
+  billing.stop()
+})
