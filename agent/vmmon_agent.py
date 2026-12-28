@@ -2067,10 +2067,13 @@ class DockerClient:
     def __init__(self, socket_path: str = DOCKER_SOCK_PATH) -> None:
         self.socket_path = socket_path
 
+    def has_socket(self) -> bool:
+        return os.path.exists(self.socket_path)
+
     def is_available(self) -> bool:
         if getattr(socket, "AF_UNIX", None) is None:
             return False
-        if not os.path.exists(self.socket_path):
+        if not self.has_socket():
             return False
         try:
             status, _, _ = self._request("GET", "/_ping", timeout=2.0)
@@ -3137,10 +3140,16 @@ class AgentState:
         claimed_host_ports: set = set()
 
         # 1. Docker services
+        docker_svcs: Optional[List[Dict[str, Any]]] = None
         if self.docker.is_available():
             docker_svcs = self._discover_docker_services(
                 docker_listeners, bt_admin_path, now_ts
             )
+            docker_socket_present = True
+        else:
+            docker_socket_present = self.docker.has_socket()
+
+        if docker_socket_present:
             if docker_svcs is None:
                 self._docker_fail_streak += 1
                 if self._docker_fail_streak <= 3 and self._last_docker_services:

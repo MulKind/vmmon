@@ -1026,6 +1026,46 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
             with mock.patch.object(st.docker, "list_containers", return_value=[]):
                 self.assertEqual(st.discover_services_once(), [])
 
+    def test_docker_ping_failure_reuses_cache_while_socket_exists_and_clears_when_missing(self) -> None:
+        st = self._state()
+        container = {
+            "Id": "c" * 64, "Names": ["/caddy"], "Image": "caddy:2", "State": "running",
+            "Status": "Up", "Ports": [{"PrivatePort": 80, "PublicPort": 80, "Type": "tcp", "IP": "0.0.0.0"}],
+        }
+        inspect = {"State": {"Status": "running", "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}}
+        with tempfile.TemporaryDirectory() as td:
+            sock_file = os.path.join(td, "docker.sock")
+            with open(sock_file, "wb") as f:
+                f.write(b"")
+            st.docker.socket_path = sock_file
+
+            with mock.patch.object(st.docker, "inspect_container", return_value=inspect), mock.patch.object(
+                st, "_scan_listening_sockets", return_value=[]
+            ), mock.patch("os.path.isdir", return_value=False):
+                # Seed cache via healthy discovery
+                with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+                    st.docker, "list_containers", return_value=[container]
+                ):
+                    self.assertEqual([s["id"] for s in st.discover_services_once()], ["docker:caddy"])
+
+                # Socket exists, /_ping fails (is_available -> False): reuse for 3 cycles, clear on 4th
+                with mock.patch.object(vmmon_agent.socket, "AF_UNIX", 1, create=True), mock.patch.object(
+                    st.docker, "_request", side_effect=OSError("ping timeout")
+                ) as req_mock:
+                    for _ in range(3):
+                        self.assertEqual([s["id"] for s in st.discover_services_once()], ["docker:caddy"])
+                    self.assertEqual(st.discover_services_once(), [])
+                    self.assertEqual(req_mock.call_count, 4)
+                    req_mock.assert_called_with("GET", "/_ping", timeout=2.0)
+
+                # Re-seed cache, then remove socket file: must clear immediately on 1st cycle
+                with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+                    st.docker, "list_containers", return_value=[container]
+                ):
+                    self.assertEqual([s["id"] for s in st.discover_services_once()], ["docker:caddy"])
+                os.remove(sock_file)
+                self.assertEqual(st.discover_services_once(), [])
+
     def test_frpc_and_npc_clients_have_no_default_web_endpoint(self) -> None:
         frpc = vmmon_agent.match_fingerprint(unit="frpc.service", cmdline="/usr/bin/frpc -c /etc/frp/frpc.toml")
         self.assertTrue(frpc["matched"])
