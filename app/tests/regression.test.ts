@@ -1306,6 +1306,96 @@ describe('round 2 monitoring fixes', () => {
       server.close()
     }
   })
+
+  it('clears exact outage cooldown after 5m continuous recovery but suppresses flapping (D4)', async () => {
+    store.load()
+    const prevRules = store.settings.vmAlertRules
+    store.settings.vmAlertRules = {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 90,
+      alertOnOffline: true,
+      alertOnServiceDown: true,
+      cooldownMinutes: 30
+    }
+    notificationHub.clearCooldown()
+    const sent: { key: string }[] = []
+    const onNotify = (ev: { key: string }): void => {
+      sent.push(ev)
+    }
+    notificationHub.on('notify', onNotify)
+    try {
+      manager.saveVm(vm({ id: 'd4-vm', name: 'd4-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      const rt = manager.rt('d4-vm') as unknown as {
+        stop: () => void
+        stopped: boolean
+        agent: unknown
+        setStatus: (state: string, msg?: string, now?: number) => void
+        pollMetrics: (now?: number) => Promise<void>
+        pollServices: (now?: number) => Promise<void>
+      }
+      rt.stop()
+      rt.stopped = false
+
+      let svcHealth = 'down'
+      rt.agent = {
+        destroy: () => {},
+        get: async (path: string) => {
+          if (path.includes('metrics')) {
+            return { ts: Date.now(), cpu: { percent: 10 }, mem: { percent: 10 }, disks: [], net: { rx_bps: 0, tx_bps: 0 }, disk_io: { read_bps: 0, write_bps: 0 }, load: [0, 0, 0] }
+          }
+          return {
+            services: [{ id: 'docker:web', name: 'web', display_name: 'Web', health: svcHealth, status: 'running' }]
+          }
+        }
+      }
+
+      // 1. Service down -> 6m healthy -> down again => 2 notifications
+      const t0 = 1_000_000
+      await rt.pollServices(t0)
+      await rt.pollServices(t0 + 25_000) // down #1 notifies
+      assert.equal(sent.filter((s) => s.key === 'svc:d4-vm:docker:web:down').length, 1)
+
+      svcHealth = 'healthy'
+      await rt.pollServices(t0 + 30_000) // recovery starts
+      await rt.pollServices(t0 + 30_000 + 6 * 60_000) // 6m continuous healthy -> cooldown cleared
+
+      svcHealth = 'down'
+      await rt.pollServices(t0 + 400_000)
+      await rt.pollServices(t0 + 425_000) // down #2 notifies!
+      assert.equal(sent.filter((s) => s.key === 'svc:d4-vm:docker:web:down').length, 2)
+
+      // 2. Service flapping every 1 minute => still only 1 additional notification (total stays 2)
+      svcHealth = 'healthy'
+      await rt.pollServices(t0 + 430_000)
+      await rt.pollServices(t0 + 480_000) // only 50s healthy (< 5m)
+      svcHealth = 'down'
+      await rt.pollServices(t0 + 490_000)
+      await rt.pollServices(t0 + 515_000) // within 30m cooldown, not cleared
+      assert.equal(sent.filter((s) => s.key === 'svc:d4-vm:docker:web:down').length, 2)
+
+      // 3. VM offline -> 6m connected -> offline again => 2 notifications; 1m flapping => still 2
+      rt.setStatus('connected', undefined, t0)
+      rt.setStatus('error', 'lost 1', t0 + 10_000) // offline #1
+      assert.equal(sent.filter((s) => s.key === 'vm:d4-vm:offline').length, 1)
+
+      rt.setStatus('connected', undefined, t0 + 20_000)
+      await rt.pollMetrics(t0 + 20_000 + 6 * 60_000) // 6m connected -> clears vm:d4-vm:offline
+      rt.setStatus('error', 'lost 2', t0 + 400_000) // offline #2
+      assert.equal(sent.filter((s) => s.key === 'vm:d4-vm:offline').length, 2)
+
+      // Flapping every 1m: connected 60s then error again -> suppressed
+      rt.setStatus('connected', undefined, t0 + 410_000)
+      await rt.pollMetrics(t0 + 470_000) // only 60s connected
+      rt.setStatus('error', 'lost 3', t0 + 475_000)
+      assert.equal(sent.filter((s) => s.key === 'vm:d4-vm:offline').length, 2)
+    } finally {
+      notificationHub.off('notify', onNotify)
+      store.settings.vmAlertRules = prevRules
+      manager.deleteVm('d4-vm')
+    }
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

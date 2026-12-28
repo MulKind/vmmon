@@ -22,6 +22,7 @@ import type {
 const AGENT_FILES = ['vmmon_agent.py', 'install.sh', 'uninstall.sh', 'vmmon-agent.service']
 const METRIC_SUSTAIN_MS = 60_000
 const SERVICE_DOWN_SUSTAIN_MS = 20_000
+const RECOVERY_CLEAR_COOLDOWN_MS = 5 * 60_000
 const AUTH_RETRY_DELAY_MS = 60_000
 const MAX_KEY_AUTH_RETRIES = 5
 
@@ -59,8 +60,12 @@ class VmRuntime {
   private attachSeq = 0
   private activeAttach: { gen: number; seq: number } | null = null
   private wasConnected = false
+  private connectedSince: number | null = null
+  private vmOfflineRecoveryCleared = false
   private metricAlertSince = new Map<string, number>()
   private serviceDownSince = new Map<string, number>()
+  private serviceHealthySince = new Map<string, number>()
+  private serviceRecoveryCleared = new Set<string>()
 
   constructor(
     public vm: VmConfig,
@@ -73,7 +78,7 @@ class VmRuntime {
     return this.gen
   }
 
-  setStatus(state: ConnState, message?: string): void {
+  setStatus(state: ConnState, message?: string, now = Date.now()): void {
     const resolvedForwardMode = this.session?.getResolvedForwardMode()
     if (
       this.status.state === state &&
@@ -83,25 +88,36 @@ class VmRuntime {
       return
     }
     const prevState = this.status.state
-    this.status = { vmId: this.vm.id, state, message, since: Date.now(), resolvedForwardMode }
+    this.status = { vmId: this.vm.id, state, message, since: now, resolvedForwardMode }
     this.mgr.emit('status', this.status)
     if (state === 'connected') {
       this.wasConnected = true
-    } else if (
-      state === 'error' &&
-      this.wasConnected &&
-      prevState !== 'error' &&
-      this.vm.kind !== 'demo' &&
-      store.settings.vmAlertRules?.enabled &&
-      store.settings.vmAlertRules?.alertOnOffline
-    ) {
-      notificationHub.notify({
-        key: `vm:${this.vm.id}:offline`,
-        level: 'critical',
-        source: 'vm',
-        title: `虚拟机连接断开 · ${this.vm.name}`,
-        body: message || 'SSH 连接意外断开，正在尝试自动重连'
-      })
+      if (this.connectedSince === null) {
+        this.connectedSince = now
+        this.vmOfflineRecoveryCleared = false
+      }
+    } else {
+      this.connectedSince = null
+      this.vmOfflineRecoveryCleared = false
+      if (
+        state === 'error' &&
+        this.wasConnected &&
+        prevState !== 'error' &&
+        this.vm.kind !== 'demo' &&
+        store.settings.vmAlertRules?.enabled &&
+        store.settings.vmAlertRules?.alertOnOffline
+      ) {
+        notificationHub.notify(
+          {
+            key: `vm:${this.vm.id}:offline`,
+            level: 'critical',
+            source: 'vm',
+            title: `虚拟机连接断开 · ${this.vm.name}`,
+            body: message || 'SSH 连接意外断开，正在尝试自动重连'
+          },
+          { now }
+        )
+      }
     }
   }
 
@@ -132,6 +148,20 @@ class VmRuntime {
   private clearAlertTimers(): void {
     this.metricAlertSince.clear()
     this.serviceDownSince.clear()
+    this.serviceHealthySince.clear()
+    this.serviceRecoveryCleared.clear()
+  }
+
+  private maybeClearVmOfflineCooldown(now: number): void {
+    if (
+      this.status.state === 'connected' &&
+      this.connectedSince !== null &&
+      !this.vmOfflineRecoveryCleared &&
+      now - this.connectedSince >= RECOVERY_CLEAR_COOLDOWN_MS
+    ) {
+      notificationHub.clearCooldownKey(`vm:${this.vm.id}:offline`)
+      this.vmOfflineRecoveryCleared = true
+    }
   }
 
   resetTargetData(): void {
@@ -416,7 +446,8 @@ class VmRuntime {
       else m = await agent!.get<Metrics>('/api/v1/metrics', 5000)
       if (!isSameOwner()) return
       this.metricFails = 0
-      if (this.status.state !== 'connected') this.setStatus('connected')
+      if (this.status.state !== 'connected') this.setStatus('connected', undefined, now)
+      this.maybeClearVmOfflineCooldown(now)
       this.mgr.emit('metrics', this.vm.id, m)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
         const alerts = evaluateVmMetricAlerts(this.vm.id, this.vm.name, m, store.settings.vmAlertRules)
@@ -428,10 +459,10 @@ class VmRuntime {
             if (since === undefined) {
               this.metricAlertSince.set(a.key, now)
             } else if (now - since >= METRIC_SUSTAIN_MS) {
-              notificationHub.notify(a)
+              notificationHub.notify(a, { now })
             }
           } else {
-            notificationHub.notify(a)
+            notificationHub.notify(a, { now })
           }
         }
         for (const k of [...this.metricAlertSince.keys()]) {
@@ -473,12 +504,36 @@ class VmRuntime {
       else list = (await agent!.get<{ services: Service[] }>('/api/v1/services', 8000)).services || []
       if (!isSameOwner()) return
       this.services = list
+      this.maybeClearVmOfflineCooldown(now)
       this.mgr.emit('services', this.vm.id, list)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
         const overrides = this.vm.serviceOverrides || {}
         const visible = list.filter((s) => !overrides[s.id]?.hidden)
         const alerts = evaluateServiceAlerts(this.vm.id, this.vm.name, visible, store.settings.vmAlertRules)
         const activeDown = new Set(alerts.map((a) => a.key))
+        const visibleKeys = new Set<string>()
+        for (const s of visible) {
+          const key = `svc:${this.vm.id}:${s.id}:down`
+          visibleKeys.add(key)
+          if (activeDown.has(key)) {
+            this.serviceHealthySince.delete(key)
+            this.serviceRecoveryCleared.delete(key)
+          } else if (!this.serviceRecoveryCleared.has(key)) {
+            const healthySince = this.serviceHealthySince.get(key)
+            if (healthySince === undefined) {
+              this.serviceHealthySince.set(key, now)
+            } else if (now - healthySince >= RECOVERY_CLEAR_COOLDOWN_MS) {
+              notificationHub.clearCooldownKey(key)
+              this.serviceRecoveryCleared.add(key)
+            }
+          }
+        }
+        for (const k of [...this.serviceHealthySince.keys()]) {
+          if (!visibleKeys.has(k)) this.serviceHealthySince.delete(k)
+        }
+        for (const k of [...this.serviceRecoveryCleared]) {
+          if (!visibleKeys.has(k)) this.serviceRecoveryCleared.delete(k)
+        }
         for (const k of [...this.serviceDownSince.keys()]) {
           if (!activeDown.has(k)) this.serviceDownSince.delete(k)
         }
@@ -487,11 +542,13 @@ class VmRuntime {
           if (since === undefined) {
             this.serviceDownSince.set(a.key, now)
           } else if (now - since >= SERVICE_DOWN_SUSTAIN_MS) {
-            notificationHub.notify(a)
+            notificationHub.notify(a, { now })
           }
         }
       } else {
         this.serviceDownSince.clear()
+        this.serviceHealthySince.clear()
+        this.serviceRecoveryCleared.clear()
       }
     } catch (e) {
       if (!isSameOwner()) return

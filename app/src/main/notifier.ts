@@ -37,12 +37,12 @@ export class NotificationHub extends EventEmitter {
     this.onClickHandler = cb
   }
 
-  notify(ev: NotifyEvent, opts?: { force?: boolean }): boolean {
+  notify(ev: NotifyEvent, opts?: { force?: boolean; now?: number }): boolean {
     const cfg = this.configProvider()
     if (!opts?.force && !cfg.enabled) {
       return false
     }
-    const now = Date.now()
+    const now = opts?.now ?? Date.now()
     const cooldown = ev.cooldownMs ?? cfg.defaultCooldownMs ?? 30 * 60_000
     const prev = this.lastSent.get(ev.key)
     if (!opts?.force && prev && now - prev < cooldown) {
@@ -90,6 +90,11 @@ export class NotificationHub extends EventEmitter {
     for (const k of [...this.lastSent.keys()]) {
       if (k.startsWith(keyPrefix)) this.lastSent.delete(k)
     }
+  }
+
+  /** D4: Remove cooldown for one exact alert key without prefix matching. */
+  clearCooldownKey(key: string): void {
+    this.lastSent.delete(key)
   }
 }
 
