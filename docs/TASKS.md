@@ -41,11 +41,11 @@ Do these in order. They all change the same code in `store.ts`.
 
 | ID | Task | Status |
 |---|---|---|
-| R03 | A failed save must not change what is in memory | todo |
-| R01 | Keep the encrypted GCP key when an old config is migrated while the keychain is locked | todo |
-| R02 + C4 | Recover from damaged lists without losing the good backup | todo |
-| E5 | `normalizeSettings()` for save, import and load | todo |
-| E3, part 1 | Default `historyPoints` 900 for new installs | todo |
+| R03 | A failed save must not change what is in memory | done |
+| R01 | Keep the encrypted GCP key when an old config is migrated while the keychain is locked | done |
+| R02 + C4 | Recover from damaged lists without losing the good backup | done |
+| E5 | `normalizeSettings()` for save, import and load | done |
+| E3, part 1 | Default `historyPoints` 900 for new installs | done |
 
 - **R03 trap:** `patchVm` currently changes the shared object. If it returns a new one, callers that keep the old object become
   outdated. List every such caller for Gemini under Handoffs.
@@ -57,29 +57,66 @@ Do these in order. They all change the same code in `store.ts`.
 
 | ID | Task | Status |
 |---|---|---|
-| C1 | A container stopped on purpose is not 宕机 | todo |
-| D1 | Do not check ports a service does not use | todo |
-| D2 | Identify mongo-express, Loki, exporters and others correctly | todo |
-| R10 | Unique IDs for manual services with the same name | todo |
-| D3, part 3 | Longer action timeout in the agent | todo |
-| E7, E8, E9, E10 | Process IDs, `check_interval`, network drives, unit names | todo |
+| C1 | A container stopped on purpose is not 宕机 | done |
+| D1 | Do not check ports a service does not use | done |
+| D2 | Identify mongo-express, Loki, exporters and others correctly | done |
+| R10 | Unique IDs for manual services with the same name | changes: F5 |
+| D3, part 3 | Longer action timeout in the agent | done |
+| E7, E8, E9, E10 | Process IDs, `check_interval`, network drives, unit names | done |
 | E11 | SSH shown as "systemd": confirm on a real VM first, otherwise skip | todo |
 
 ### Gemini: billing
 
 | ID | Task | Status |
 |---|---|---|
-| C2 | Tencent voucher fields, unit and page number | todo |
-| R06 | Huawei: a real 0 is not a missing value | todo |
-| R07 | Fetch all pages for Tencent vouchers and Huawei bills and coupons | todo |
-| C3 | AWS and Azure credit, AWS gross spending | todo |
-| D5 | Edit accounts offline, no unnecessary paid calls | todo |
+| C2 | Tencent voucher fields, unit and page number | done |
+| R06 | Huawei: a real 0 is not a missing value | done |
+| R07 | Fetch all pages for Tencent vouchers and Huawei bills and coupons | changes: F2 |
+| C3 | AWS and Azure credit, AWS gross spending | changes: F1, F3 |
+| D5 | Edit accounts offline, no unnecessary paid calls | changes: F4 |
 
 - **R07:** Tencent's `Offset` is a page number starting at 1. Check separately whether Huawei's `offset` counts records. If a later page
   fails, do not show the partial total as complete.
 - **C3, Azure:** Claude found no documented limit on the query period. Use at most 12 months per query, follow `nextLink`, and show the
   provider's error if it rejects the period.
 - **D5 contract:** the save result gets a new field `refreshed: boolean`. Gemini adds it to the types and preload; GPT uses it in round 2.
+
+---
+
+## Review of round 1 (Claude, 2026-12-28)
+
+Reviewed: `fix2/gpt` at `a1b3f9f` and `fix2/gemini` at `14fd3a8`. Each branch passes typecheck, build and all tests. They also merge
+without conflicts and pass together: 41 agent and 74 desktop tests. Nothing was tested on a real server, a real cloud account or in the
+app window.
+
+**`fix2/gpt` is ready to merge.** `fix2/gemini` needs F1–F4 first.
+
+### Fixes for Gemini, on `fix2/gemini`
+
+One commit per fix, with a test. All five were reproduced or follow directly from the code.
+
+| ID | Must fix before merge | Problem | Solution |
+|---|---|---|---|
+| F1 | yes | Azure "last month" is now a partial amount. The daily query starts 30 days ago, so on 28 December it covers only 29 and 30 November. It showed 0 before | Start the daily query at `prevMonthStart` or 30 days ago, whichever is earlier, as AWS does |
+| F2 | yes | If a later page is empty although the total says more rows exist, Huawei and Tencent return the partial list with no warning (100 of 101, 100 of 150) | Treat it like a failed page: throw for bills, add a warning for vouchers and coupons |
+| F3 | yes | Azure's `nextLink` is followed to any host, and the access token is sent with it | Accept only `https://management.azure.com`; otherwise throw |
+| F4 | yes | Renaming an account cancels a refresh that is running, and the next one is a full interval away (12 h for AWS), even if the data is already old | If the data is older than the interval when the account is saved offline, schedule the refresh within a minute |
+| F5 | no | A duplicate `manual_services` ID logs an error on every discovery cycle, every 3 to 5 s | Log each conflict once |
+
+Optional, low priority:
+
+- Linux cuts process names to 15 characters, so `postgres_exporter` arrives as `postgres_export` and is still shown as PostgreSQL. Also
+  check the program name in the command line.
+- `_process_name_map` keeps an entry for every port ever seen. Limit its size.
+
+### Notes for round 2
+
+- **R03, callers:** Claude checked every `patchVm` caller; all use the returned object. One place still changes the shared object directly:
+  `ssh.ts:429` sets `vm.hostFingerprint` before it is saved. Gemini: let `SshSession` work on a copy.
+- **E11** was not reported as confirmed or skipped. It stays open until someone checks a real VM.
+- **Release notes:** AWS grants without 校准起始日 are now reduced by up to 13 months of past credits. Users who entered their *current*
+  balance must set that date.
+- **GPT** can start R09, E2, E3 part 2, E12 and E13 as soon as `fix2/gpt` is merged. R04, R05 and D5 (interface) wait for Gemini's branch.
 
 ---
 
@@ -123,8 +160,8 @@ Do these in order. They all change the same code in `store.ts`.
 | ID | Task | Status |
 |---|---|---|
 | V1 | Check `REVIEW.md` against the code and merge both lists | done |
-| V2 | Review round 1: read each commit, run all checks, try to break the new code | todo |
-| V3 | Check that both round 1 branches work together in a temporary worktree | todo |
+| V2 | Review round 1: read each commit, run all checks, try to break the new code | done |
+| V3 | Check that both round 1 branches work together in a temporary worktree | done |
 | V4 | Review round 2 in the same way | todo |
 | V5 | Prepare the version bump (Agent 0.3.10, app 2.2.6) and release notes | todo |
 
