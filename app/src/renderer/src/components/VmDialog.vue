@@ -12,6 +12,8 @@ const f = reactive<VmConfig>(
     ? { ...props.vm }
     : { id: '', name: '', kind: 'ssh', host: '', port: 22, username: '', authType: 'key', privateKeyPath: '', agentPort: 9527 }
 )
+const initialForm = JSON.stringify(f)
+const isDirty = computed(() => JSON.stringify(f) !== initialForm)
 const saving = ref(false)
 const pubKey = ref('')
 const showAdvanced = ref(false)
@@ -118,8 +120,8 @@ async function save(): Promise<void> {
 </script>
 
 <template>
-  <BaseModal :title="vm ? '编辑虚拟机' : '添加虚拟机'" @close="emit('close')">
-    <template #default="{ titleId }">
+  <BaseModal :dirty="isDirty" :title="vm ? '编辑虚拟机' : '添加虚拟机'" @close="emit('close')">
+    <template #default="{ titleId, requestClose }">
       <header :id="titleId">{{ vm ? '编辑虚拟机' : '添加虚拟机' }}</header>
       <div class="body">
         <div class="grid2">
@@ -258,7 +260,7 @@ async function save(): Promise<void> {
         <div v-else class="muted" style="font-size: 13px">演示模式会生成模拟的主机指标和服务，用来体验界面和交互，不会连接任何服务器。</div>
       </div>
       <footer>
-        <button @click="emit('close')">取消</button>
+        <button @click="requestClose">取消</button>
         <button class="primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存并连接' }}</button>
       </footer>
     </template>

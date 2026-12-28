@@ -265,3 +265,25 @@ it('D5: a cached summary does not imply a fresh synchronization', async () => {
   }
   assert.deepEqual(messages, ['已保存', '已保存「Example」并完成同步'])
 })
+
+it('E2: forms guard cancel and mask close, including field maps and uncommitted JSON', () => {
+  for (const name of ['VmDialog', 'CloudBillingDialog']) {
+    const { vm, stop, template } = setupView('components/' + name, {})
+    const original = vm.f.name
+    assert.equal(vm.isDirty?.value, false)
+    vm.f.name = 'changed'
+    assert.equal(vm.isDirty.value, true)
+    vm.f.name = original
+    assert.equal(vm.isDirty.value, false)
+    if (name === 'CloudBillingDialog') {
+      vm.fieldMap.monthGrossPath = 'cost'
+      assert.equal(vm.isDirty.value, true)
+      delete vm.fieldMap.monthGrossPath
+      vm.jsonDraft.value = '{'
+      assert.equal(vm.isDirty.value, true)
+    }
+    assert.match(template, /<BaseModal[^>]+:dirty="isDirty"/)
+    assert.match(template, /@click="requestClose">取消/)
+    stop()
+  }
+})

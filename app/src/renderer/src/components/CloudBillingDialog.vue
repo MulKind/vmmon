@@ -82,6 +82,10 @@ function buildInitial(): CloudBillingAccount {
 
 const f = reactive<CloudBillingAccount>(buildInitial())
 const fieldMap = reactive<CustomBillingFieldMap>({ ...props.account?.customFieldMap })
+const jsonDraft = ref(f.gcpServiceAccountJson?.startsWith('__STAGED_SA__:') ? '' : f.gcpServiceAccountJson || '')
+const snapshot = () => JSON.stringify([f, fieldMap, jsonDraft.value])
+const initialForm = snapshot()
+const isDirty = computed(() => snapshot() !== initialForm)
 const saving = ref(false)
 const showGuide = ref(false)
 const showPasteJson = ref(false)
@@ -110,6 +114,7 @@ async function pickJsonFile(): Promise<void> {
     f.gcpServiceAccountJson = picked.stagedToken
     f.gcpServiceAccountEmail = picked.clientEmail
     if (!f.gcpProjectId && picked.projectId) f.gcpProjectId = picked.projectId
+    jsonDraft.value = ''
     showPasteJson.value = false
     toast(`已加载服务账号: ${picked.clientEmail}`, 'ok')
   } catch (e) {
@@ -265,8 +270,8 @@ async function removeAccount(): Promise<void> {
 </script>
 
 <template>
-  <BaseModal title="云账单账户配置" width="720px" @close="emit('close')">
-    <template #default="{ titleId }">
+  <BaseModal :dirty="isDirty" title="云账单账户配置" width="720px" @close="emit('close')">
+    <template #default="{ titleId, requestClose }">
       <header :id="titleId">
         {{ isEditing ? `编辑云账单账户 · ${f.name}` : '添加云账单账户' }}
         <span class="grow" />
@@ -405,8 +410,8 @@ async function removeAccount(): Promise<void> {
                 class="mono"
                 style="margin-top: 8px; font-size: 11.5px"
                 placeholder='粘贴完整的 {"type": "service_account", ...} JSON 内容'
-                :value="f.gcpServiceAccountJson?.startsWith('__STAGED_SA__:') ? '' : f.gcpServiceAccountJson || ''"
-                @change="applyJsonText(($event.target as HTMLTextAreaElement).value)"
+                v-model="jsonDraft"
+                @change="applyJsonText(jsonDraft)"
               />
             </div>
             <div class="grid2">
@@ -717,7 +722,7 @@ async function removeAccount(): Promise<void> {
       <footer>
         <button v-if="isEditing" class="danger" @click="removeAccount">删除此账户</button>
         <span class="grow" />
-        <button @click="emit('close')">取消</button>
+        <button @click="requestClose">取消</button>
         <button class="primary" :disabled="saving" @click="save">
           {{ saving ? '正在保存…' : '保存账单账户' }}
         </button>
