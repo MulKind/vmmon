@@ -1811,11 +1811,12 @@ def classify_health(
     check: Optional[Dict[str, Any]] = None,
     container_health: Optional[str] = None,
     exit_code: Optional[int] = None,
+    oom_killed: bool = False,
 ) -> str:
     """
     Classify service health according to agent-api.md:
-      - stopped -> 'stopped' (unless exited non-zero -> 'down')
-      - failed / exited non-zero / check failing -> 'down'
+      - stopped -> 'stopped' (exit code 0, or 130/137/143 without OOMKilled; other non-zero -> 'down')
+      - failed / crashed / OOM-killed / check failing -> 'down'
       - latency > 1500 ms or container health 'unhealthy' / restarting -> 'degraded'
       - running + check ok -> 'healthy'
       - otherwise 'unknown'
@@ -1826,6 +1827,8 @@ def classify_health(
     if st == "failed":
         return "down"
     if exit_code is not None and exit_code != 0 and st != "running":
+        if st == "stopped" and exit_code in (130, 137, 143) and not oom_killed:
+            return "stopped"
         return "down"
     if st == "stopped":
         return "stopped"
@@ -3254,6 +3257,7 @@ class AgentState:
                     check=chk,
                     container_health=c_health,
                     exit_code=exit_code,
+                    oom_killed=bool(svc.get("_oom_killed")),
                 )
 
             self._services_cache = {"ts": now_ts, "services": services}
@@ -3314,6 +3318,7 @@ class AgentState:
                 state_obj = inspect_data.get("State") or {}
                 raw_state = (state_obj.get("Status") or list_state or "unknown").lower()
                 exit_code = state_obj.get("ExitCode")
+                oom_killed = bool(state_obj.get("OOMKilled"))
                 restarts = int(inspect_data.get("RestartCount") or 0)
                 health_obj = state_obj.get("Health") or {}
                 container_health = health_obj.get("Status")
@@ -3420,6 +3425,7 @@ class AgentState:
                         "systemd": None,
                         "process": proc_info,
                         "_exit_code": exit_code,
+                        "_oom_killed": oom_killed,
                         "_container_id": full_id or short_id,
                     }
                 )
@@ -3940,6 +3946,7 @@ class AgentState:
                     check=chk,
                     container_health=c_health,
                     exit_code=svc.get("_exit_code"),
+                    oom_killed=bool(svc.get("_oom_killed")),
                 )
                 updated_services.append(svc)
                 updated_lookup[sid] = svc

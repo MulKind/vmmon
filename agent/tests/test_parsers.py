@@ -304,10 +304,14 @@ class TestHealthClassification(unittest.TestCase):
     def test_health_classification_rules(self) -> None:
         # stopped -> stopped
         self.assertEqual(vmmon_agent.classify_health("stopped"), "stopped")
-        # stopped with non-zero exit code -> down
-        self.assertEqual(
-            vmmon_agent.classify_health("stopped", exit_code=137), "down"
-        )
+        # stopped intentionally via SIGINT (130), SIGKILL (137), SIGTERM (143) without OOM -> stopped
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=130), "stopped")
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=137), "stopped")
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=143), "stopped")
+        # stopped with exit 137 + OOMKilled -> down
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=137, oom_killed=True), "down")
+        # stopped with crash exit code 1 -> down
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=1), "down")
         # failed -> down
         self.assertEqual(vmmon_agent.classify_health("failed"), "down")
         # restarting -> degraded
@@ -543,7 +547,8 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                             "source": "docker",
                             "status": "stopped",
                             "health": "down",
-                            "_exit_code": 137,
+                            "_exit_code": 1,
+                            "_oom_killed": False,
                             "ports": [],
                             "web": None,
                             "check": None,
@@ -563,6 +568,7 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                     self.assertEqual(len(svcs), 1)
                     self.assertEqual(svcs[0]["health"], "down")
                     self.assertNotIn("_exit_code", svcs[0])
+                    self.assertNotIn("_oom_killed", svcs[0])
             finally:
                 server.shutdown()
                 server.server_close()
@@ -1086,6 +1092,37 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
         self.assertTrue(nps["matched"])
         self.assertEqual(nps["kind"], "nps")
         self.assertEqual(nps["web"]["port"], 8080)
+
+    def test_docker_intentional_stop_vs_oom_and_crash(self) -> None:
+        st = self._state()
+        containers = [
+            {"Id": "1" * 64, "Names": ["/stopped-sigterm"], "Image": "alpine:3", "State": "exited", "Status": "Exited (143)", "Ports": []},
+            {"Id": "2" * 64, "Names": ["/stopped-sigkill"], "Image": "alpine:3", "State": "exited", "Status": "Exited (137)", "Ports": []},
+            {"Id": "3" * 64, "Names": ["/oom-killed"], "Image": "alpine:3", "State": "exited", "Status": "Exited (137)", "Ports": []},
+            {"Id": "4" * 64, "Names": ["/crashed"], "Image": "alpine:3", "State": "exited", "Status": "Exited (1)", "Ports": []},
+        ]
+        inspects = {
+            "1" * 64: {"State": {"Status": "exited", "ExitCode": 143, "OOMKilled": False, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+            "2" * 64: {"State": {"Status": "exited", "ExitCode": 137, "OOMKilled": False, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+            "3" * 64: {"State": {"Status": "exited", "ExitCode": 137, "OOMKilled": True, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+            "4" * 64: {"State": {"Status": "exited", "ExitCode": 1, "OOMKilled": False, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+        }
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "list_containers", return_value=containers
+        ), mock.patch.object(st.docker, "inspect_container", side_effect=lambda cid: inspects[cid]), mock.patch.object(
+            st, "_scan_listening_sockets", return_value=[]
+        ), mock.patch("os.path.isdir", return_value=False):
+            svcs = {s["name"]: s["health"] for s in st.discover_services_once()}
+            self.assertEqual(svcs, {
+                "stopped-sigterm": "stopped",
+                "stopped-sigkill": "stopped",
+                "oom-killed": "down",
+                "crashed": "down",
+            })
+            # Re-verify across run_health_checks_once as well
+            st.run_health_checks_once()
+            after = {s["name"]: s["health"] for s in st.get_services()["services"]}
+            self.assertEqual(after, svcs)
 
 
 if __name__ == "__main__":
