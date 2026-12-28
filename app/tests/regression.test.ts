@@ -1700,6 +1700,81 @@ describe('round 2 monitoring fixes', () => {
       manager.deleteVm('g3-vm')
     }
   })
+
+  it('rejects a queued action if the VM target changes or the VM is deleted before it starts (G1)', async () => {
+    store.load()
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    manager.saveVm(vm({ id: 'g1-vm', name: 'VM A', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+    const rt = manager.rt('g1-vm') as unknown as { stop: () => void; agent: unknown }
+    rt.stop()
+
+    let markFirstStarted!: () => void
+    const firstStarted = new Promise<void>((r) => (markFirstStarted = r))
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((r) => (releaseFirst = r))
+    const hostBCalls: string[] = []
+
+    rt.agent = {
+      destroy: () => {},
+      post: async () => {
+        markFirstStarted()
+        await firstGate
+        return { ok: true, output: 'hostA' }
+      }
+    }
+
+    try {
+      // Queue action 1 (blocked on firstGate) and action 2 (stop) while VM points to host A
+      const p1 = manager.action('g1-vm', 'docker:app', 'restart')
+      const p2 = manager.action('g1-vm', 'docker:app', 'stop')
+      const p2Check = assert.rejects(p2, /目标地址已变更/)
+      await firstStarted
+
+      // While action 1 is still running, change the VM's host to host B and attach a host B agent stub
+      manager.saveVm(vm({ id: 'g1-vm', name: 'VM B', kind: 'ssh', host: '10.0.0.2', port: 9 }))
+      rt.stop()
+      rt.agent = {
+        destroy: () => {},
+        post: async (path: string) => {
+          hostBCalls.push(path)
+          return { ok: true, output: 'hostB' }
+        }
+      }
+
+      releaseFirst()
+      await p1
+      await p2Check
+      assert.deepEqual(hostBCalls, [], 'queued action for host A must never run on host B')
+
+      // Also verify deleting the VM while an action is queued rejects cleanly
+      let markDelStarted!: () => void
+      const delStarted = new Promise<void>((r) => (markDelStarted = r))
+      let releaseDel!: () => void
+      const delGate = new Promise<void>((r) => (releaseDel = r))
+      rt.agent = {
+        destroy: () => {},
+        post: async () => {
+          markDelStarted()
+          await delGate
+          return { ok: true, output: '' }
+        }
+      }
+      const p3 = manager.action('g1-vm', 'docker:app', 'restart')
+      const p4 = manager.action('g1-vm', 'docker:app', 'stop')
+      const p4Check = assert.rejects(p4, /已删除/)
+      await delStarted
+      manager.deleteVm('g1-vm')
+      releaseDel()
+      await p3
+      await p4Check
+    } finally {
+      try {
+        manager.deleteVm('g1-vm')
+      } catch {
+        /* already deleted */
+      }
+    }
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

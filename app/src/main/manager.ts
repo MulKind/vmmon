@@ -714,9 +714,15 @@ export class VmManager extends EventEmitter {
   }
 
   async action(vmId: string, svcId: string, action: 'start' | 'stop' | 'restart'): Promise<{ ok: boolean; output: string }> {
+    const snapRt = this.rt(vmId)
+    const target = { host: snapRt.vm.host, port: snapRt.vm.port, kind: snapRt.vm.kind }
     const prev = this.actionQueues.get(vmId) || Promise.resolve()
     const run = async (): Promise<{ ok: boolean; output: string }> => {
-      const rt = this.rt(vmId)
+      const rt = this.rts.get(vmId)
+      if (!rt) throw new Error('虚拟机已删除，已取消排队中的服务操作')
+      if (rt.vm.host !== target.host || rt.vm.port !== target.port || rt.vm.kind !== target.kind) {
+        throw new Error('虚拟机目标地址已变更，已取消排队中的服务操作')
+      }
       let res: { ok: boolean; output: string }
       if (rt.vm.kind === 'demo') {
         demo.demoAction(vmId, svcId, action)
