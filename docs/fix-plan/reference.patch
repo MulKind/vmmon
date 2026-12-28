@@ -1,0 +1,1386 @@
+diff --git a/agent/tests/test_parsers.py b/agent/tests/test_parsers.py
+index 3567f53..35ab9a7 100644
+--- a/agent/tests/test_parsers.py
++++ b/agent/tests/test_parsers.py
+@@ -13,6 +13,8 @@ import threading
+ import unittest
+ import urllib.error
+ import urllib.request
++from typing import Optional
++from unittest import mock
+ 
+ # Ensure agent directory is on sys.path
+ AGENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+@@ -927,5 +929,75 @@ class TestSockstatAndUdpAndParallelWorkers(unittest.TestCase):
+         self.assertNotEqual(fp1, fp2)
+ 
+ 
++class TestServiceVisibilityAndProbeHost(unittest.TestCase):
++    """Regression tests for false "down" states and services that were never reported."""
++
++    @staticmethod
++    def _state() -> "vmmon_agent.AgentState":
++        return vmmon_agent.AgentState({"port": 9527, "check_interval": 10})
++
++    @staticmethod
++    def _listener(port: int, comm: str, unit: Optional[str]) -> dict:
++        return {
++            "port": port, "proto": "tcp", "bind": "0.0.0.0", "host_port": port, "inode": port, "pid": port,
++            "comm": comm, "cmdline": comm, "docker_id": None, "systemd_unit": unit,
++        }
++
++    def _discover_docker(self, network_mode: str) -> dict:
++        st = self._state()
++        container = {
++            "Id": "a" * 64, "Names": ["/grafana"], "Image": "grafana/grafana:11", "State": "running",
++            "Status": "Up", "Ports": [{"PrivatePort": 3000, "Type": "tcp"}],
++        }
++        inspect = {"State": {"Status": "running", "Pid": 0}, "HostConfig": {"NetworkMode": network_mode}}
++        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
++            st.docker, "list_containers", return_value=[container]
++        ), mock.patch.object(st.docker, "inspect_container", return_value=inspect), mock.patch.object(
++            st, "_scan_listening_sockets", return_value=[]
++        ), mock.patch("os.path.isdir", return_value=False):
++            return st.discover_services_once()[0]
++
++    def test_unpublished_container_has_no_web_endpoint(self) -> None:
++        self.assertIsNone(self._discover_docker("proxy_default")["web"])
++        self.assertEqual(self._discover_docker("host")["web"]["port"], 3000)
++
++    def test_probe_uses_the_bind_address(self) -> None:
++        self.assertEqual(vmmon_agent.probe_host_for_bind("0.0.0.0"), "127.0.0.1")
++        self.assertEqual(vmmon_agent.probe_host_for_bind("::"), "127.0.0.1")
++        self.assertEqual(vmmon_agent.probe_host_for_bind("::1"), "::1")
++        self.assertEqual(vmmon_agent.probe_host_for_bind("10.0.0.5"), "10.0.0.5")
++        svc = {
++            "id": "process:x", "category": "database", "source": "process", "web": None,
++            "ports": [{"port": 5432, "host_port": 5432, "proto": "tcp", "bind": "10.0.0.5"}],
++        }
++        with mock.patch.object(vmmon_agent, "probe_tcp_port", return_value={"ok": True}) as probe:
++            self._state()._probe_single_service(svc)
++        self.assertEqual(probe.call_args[1]["host"], "10.0.0.5")
++
++    def _discover_units(self, returncode: int, stdout: str) -> set:
++        st = self._state()
++        listeners = [
++            self._listener(3100, "myapp", "myapp.service"),
++            self._listener(3200, "gostartup", "google-startup-scripts.service"),
++            self._listener(3300, "cronapp", "cron.service"),
++            self._listener(53, "resolver", "systemd-resolved.service"),
++        ]
++        result = mock.Mock(returncode=returncode, stdout=stdout, stderr="")
++        with mock.patch.object(st.docker, "is_available", return_value=False), mock.patch.object(
++            st, "_scan_listening_sockets", return_value=listeners
++        ), mock.patch("os.path.isdir", return_value=True), mock.patch("subprocess.run", return_value=result):
++            return {p["port"] for s in st.discover_services_once() for p in s["ports"]}
++
++    def test_listeners_of_launchers_and_user_units_are_reported(self) -> None:
++        units = "\n".join(
++            "{} loaded active running x".format(u)
++            for u in ("google-startup-scripts.service", "cron.service", "systemd-resolved.service")
++        )
++        self.assertEqual(self._discover_units(0, units), {3100, 3200, 3300})
++
++    def test_failed_unit_listing_does_not_reclassify_everything(self) -> None:
++        self.assertEqual(self._discover_units(1, ""), set())
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/agent/vmmon_agent.py b/agent/vmmon_agent.py
+index 9c52792..288ef3e 100644
+--- a/agent/vmmon_agent.py
++++ b/agent/vmmon_agent.py
+@@ -1921,6 +1921,28 @@ ALWAYS_SKIP_SYSTEMD_UNITS = {
+ }
+ 
+ 
++# Units that only launch other programs. A listener found in their cgroup is a user's program, not the unit itself.
++LAUNCHER_SYSTEMD_UNITS = {
++    "cron",
++    "crond",
++    "atd",
++    "rc-local",
++    "ssh",
++    "sshd",
++    "cloud-init",
++    "cloud-final",
++    "google-startup-scripts",
++}
++
++
++def is_launcher_systemd_unit(unit_name: str) -> bool:
++    """Return True if programs started by unit_name should be reported as standalone processes."""
++    u = unit_name.strip().lower()
++    if u.endswith(".service"):
++        u = u[:-8]
++    return u in LAUNCHER_SYSTEMD_UNITS or u.startswith("user@")
++
++
+ def is_system_systemd_unit(unit_name: str) -> bool:
+     """Return True if unit_name is an obvious OS/system service."""
+     u = unit_name.strip().lower()
+@@ -2174,6 +2196,24 @@ def read_text_file(path: str) -> Optional[str]:
+         return None
+ 
+ 
++def probe_host_for_bind(bind: Optional[str]) -> str:
++    """Address the agent must connect to in order to reach a listener bound to `bind`."""
++    b = (bind or "").strip().strip("[]")
++    if b in ("", "*", "0.0.0.0", "::", "localhost"):
++        return "127.0.0.1"
++    return b
++
++
++def probe_host_for_port(ports: List[Dict[str, Any]], port: int) -> str:
++    """Find the bind address of host port `port` in a service's port list."""
++    for p in ports:
++        if str(p.get("proto") or "tcp").lower() != "tcp":
++            continue
++        if int(p.get("host_port") or p.get("port") or 0) == port:
++            return probe_host_for_bind(p.get("bind"))
++    return "127.0.0.1"
++
++
+ def probe_http_endpoint(
+     scheme: str,
+     port: int,
+@@ -2200,7 +2240,7 @@ def probe_http_endpoint(
+             "GET",
+             norm_path,
+             headers={
+-                "Host": "{}:{}".format(host, port),
++                "Host": ("[{}]:{}" if ":" in host else "{}:{}").format(host, port),
+                 "User-Agent": "vmmon-agent/" + AGENT_VERSION,
+                 "Connection": "close",
+             },
+@@ -2315,6 +2355,7 @@ class AgentState:
+         self._docker_stats_cache: Dict[str, Dict[str, Any]] = {}
+         self._container_inspect_cache: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
+         self._cached_tcp_listen_count: int = 0
++        self._known_systemd_units: Optional[set] = None
+         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
+         # B6 & B7: Cache of HTTP probe results with monotonic timestamp (for negative TTL) and service instance fingerprints
+         self._probed_web_cache: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
+@@ -3058,7 +3099,7 @@ class AgentState:
+ 
+         for lst in listeners:
+             # Skip sshd (port 22) and the agent itself
+-            if lst["port"] == 22 or lst["comm"] == "sshd":
++            if lst["port"] == 22 or lst["comm"].startswith("sshd"):
+                 continue
+             if lst["pid"] == agent_pid or lst["port"] == agent_port:
+                 continue
+@@ -3090,6 +3131,7 @@ class AgentState:
+                 lookup[svc["id"]] = svc
+ 
+         # 2. systemd services
++        self._known_systemd_units = None
+         if os.path.isdir("/run/systemd/system"):
+             for svc in self._discover_systemd_services(
+                 systemd_listeners, bt_admin_path, system_uptime
+@@ -3101,6 +3143,15 @@ class AgentState:
+                 services.append(svc)
+                 lookup[svc["id"]] = svc
+ 
++        # 2b. Listeners in the cgroup of a launcher (cron, startup script, user@) or of a unit the system
++        # manager does not know (systemd --user) belong to no reported unit: show them as processes.
++        # Skipped when `systemctl list-units` failed, otherwise every unit would briefly look unknown.
++        known_units = self._known_systemd_units
++        if known_units is not None:
++            for unit_full, unit_listeners in systemd_listeners.items():
++                if unit_full not in known_units or is_launcher_systemd_unit(unit_full):
++                    unclaimed_listeners.extend(unit_listeners)
++
+         # 3. Remaining listening processes
+         for svc in self._discover_process_services(
+             unclaimed_listeners, claimed_host_ports, bt_admin_path, system_uptime
+@@ -3278,6 +3329,12 @@ class AgentState:
+                     bt_admin_path=bt_admin_path,
+                 )
+ 
++                # No published port: the fingerprint's default port is only valid inside the container network,
++                # so probing it on the host gives a false "down" (or hits an unrelated service).
++                network_mode = str((inspect_data.get("HostConfig") or {}).get("NetworkMode") or "")
++                has_tcp_port = any(p["proto"] == "tcp" for p in ports)
++                web = fp["web"] if (has_tcp_port or network_mode == "host") else None
++
+                 labels = (
+                     (inspect_data.get("Config") or {}).get("Labels")
+                     or c.get("Labels")
+@@ -3313,7 +3370,7 @@ class AgentState:
+                         "status": status,
+                         "health": "unknown",
+                         "ports": ports,
+-                        "web": fp["web"],
++                        "web": web,
+                         "check": None,
+                         "uptime": uptime,
+                         "container": container_info,
+@@ -3360,6 +3417,7 @@ class AgentState:
+             if proc.returncode != 0 and not proc.stdout:
+                 return results
+             units = parse_systemctl_list_units(proc.stdout)
++            self._known_systemd_units = {u["unit"] for u in units}
+         except Exception as exc:
+             logger.debug("systemctl list-units failed: %s", exc)
+             return results
+@@ -3697,6 +3755,7 @@ class AgentState:
+                 scheme=web.get("scheme", "http"),
+                 port=int(web["port"]),
+                 path=web.get("path", "/"),
++                host=probe_host_for_port(ports, int(web["port"])),
+                 timeout=3.0,
+             )
+             return (sid, chk, probed_updates)
+@@ -3713,6 +3772,7 @@ class AgentState:
+                 if hp <= 0:
+                     continue
+                 cache_key = (sid, hp)
++                probe_host = probe_host_for_bind(p.get("bind"))
+                 with self.lock:
+                     cached_entry = self._probed_web_cache.get(cache_key)
+ 
+@@ -3724,6 +3784,7 @@ class AgentState:
+                             cached_web["scheme"],
+                             cached_web["port"],
+                             cached_web["path"],
++                            host=probe_host,
+                             timeout=3.0,
+                         )
+                         break
+@@ -3731,7 +3792,7 @@ class AgentState:
+                     if (now_mono - cached_ts) < WEB_PROBE_NEG_TTL:
+                         continue
+ 
+-                http_chk = probe_http_endpoint("http", hp, "/", timeout=3.0)
++                http_chk = probe_http_endpoint("http", hp, "/", host=probe_host, timeout=3.0)
+                 if http_chk["ok"] and http_chk["code"] is not None:
+                     w = {"port": hp, "scheme": "http", "path": "/"}
+                     probed_updates[cache_key] = (w, now_mono)
+@@ -3739,7 +3800,7 @@ class AgentState:
+                     detected_check = http_chk
+                     break
+ 
+-                https_chk = probe_http_endpoint("https", hp, "/", timeout=3.0)
++                https_chk = probe_http_endpoint("https", hp, "/", host=probe_host, timeout=3.0)
+                 if https_chk["ok"] and https_chk["code"] is not None:
+                     w = {"port": hp, "scheme": "https", "path": "/"}
+                     probed_updates[cache_key] = (w, now_mono)
+@@ -3756,7 +3817,11 @@ class AgentState:
+         if tcp_ports:
+             hp = int(tcp_ports[0].get("host_port") or tcp_ports[0].get("port") or 0)
+             if hp > 0:
+-                return (sid, probe_tcp_port(hp, timeout=3.0), probed_updates)
++                return (
++                    sid,
++                    probe_tcp_port(hp, host=probe_host_for_bind(tcp_ports[0].get("bind")), timeout=3.0),
++                    probed_updates,
++                )
+ 
+         # 4. Pure UDP or portless active daemon (e.g. WireGuard UDP 51820): mark healthy while socket/service is active
+         if ports or svc.get("source") in ("systemd", "docker"):
+diff --git a/app/package.json b/app/package.json
+index 1fb1641..fd463c7 100644
+--- a/app/package.json
++++ b/app/package.json
+@@ -12,7 +12,7 @@
+     "dev": "electron-vite dev",
+     "build": "electron-vite build",
+     "preview": "electron-vite preview",
+-    "test": "node --test tests/core.test.ts",
++    "test": "node --test tests/core.test.ts && node --experimental-transform-types --import ./tests/helpers/register.mjs --test tests/regression.test.ts",
+     "typecheck": "vue-tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
+     "dist": "electron-vite build && electron-builder --win --x64"
+   },
+diff --git a/app/src/main/agent.ts b/app/src/main/agent.ts
+index eba1745..87b4e00 100644
+--- a/app/src/main/agent.ts
++++ b/app/src/main/agent.ts
+@@ -143,6 +143,7 @@ export class AgentClient {
+       const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body))
+       let gotResponse = false
+       let settled = false
++      let hardTimer: NodeJS.Timeout | null = null
+       const controller = new AbortController()
+       const deadlineMs = Date.now() + timeoutMs
+ 
+@@ -150,6 +151,7 @@ export class AgentClient {
+         if (settled) return
+         settled = true
+         clearTimeout(overallTimer)
++        if (hardTimer) clearTimeout(hardTimer)
+         controller.abort()
+         reject(err)
+       }
+@@ -157,6 +159,7 @@ export class AgentClient {
+         if (settled) return
+         settled = true
+         clearTimeout(overallTimer)
++        if (hardTimer) clearTimeout(hardTimer)
+         resolve(val)
+       }
+ 
+@@ -218,8 +221,12 @@ export class AgentClient {
+ 
+       // Overall request deadline covers both relay-slot queue wait and HTTP response time
+       const overallTimer = setTimeout(() => {
++        const err = new Error(`Agent 请求超时: ${path}`)
+         controller.abort()
+-        req.destroy(new Error(`Agent 请求超时: ${path}`))
++        req.destroy(err)
++        // An ssh2 Channel only emits 'close' after the peer confirms, so on a dead link req 'error' never
++        // fires. Settle here ourselves. The short grace keeps RELAY_SLOT_EXHAUSTED winning when it applies.
++        hardTimer = setTimeout(() => finishReject(err), 250)
+       }, timeoutMs)
+ 
+       req.on('timeout', () => {
+diff --git a/app/src/main/cloudBilling.ts b/app/src/main/cloudBilling.ts
+index ad1bff8..e9e018f 100644
+--- a/app/src/main/cloudBilling.ts
++++ b/app/src/main/cloudBilling.ts
+@@ -22,6 +22,7 @@ import {
+   validateBqProjectId
+ } from './coreLogic'
+ import {
++  billingCalendar,
+   computeBudgetStatus,
+   evaluateBillingAlerts,
+   mergeCloudBillingSecrets,
+@@ -34,6 +35,7 @@ import { notificationHub } from './notifier'
+ import type {
+   BudgetAlertItem,
+   CloudBillingAccount,
++  CloudBillingRefreshAllResult,
+   CloudBillingSummary,
+   CloudProvider,
+   CreditGrant,
+@@ -45,6 +47,10 @@ function num(v: unknown): number {
+   return Number.isFinite(n) ? n : 0
+ }
+ 
++/** Billing time zones as UTC offsets in minutes */
++const UTC_BILLING = 0
++const CHINA_BILLING = 480
++
+ function isoDate(d: Date): string {
+   return d.toISOString().slice(0, 10)
+ }
+@@ -53,15 +59,6 @@ function currentYearMonth(d = new Date()): string {
+   return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`
+ }
+ 
+-function currentDashMonth(d = new Date()): string {
+-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+-}
+-
+-function prevDashMonth(d = new Date()): string {
+-  const p = new Date(d.getFullYear(), d.getMonth() - 1, 1)
+-  return `${p.getFullYear()}-${String(p.getMonth() + 1).padStart(2, '0')}`
+-}
+-
+ function toGcpConfig(acc: CloudBillingAccount): GcpBillingConfig {
+   return {
+     mode: acc.mode === 'api' ? 'bigquery' : acc.mode,
+@@ -163,22 +160,19 @@ async function awsCeRequest(
+ }
+ 
+ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+-  const now = new Date()
+-  const tomorrow = new Date(now.getTime() + 86400_000)
+-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
+-  const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+-  const thirtyDaysAgo = new Date(now.getTime() - 29 * 86400_000)
+-  const queryStart = thirtyDaysAgo < prevMonthStart ? thirtyDaysAgo : prevMonthStart
++  const cal = billingCalendar(new Date(), UTC_BILLING)
++  // ISO dates sort lexicographically
++  const queryStart = cal.thirtyDaysAgo < cal.prevMonthStart ? cal.thirtyDaysAgo : cal.prevMonthStart
+ 
+   // Minimize Cost Explorer API calls ($0.01/request): 2 calls total (daily trend + current-month service breakdown)
+   const [dailyRes, svcRes] = await Promise.all([
+     awsCeRequest(acc, 'GetCostAndUsage', {
+-      TimePeriod: { Start: isoDate(queryStart), End: isoDate(tomorrow) },
++      TimePeriod: { Start: queryStart, End: cal.tomorrow },
+       Granularity: 'DAILY',
+       Metrics: ['UnblendedCost', 'NetUnblendedCost']
+     }),
+     awsCeRequest(acc, 'GetCostAndUsage', {
+-      TimePeriod: { Start: isoDate(monthStart), End: isoDate(tomorrow) },
++      TimePeriod: { Start: cal.monthStart, End: cal.tomorrow },
+       Granularity: 'MONTHLY',
+       Metrics: ['UnblendedCost', 'NetUnblendedCost'],
+       GroupBy: [{ Type: 'DIMENSION', Key: 'SERVICE' }]
+@@ -192,8 +186,8 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
+   }
+ 
+   const dailyList = (dailyRes.ResultsByTime as CeResultItem[]) || []
+-  const curMonthPrefix = currentDashMonth(now)
+-  const prevMonthPrefix = prevDashMonth(now)
++  const curMonthPrefix = cal.month
++  const prevMonthPrefix = cal.prevMonth
+ 
+   let currency = (acc.currency || 'USD').toUpperCase()
+   let monthGross = 0
+@@ -201,7 +195,7 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
+   let prevMonthGross = 0
+   let prevMonthNet = 0
+   const dailyTrend: CloudBillingSummary['dailyTrend'] = []
+-  const trendStartIso = isoDate(thirtyDaysAgo)
++  const trendStartIso = cal.thirtyDaysAgo
+ 
+   for (const item of dailyList) {
+     const dt = item.TimePeriod?.Start || ''
+@@ -257,7 +251,7 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
+     fetchedAt: Date.now(),
+     mode: 'bigquery',
+     currency,
+-    invoiceMonth: currentYearMonth(now),
++    invoiceMonth: cal.invoiceMonth,
+     account: {
+       name: `aws/${acc.name}`,
+       displayName: `AWS Cost Explorer (${acc.awsRegion || 'us-east-1'})`,
+@@ -327,9 +321,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
+   if (!subId) throw new Error('请填写 Azure Subscription ID')
+   const token = await getAzureAccessToken(acc)
+ 
+-  const now = new Date()
+-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
+-  const thirtyDaysAgo = new Date(now.getTime() - 29 * 86400_000)
++  const cal = billingCalendar(new Date(), UTC_BILLING)
+   const queryUrl = `https://management.azure.com/subscriptions/${encodeURIComponent(subId)}/providers/Microsoft.CostManagement/query?api-version=2023-11-01`
+ 
+   const runQuery = async (payload: Record<string, unknown>): Promise<{ columns: { name: string }[]; rows: unknown[][] }> => {
+@@ -350,7 +342,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
+     runQuery({
+       type: 'ActualCost',
+       timeframe: 'Custom',
+-      timePeriod: { from: `${isoDate(thirtyDaysAgo)}T00:00:00Z`, to: `${isoDate(now)}T23:59:59Z` },
++      timePeriod: { from: `${cal.thirtyDaysAgo}T00:00:00Z`, to: `${cal.today}T23:59:59Z` },
+       dataset: {
+         granularity: 'Daily',
+         aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } }
+@@ -359,7 +351,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
+     runQuery({
+       type: 'ActualCost',
+       timeframe: 'Custom',
+-      timePeriod: { from: `${isoDate(monthStart)}T00:00:00Z`, to: `${isoDate(now)}T23:59:59Z` },
++      timePeriod: { from: `${cal.monthStart}T00:00:00Z`, to: `${cal.today}T23:59:59Z` },
+       dataset: {
+         granularity: 'None',
+         aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
+@@ -369,7 +361,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
+   ])
+ 
+   let currency = (acc.currency || 'USD').toUpperCase()
+-  const curMonthPrefix = currentDashMonth(now)
++  const curMonthPrefix = cal.month
+   let monthGross = 0
+   const dailyTrend: CloudBillingSummary['dailyTrend'] = []
+ 
+@@ -414,7 +406,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
+     fetchedAt: Date.now(),
+     mode: 'bigquery',
+     currency,
+-    invoiceMonth: currentYearMonth(now),
++    invoiceMonth: cal.invoiceMonth,
+     account: {
+       name: `subscriptions/${subId}`,
+       displayName: `Azure 订阅 (${subId.slice(0, 8)}…)`,
+@@ -478,9 +470,9 @@ async function aliyunBssCall(
+ }
+ 
+ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+-  const now = new Date()
+-  const curCycle = currentDashMonth(now)
+-  const prevCycle = prevDashMonth(now)
++  const cal = billingCalendar(new Date(), CHINA_BILLING)
++  const curCycle = cal.month
++  const prevCycle = cal.prevMonth
+   const warnings: string[] = []
+ 
+   const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
+@@ -547,7 +539,7 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
+     ExpiryTime?: string
+   }
+   const rawCoupons = (((couponRes?.Data as { CashCoupon?: AliCoupon[] })?.CashCoupon) || []) as AliCoupon[]
+-  const todayIso = isoDate(now)
++  const todayIso = cal.today
+   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
+     const total = parseMoneyStr(c.NominalValue)
+     const remaining = parseMoneyStr(c.Balance)
+@@ -570,7 +562,7 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
+   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+   const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
+ 
+-  const dayOfMonth = Math.max(1, now.getDate())
++  const dayOfMonth = cal.dayOfMonth
+   const dailyBurnRate7d = monthGross / dayOfMonth
+   const availablePool = totalCreditRemaining + cashBalance
+   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
+@@ -588,7 +580,7 @@ async function fetchAliyunAccountSummary(acc: CloudBillingAccount): Promise<Clou
+     fetchedAt: Date.now(),
+     mode: 'bigquery',
+     currency,
+-    invoiceMonth: currentYearMonth(now),
++    invoiceMonth: cal.invoiceMonth,
+     account: {
+       name: `aliyun/${acc.name}`,
+       displayName: `阿里云账户 (${acc.aliyunAccessKeyId?.slice(0, 8)}***)`,
+@@ -657,14 +649,11 @@ async function tencentBillingCall(
+ }
+ 
+ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+-  const now = new Date()
+-  const curMonth = currentDashMonth(now)
+-  const prevMonth = prevDashMonth(now)
+-  const monthStart = `${curMonth}-01 00:00:00`
+-  const monthEnd = `${isoDate(now)} 23:59:59`
+-  const prevEndDate = new Date(now.getFullYear(), now.getMonth(), 0)
+-  const prevStart = `${prevMonth}-01 00:00:00`
+-  const prevEnd = `${isoDate(prevEndDate)} 23:59:59`
++  const cal = billingCalendar(new Date(), CHINA_BILLING)
++  const monthStart = `${cal.monthStart} 00:00:00`
++  const monthEnd = `${cal.today} 23:59:59`
++  const prevStart = `${cal.prevMonthStart} 00:00:00`
++  const prevEnd = `${cal.prevMonthEnd} 23:59:59`
+   const warnings: string[] = []
+ 
+   const [balRes, curBillRes, prevBillRes, voucherRes] = await Promise.all([
+@@ -723,7 +712,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
+     EndTime?: string
+   }[])
+ 
+-  const todayIso = isoDate(now)
++  const todayIso = cal.today
+   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawVouchers.map((v, idx) => {
+     const total = num(v.VoucherValue) / 100
+     const remaining = num(v.VoucherBalance) / 100
+@@ -755,7 +744,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
+   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+   const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
+ 
+-  const dayOfMonth = Math.max(1, now.getDate())
++  const dayOfMonth = cal.dayOfMonth
+   const dailyBurnRate7d = monthGross / dayOfMonth
+   const availablePool = totalCreditRemaining + cashBalance
+   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
+@@ -764,7 +753,7 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
+     fetchedAt: Date.now(),
+     mode: 'bigquery',
+     currency,
+-    invoiceMonth: currentYearMonth(now),
++    invoiceMonth: cal.invoiceMonth,
+     account: {
+       name: `tencent/${acc.name}`,
+       displayName: `腾讯云账户 (${acc.tencentSecretId?.slice(0, 8)}***)`,
+@@ -839,9 +828,9 @@ function huaweiMeasureScale(measureId: unknown): number {
+ }
+ 
+ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+-  const now = new Date()
+-  const curCycle = currentDashMonth(now)
+-  const prevCycle = prevDashMonth(now)
++  const cal = billingCalendar(new Date(), CHINA_BILLING)
++  const curCycle = cal.month
++  const prevCycle = cal.prevMonth
+   const warnings: string[] = []
+ 
+   const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
+@@ -955,7 +944,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
+     measure_id?: number
+   }
+   const rawCoupons = (couponRes?.user_coupons as HwCoupon[]) || []
+-  const todayIso = isoDate(now)
++  const todayIso = cal.today
+   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
+     const scale = huaweiMeasureScale(c.measure_id)
+     const total = Math.max(0, num(c.face_value) * scale)
+@@ -989,7 +978,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
+   const totalCreditRemaining = grantsBreakdown.reduce((s, g) => s + g.remaining, 0)
+   const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, todayIso)
+ 
+-  const dayOfMonth = Math.max(1, now.getDate())
++  const dayOfMonth = cal.dayOfMonth
+   const dailyBurnRate7d = monthGross / dayOfMonth
+   const availablePool = totalCreditRemaining + cashBalance
+   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
+@@ -1007,7 +996,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
+     fetchedAt: Date.now(),
+     mode: 'bigquery',
+     currency,
+-    invoiceMonth: currentYearMonth(now),
++    invoiceMonth: cal.invoiceMonth,
+     account: {
+       name: `huawei/${acc.name}`,
+       displayName: `华为云 (${acc.huaweiSite === 'intl' ? '国际站' : '中国站'} · ${acc.huaweiAccessKey?.slice(0, 8)}***)`,
+@@ -1588,10 +1577,20 @@ export class CloudBillingManager extends EventEmitter {
+     return p
+   }
+ 
+-  async refreshAll(): Promise<Record<string, CloudBillingSummary>> {
++  async refreshAll(): Promise<CloudBillingRefreshAllResult> {
+     const targets = store.cloudBillingAccounts.filter((a) => a.mode === 'demo' || (a.mode === 'api' && this.hasCredentials(a)))
+-    await Promise.allSettled(targets.map((a) => this.refreshAccount(a.id)))
+-    return store.cloudBillingSummaries
++    const settled = await Promise.allSettled(targets.map((a) => this.refreshAccount(a.id)))
++    const failures: CloudBillingRefreshAllResult['failures'] = []
++    settled.forEach((r, i) => {
++      if (r.status === 'rejected') {
++        failures.push({
++          accountId: targets[i].id,
++          accountName: targets[i].name,
++          message: (r.reason as Error)?.message || String(r.reason)
++        })
++      }
++    })
++    return { summaries: store.cloudBillingSummaries, attempted: targets.length, failures }
+   }
+ 
+   private async fetchSummaryForAccount(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+diff --git a/app/src/main/cloudSigners.ts b/app/src/main/cloudSigners.ts
+index c376853..67859f1 100644
+--- a/app/src/main/cloudSigners.ts
++++ b/app/src/main/cloudSigners.ts
+@@ -23,6 +23,51 @@ export function rfc3986Encode(str: string): string {
+   return encodeURIComponent(str).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+ }
+ 
++// ---------- Provider billing calendar ----------
++
++export interface BillingCalendar {
++  today: string
++  tomorrow: string
++  thirtyDaysAgo: string
++  monthStart: string
++  prevMonthStart: string
++  prevMonthEnd: string
++  /** YYYY-MM */
++  month: string
++  prevMonth: string
++  /** YYYYMM */
++  invoiceMonth: string
++  dayOfMonth: number
++}
++
++/**
++ * Calendar dates in the provider's billing time zone, independent of the PC's time zone.
++ * AWS and Azure bill in UTC (0); Aliyun, Tencent and Huawei bill in UTC+8 (480).
++ */
++export function billingCalendar(now: Date, utcOffsetMinutes: number): BillingCalendar {
++  const DAY = 86400_000
++  // Shift once, then only ever use UTC getters / toISOString on the shifted value
++  const s = new Date(now.getTime() + utcOffsetMinutes * 60_000)
++  const iso = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
++  const y = s.getUTCFullYear()
++  const m = s.getUTCMonth()
++  const monthStartMs = Date.UTC(y, m, 1)
++  const prevStart = iso(Date.UTC(y, m - 1, 1))
++  const today = iso(s.getTime())
++  return {
++    today,
++    tomorrow: iso(s.getTime() + DAY),
++    thirtyDaysAgo: iso(s.getTime() - 29 * DAY),
++    monthStart: iso(monthStartMs),
++    prevMonthStart: prevStart,
++    prevMonthEnd: iso(monthStartMs - DAY),
++    month: today.slice(0, 7),
++    prevMonth: prevStart.slice(0, 7),
++    invoiceMonth: today.slice(0, 7).replace('-', ''),
++    dayOfMonth: s.getUTCDate()
++  }
++}
++
+ // ---------- AWS Signature Version 4 ----------
+ 
+ export interface AwsV4SignInput {
+diff --git a/app/src/main/ssh.ts b/app/src/main/ssh.ts
+index 8de671e..4738f09 100644
+--- a/app/src/main/ssh.ts
++++ b/app/src/main/ssh.ts
+@@ -22,6 +22,7 @@ const MAX_EXEC_RELAY_SERVICE_CHANNELS = 3
+ const MAX_RELAY_WAITERS = 32
+ const RELAY_WAIT_TIMEOUT_MS = 10_000
+ const MAX_RELAY_STDERR_BYTES = 2048
++const END_GRACE_MS = 2000
+ 
+ /** Open a raw TCP socket to host:port through an HTTP CONNECT or SOCKS5 proxy (or directly). */
+ export function proxySocket(proxy: ProxySettings, host: string, port: number, timeoutMs = 15000): Promise<net.Socket> {
+@@ -154,6 +155,8 @@ export class SshSession extends EventEmitter {
+   connected = false
+   forwardMode: 'unknown' | 'direct-tcpip' | 'exec-relay'
+   private closed = false
++  /** Transport below ssh2; needed because Client.destroy() is a no-op once Client.end() was called. */
++  private rawSock: net.Socket | null = null
+   private tunnels = new Map<string, Tunnel>()
+   private pendingTunnels = new Map<string, { remoteHost: string; remotePort: number; promise: Promise<Tunnel> }>()
+   private activeRelays = 0
+@@ -319,6 +322,11 @@ export class SshSession extends EventEmitter {
+     onPinFingerprint?: (fp: string) => void
+   ): Promise<void> {
+     const sock = await proxySocket(useProxy, vm.host, vm.port || 22)
++    if (this.closed) {
++      sock.destroy()
++      throw new Error('SSH 会话已关闭')
++    }
++    this.rawSock = sock
+     let mismatchError: Error | null = null
+     let pendingPin: string | null = null
+ 
+@@ -995,5 +1003,12 @@ export class SshSession extends EventEmitter {
+       /* ignore */
+     }
+     this.connected = false
++    // Client.end() also stops ssh2 keepalive. If the peer never answers the FIN, 'close' would never fire
++    // and VmRuntime would never reconnect, so force the transport down after a short grace period.
++    const sock = this.rawSock
++    if (sock && !sock.destroyed) {
++      const t = setTimeout(() => sock.destroy(), END_GRACE_MS)
++      sock.once('close', () => clearTimeout(t))
++    }
+   }
+ }
+diff --git a/app/src/main/store.ts b/app/src/main/store.ts
+index 2a25c74..ea019db 100644
+--- a/app/src/main/store.ts
++++ b/app/src/main/store.ts
+@@ -1,5 +1,5 @@
+ import { app, safeStorage } from 'electron'
+-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
++import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
+ import { join } from 'path'
+ import type {
+   CloudBillingAccount,
+@@ -129,19 +129,89 @@ function decrypt(v: string | undefined, onFail?: () => void): string | undefined
+   }
+ }
+ 
++/** Identity a VM secret belongs to. A preserved ciphertext is never written back for a different endpoint. */
++function vmBinding(vm: VmConfig): string {
++  return JSON.stringify([vm.host, vm.port || 22, vm.username || ''])
++}
++
++function cloudBinding(acc: CloudBillingAccount): string {
++  let origin = ''
++  try {
++    origin = new URL((acc.customApiUrl || '').trim()).origin
++  } catch {
++    /* not a custom API account */
++  }
++  return JSON.stringify([
++    acc.provider,
++    acc.awsAccessKeyId,
++    acc.azureTenantId,
++    acc.azureClientId,
++    acc.aliyunAccessKeyId,
++    acc.tencentSecretId,
++    acc.huaweiAccessKey,
++    origin
++  ])
++}
++
+ class Store {
++  /** Ciphertext that could not be decrypted this session, keyed `vm|cloud:<id>:<field>`; written back unchanged. */
++  private undecrypted = new Map<string, { raw: string; binding: string }>()
++  /** Set when the on-disk config is unreadable AND could not be preserved; every save then throws. */
++  private saveBlockedReason: string | null = null
+   private file = ''
+   private data: StoreData = defaults()
+   configWarnings: string[] = []
+ 
++  private parseConfigFile(path: string): StoreData {
++    const parsed = JSON.parse(readFileSync(path, 'utf8')) as StoreData
++    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('config root is not an object')
++    if (parsed.vms !== undefined && !Array.isArray(parsed.vms)) throw new Error('config.vms is not an array')
++    return parsed
++  }
++
++  /** Keep a copy of an unreadable config before anything can overwrite it; block saving if that fails. */
++  private preserveDamagedConfig(): void {
++    if (!existsSync(this.file)) return
++    const keep = `${this.file}.corrupt-${Date.now()}`
++    try {
++      copyFileSync(this.file, keep)
++      this.configWarnings.push(`本地配置文件损坏或读取失败，原文件已保留为 ${keep}`)
++    } catch {
++      this.saveBlockedReason = '本地配置文件无法读取且无法备份。为避免覆盖原有数据，本次运行不会保存任何更改。'
++      this.configWarnings.push(this.saveBlockedReason)
++    }
++  }
++
++  /** Read the config; if it is damaged, keep a copy, then fall back to the last good backup, then to defaults (null). */
++  private readConfigWithRecovery(): StoreData | null {
++    const bak = this.file + '.bak'
++    if (!existsSync(this.file) && !existsSync(bak)) return null
++    try {
++      return this.parseConfigFile(this.file)
++    } catch (e) {
++      console.error('[store] failed to read config', e)
++    }
++    this.preserveDamagedConfig()
++    try {
++      const raw = this.parseConfigFile(bak)
++      this.configWarnings.push('已从上一次的有效备份恢复配置，最近一次启动后的更改可能丢失。')
++      return raw
++    } catch {
++      this.configWarnings.push('没有可用的配置备份，已使用默认配置。')
++      return null
++    }
++  }
++
+   load(): void {
+     this.configWarnings = []
++    this.undecrypted.clear()
++    this.saveBlockedReason = null
+     const dir = app.getPath('userData')
+     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
+     this.file = join(dir, 'vmmon-config.json')
+-    if (existsSync(this.file)) {
++    const raw = this.readConfigWithRecovery()
++    if (raw) {
+       try {
+-        const raw = JSON.parse(readFileSync(this.file, 'utf8')) as StoreData
+         const d = defaults()
+         let failedVmSecrets = 0
+         let failedBillingSecret = false
+@@ -159,6 +229,7 @@ class Store {
+             for (const f of SECRET_FIELDS) {
+               out[f] = decrypt(vm[f], () => {
+                 failedVmSecrets++
++                this.undecrypted.set(`vm:${out.id}:${f}`, { raw: vm[f] as string, binding: vmBinding(out) })
+               })
+             }
+             return out
+@@ -179,6 +250,7 @@ class Store {
+                 for (const f of CLOUD_SECRET_FIELDS) {
+                   out[f] = decrypt(acc[f], () => {
+                     failedBillingSecret = true
++                    this.undecrypted.set(`cloud:${out.id}:${f}`, { raw: acc[f] as string, binding: cloudBinding(out) })
+                   })
+                 }
+                 return out
+@@ -240,19 +312,40 @@ class Store {
+           console.warn('[store]', msg)
+           this.configWarnings.push(msg)
+         }
++        // Refresh the backup only from a config that loaded completely
++        if (existsSync(this.file) && !this.configWarnings.some((w) => w.includes('.corrupt-'))) {
++          try {
++            copyFileSync(this.file, this.file + '.bak')
++          } catch (e) {
++            console.warn('[store] could not update config backup', (e as Error).message)
++          }
++        }
+       } catch (e) {
+-        console.error('[store] failed to read config, using defaults', e)
+-        this.configWarnings.push('本地配置文件损坏或读取失败，已回退为默认配置。')
++        console.error('[store] failed to load config, using defaults', e)
++        this.preserveDamagedConfig()
++        this.data = defaults()
++        this.configWarnings.push('配置内容无效，已回退为默认配置。')
+       }
+     }
+   }
+ 
++  /** Encrypt a live secret, or write the preserved ciphertext back if it still belongs to the same endpoint. */
++  private secretForDisk(plain: string | undefined, key: string, binding: string): string | undefined {
++    if (plain) {
++      this.undecrypted.delete(key)
++      return encrypt(plain)
++    }
++    const kept = this.undecrypted.get(key)
++    return kept && kept.binding === binding ? kept.raw : undefined
++  }
++
+   private save(data: StoreData = this.data): void {
++    if (this.saveBlockedReason) throw new Error(this.saveBlockedReason)
+     const out: StoreData = {
+       ...data,
+       vms: data.vms.map((vm) => {
+         const c: VmConfig = { ...vm }
+-        for (const f of SECRET_FIELDS) if (c[f]) c[f] = encrypt(c[f] as string)
++        for (const f of SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `vm:${vm.id}:${f}`, vmBinding(vm))
+         return c
+       }),
+       billing: {
+@@ -263,7 +356,7 @@ class Store {
+       },
+       cloudBillingAccounts: (data.cloudBillingAccounts || []).map((acc) => {
+         const c: CloudBillingAccount = { ...acc }
+-        for (const f of CLOUD_SECRET_FIELDS) if (c[f]) c[f] = encrypt(c[f] as string)
++        for (const f of CLOUD_SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
+         return c
+       })
+     }
+diff --git a/app/src/preload/index.ts b/app/src/preload/index.ts
+index 7b99478..b4d93b2 100644
+--- a/app/src/preload/index.ts
++++ b/app/src/preload/index.ts
+@@ -4,6 +4,7 @@ import type {
+   AppSnapshot,
+   BudgetAlertItem,
+   CloudBillingAccount,
++  CloudBillingRefreshAllResult,
+   CloudBillingSummary,
+   CreditGrant,
+   ExportImportResult,
+@@ -81,7 +82,7 @@ const api = {
+   deleteCloudBillingAccount: (id: string): Promise<void> => ipcRenderer.invoke('cloudBilling:delete', id),
+   refreshCloudBillingAccount: (id: string): Promise<CloudBillingSummary | null> =>
+     ipcRenderer.invoke('cloudBilling:refresh', id),
+-  refreshAllCloudBilling: (): Promise<Record<string, CloudBillingSummary>> =>
++  refreshAllCloudBilling: (): Promise<CloudBillingRefreshAllResult> =>
+     ipcRenderer.invoke('cloudBilling:refreshAll'),
+   syncGcpConsoleCredits: (payload: {
+     accountId?: string
+diff --git a/app/src/renderer/src/components/BrowserTab.vue b/app/src/renderer/src/components/BrowserTab.vue
+index 84c782f..70f979f 100644
+--- a/app/src/renderer/src/components/BrowserTab.vue
++++ b/app/src/renderer/src/components/BrowserTab.vue
+@@ -1,8 +1,8 @@
+ <script setup lang="ts">
+-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
++import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+ import type { CreditGrant } from '@shared/types'
+ import type { Tab } from '../store'
+-import { state, openVm, openBilling, isAllowedGcpSessionUrl, errMsg, toast } from '../store'
++import { state, openVm, openBilling, isAllowedGcpSessionUrl, reviveTunnelUrl, errMsg, toast } from '../store'
+ import ServicePanel from './ServicePanel.vue'
+ import Icon from './Icon.vue'
+ 
+@@ -284,11 +284,47 @@ function go(): void {
+   void wv.value?.loadURL(u)
+ }
+ 
+-function reload(): void {
+-  errText.value = ''
+-  wv.value?.reload()
++/** URL of the failed or current page; webview.getURL() is not reliable after a failed load. */
++let lastFailedUrl = ''
++
++async function reload(): Promise<void> {
++  const el = wv.value
++  if (!el) return
++  const hadError = Boolean(errText.value)
++  const cur = (hadError && lastFailedUrl) || el.getURL() || props.tab.url
++  try {
++    const next = await reviveTunnelUrl(props.tab, cur)
++    errText.value = ''
++    if (hadError || next !== cur) await el.loadURL(next).catch(() => {}) // did-fail-load reports the error
++    else el.reload()
++  } catch (e) {
++    toast('重新打开隧道失败: ' + errMsg(e), 'error')
++  }
+ }
+ 
++/** Open the service again from its saved settings (scheme / port / path may have changed). */
++async function reopenFromSettings(): Promise<void> {
++  if (!props.tab.svcId) return
++  try {
++    const r = await window.api.openService(props.tab.vmId, props.tab.svcId)
++    errText.value = ''
++    await wv.value?.loadURL(r.url).catch(() => {})
++  } catch (e) {
++    toast('重新打开失败: ' + errMsg(e), 'error')
++  }
++}
++
++// After an SSH reconnect the old tunnel is gone. Reopen it at once; reload only a page that already failed,
++// so a form the user is filling in is not lost.
++watch(
++  () => (props.tab.vmId ? state.statuses[props.tab.vmId]?.state : undefined),
++  (now, prev) => {
++    if (now !== 'connected' || prev === 'connected' || !props.tab.tunnelSvcId) return
++    if (errText.value) void reload()
++    else void reviveTunnelUrl(props.tab, wv.value?.getURL() || props.tab.url).catch(() => {})
++  }
++)
++
+ function openExt(): void {
+   void window.api.openExternal(addr.value)
+ }
+@@ -318,10 +354,11 @@ onMounted(() => {
+     syncNav()
+   })
+   el.addEventListener('did-fail-load', (e: Event) => {
+-    const ev = e as unknown as { errorCode: number; errorDescription: string; isMainFrame: boolean }
++    const ev = e as unknown as { errorCode: number; errorDescription: string; isMainFrame: boolean; validatedURL?: string }
+     if (ev.errorCode === -3 || !ev.isMainFrame) return // -3 = ERR_ABORTED
+     loading.value = false
+     props.tab.loading = false
++    lastFailedUrl = ev.validatedURL || addr.value
+     errText.value = `${ev.errorDescription} (${ev.errorCode})`
+   })
+ })
+@@ -398,7 +435,7 @@ onBeforeUnmount(() => {
+       </div>
+ 
+       <aside v-if="tab.svcId && showSide" class="side">
+-        <ServicePanel :vm-id="tab.vmId" :svc-id="tab.svcId" compact hide-open />
++        <ServicePanel :vm-id="tab.vmId" :svc-id="tab.svcId" compact hide-open @override-saved="reopenFromSettings" />
+       </aside>
+     </div>
+   </div>
+diff --git a/app/src/renderer/src/components/CommandPalette.vue b/app/src/renderer/src/components/CommandPalette.vue
+index 8fa227d..3afbce4 100644
+--- a/app/src/renderer/src/components/CommandPalette.vue
++++ b/app/src/renderer/src/components/CommandPalette.vue
+@@ -140,8 +140,12 @@ const allItems = computed<PaletteItem[]>(() => {
+         void window.api
+           .refreshAllCloudBilling()
+           .then((res) => {
+-            state.cloudBillingSummaries = res
+-            toast('多云账单已刷新', 'ok')
++            state.cloudBillingSummaries = res.summaries
++            if (!res.failures.length) toast('多云账单已刷新', 'ok')
++            else {
++              const names = res.failures.map((x) => `${x.accountName}: ${x.message}`).join('；')
++              toast(`${res.failures.length}/${res.attempted} 个账户刷新失败，仍显示旧数据。${names}`, 'error')
++            }
+           })
+           .catch((e) => toast('刷新失败: ' + errMsg(e), 'error'))
+       }
+diff --git a/app/src/renderer/src/components/ServicePanel.vue b/app/src/renderer/src/components/ServicePanel.vue
+index b5a1131..3d7853b 100644
+--- a/app/src/renderer/src/components/ServicePanel.vue
++++ b/app/src/renderer/src/components/ServicePanel.vue
+@@ -10,7 +10,7 @@ const props = withDefaults(
+   defineProps<{ vmId: string; svcId: string; compact?: boolean; hideOpen?: boolean; showPin?: boolean; pinned?: boolean }>(),
+   { compact: false, hideOpen: false, showPin: false, pinned: false }
+ )
+-const emit = defineEmits<{ close: []; togglePin: [] }>()
++const emit = defineEmits<{ close: []; togglePin: []; overrideSaved: [] }>()
+ 
+ const svc = computed(() => (state.services[props.vmId] || []).find((s) => s.id === props.svcId))
+ const vm = computed(() => vmById(props.vmId))
+@@ -96,6 +96,7 @@ async function saveOv(): Promise<void> {
+   try {
+     await window.api.setOverride(props.vmId, props.svcId, clean)
+     toast('已保存', 'ok')
++    emit('overrideSaved')
+   } catch (e) {
+     toast(errMsg(e), 'error')
+   }
+@@ -106,6 +107,7 @@ async function resetOverride(): Promise<void> {
+   Object.keys(ov).forEach((k) => delete (ov as Record<string, unknown>)[k])
+   ov.openMode = 'tunnel'
+   toast('已恢复默认', 'ok')
++  emit('overrideSaved')
+ }
+ 
+ const canControl = computed(() => svc.value && (svc.value.source === 'docker' || svc.value.source === 'systemd'))
+diff --git a/app/src/renderer/src/store.ts b/app/src/renderer/src/store.ts
+index f852ac7..3222bd6 100644
+--- a/app/src/renderer/src/store.ts
++++ b/app/src/renderer/src/store.ts
+@@ -29,6 +29,8 @@ export interface Tab {
+   tabType: 'browser' | 'terminal'
+   vmId: string
+   svcId: string | null
++  /** Service whose SSH tunnel serves this tab; unlike svcId it is kept on popup tabs */
++  tunnelSvcId?: string
+   title: string
+   url: string
+   partition: string
+@@ -287,6 +289,7 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void>
+       tabType: 'browser',
+       vmId,
+       svcId: svc.id,
++      tunnelSvcId: svc.id,
+       title: `${r.title} · ${vm?.name ?? ''}`,
+       url: r.url,
+       partition: r.partition,
+@@ -301,6 +304,29 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void>
+   }
+ }
+ 
++function isLoopbackUrl(url: string): boolean {
++  try {
++    return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
++  } catch {
++    return false
++  }
++}
++
++/**
++ * Reopen the SSH tunnel behind a tab (tunnels die with the SSH session) and return the URL to load.
++ * The page the user is on is kept; only scheme and local port follow the new tunnel.
++ */
++export async function reviveTunnelUrl(tab: Tab, currentUrl: string): Promise<string> {
++  if (!tab.tunnelSvcId || !isLoopbackUrl(currentUrl)) return currentUrl
++  const r = await window.api.openService(tab.vmId, tab.tunnelSvcId)
++  if (!isLoopbackUrl(r.url)) return r.url
++  const next = new URL(currentUrl)
++  const base = new URL(r.url)
++  next.protocol = base.protocol
++  next.host = base.host
++  return next.toString()
++}
++
+ const MAX_BROWSER_TABS = 24
+ 
+ export function openUrlTab(from: Tab, url: string): void {
+diff --git a/app/src/renderer/src/views/BillingView.vue b/app/src/renderer/src/views/BillingView.vue
+index 5db9b3b..82a036f 100644
+--- a/app/src/renderer/src/views/BillingView.vue
++++ b/app/src/renderer/src/views/BillingView.vue
+@@ -170,8 +170,12 @@ async function refreshAll(): Promise<void> {
+   refreshing.value = true
+   try {
+     const res = await window.api.refreshAllCloudBilling()
+-    state.cloudBillingSummaries = res
+-    toast('多云账单已刷新', 'ok')
++    state.cloudBillingSummaries = res.summaries
++    if (!res.failures.length) toast('多云账单已刷新', 'ok')
++    else {
++      const names = res.failures.map((x) => `${x.accountName}: ${x.message}`).join('；')
++      toast(`${res.failures.length}/${res.attempted} 个账户刷新失败，仍显示旧数据。${names}`, 'error')
++    }
+   } catch (e) {
+     toast('刷新失败: ' + errMsg(e), 'error')
+   } finally {
+@@ -509,7 +513,7 @@ onBeforeUnmount(() => {
+           <!-- Unified 4-cell KPI Strip (neutral amounts; only budget status colored) -->
+           <div class="kpi-strip card">
+             <div class="kpi-cell">
+-              <div class="kl">{{ fmtYm(bs.invoiceMonth) }} 净应付</div>
++              <div class="kl">{{ fmtYm(bs.invoiceMonth) }} 净应付 · 更新于 {{ new Date(bs.fetchedAt).toLocaleString() }}</div>
+               <div class="kv display-num">{{ money(bs.monthNetCost, bs.currency) }}</div>
+               <div class="ks muted">
+                 抵扣 -{{ money(bs.monthPromoDeduction + bs.monthOtherDiscounts, bs.currency) }}
+diff --git a/app/src/shared/types.ts b/app/src/shared/types.ts
+index 1bec324..1927657 100644
+--- a/app/src/shared/types.ts
++++ b/app/src/shared/types.ts
+@@ -508,6 +508,12 @@ export interface CloudBillingSummary extends GcpBillingSummary {
+   budgetStatus?: BudgetStatus | null
+ }
+ 
++export interface CloudBillingRefreshAllResult {
++  summaries: Record<string, CloudBillingSummary>
++  attempted: number
++  failures: { accountId: string; accountName: string; message: string }[]
++}
++
+ export interface BudgetAlertItem {
+   id: string
+   accountId: string
+diff --git a/app/tests/helpers/electron-stub.mjs b/app/tests/helpers/electron-stub.mjs
+new file mode 100644
+index 0000000..5e23dc6
+--- /dev/null
++++ b/app/tests/helpers/electron-stub.mjs
+@@ -0,0 +1,20 @@
++// Minimal Electron replacement so main-process modules can run under `node --test`.
++export const app = {
++  getPath: () => process.env.VMMON_TEST_USERDATA,
++  getAppPath: () => process.cwd(),
++  getVersion: () => '0.0.0-test'
++}
++export const safeStorage = {
++  isEncryptionAvailable: () => true,
++  encryptString: (s) => Buffer.from('E' + s),
++  decryptString: (b) => {
++    if (globalThis.__decryptFails) throw new Error('keychain locked')
++    return b.toString().slice(1)
++  }
++}
++export class Notification {
++  static isSupported() {
++    return false
++  }
++}
++export const session = { fromPartition: () => ({ clearStorageData: async () => {} }) }
+diff --git a/app/tests/helpers/register.mjs b/app/tests/helpers/register.mjs
+new file mode 100644
+index 0000000..577525c
+--- /dev/null
++++ b/app/tests/helpers/register.mjs
+@@ -0,0 +1,16 @@
++// Resolves what electron-vite normally resolves: `electron`, `@shared/*` and extensionless .ts imports.
++import { registerHooks } from 'node:module'
++import { existsSync } from 'node:fs'
++import { fileURLToPath } from 'node:url'
++
++registerHooks({
++  resolve(spec, ctx, next) {
++    if (spec === 'electron') return { url: new URL('./electron-stub.mjs', import.meta.url).href, shortCircuit: true }
++    if (spec.startsWith('@shared/')) return next(new URL(`../../src/shared/${spec.slice(8)}.ts`, import.meta.url).href, ctx)
++    if (spec.startsWith('.') && ctx.parentURL && !/\.\w+$/.test(spec)) {
++      const u = new URL(spec + '.ts', ctx.parentURL)
++      if (existsSync(fileURLToPath(u))) return next(u.href, ctx)
++    }
++    return next(spec, ctx)
++  }
++})
+diff --git a/app/tests/regression.test.ts b/app/tests/regression.test.ts
+new file mode 100644
+index 0000000..f753973
+--- /dev/null
++++ b/app/tests/regression.test.ts
+@@ -0,0 +1,166 @@
++import { after, describe, it } from 'node:test'
++import assert from 'node:assert/strict'
++import http from 'node:http'
++import net from 'node:net'
++import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import ssh2 from 'ssh2'
++
++const dir = mkdtempSync(join(tmpdir(), 'vmmon-'))
++process.env.VMMON_TEST_USERDATA = dir
++const cfgFile = join(dir, 'vmmon-config.json')
++const { store } = await import('../src/main/store.ts')
++const { manager } = await import('../src/main/manager.ts')
++const { cloudBillingManager } = await import('../src/main/cloudBilling.ts')
++const signers = await import('../src/main/cloudSigners.ts')
++
++const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
++const port = (s: net.Server): number => (s.address() as net.AddressInfo).port
++const listen = (s: net.Server): Promise<void> => new Promise((r) => s.listen(0, '127.0.0.1', () => r()))
++const vm = (over = {}): never =>
++  ({ id: 'v', name: 'v', kind: 'demo', host: 'h', port: 22, username: 'u', authType: 'password', password: 'ok', agentPort: 9527, ...over }) as never
++const disk = (): { vms: { password?: string }[] } => JSON.parse(readFileSync(cfgFile, 'utf8'))
++
++after(() => setTimeout(() => process.exit(), 200).unref())
++
++describe('billing calendar', () => {
++  it('does not depend on the PC time zone and respects the provider offset', () => {
++    const cal = (signers as never as { billingCalendar: (d: Date, o: number) => Record<string, unknown> }).billingCalendar
++    const utc = cal(new Date('2026-12-27T15:00:00Z'), 0)
++    assert.equal(utc.monthStart, '2026-12-01')
++    assert.equal(utc.prevMonthStart, '2026-11-01')
++    assert.equal(utc.prevMonthEnd, '2026-11-30')
++    assert.equal(utc.tomorrow, '2026-12-28')
++    // 06:00 on 1 December in Beijing is still 30 November in UTC
++    const edge = new Date('2026-11-30T22:00:00Z')
++    assert.equal(cal(edge, 480).monthStart, '2026-12-01')
++    assert.equal(cal(edge, 480).today, '2026-12-01')
++    assert.equal(cal(edge, 0).invoiceMonth, '202611')
++    // January rolls back to the previous year
++    assert.equal(cal(new Date('2027-01-05T00:00:00Z'), 0).prevMonth, '2026-12')
++  })
++})
++
++describe('config file recovery', () => {
++  it('keeps the damaged file and restores the last good backup', () => {
++    store.load()
++    store.upsertVm(vm())
++    store.load() // a clean start refreshes the backup
++    writeFileSync(cfgFile, readFileSync(cfgFile, 'utf8').slice(0, -5))
++    store.load()
++    assert.equal(store.vms.length, 1)
++    store.setTunnelPort('k', 21000)
++    assert.equal(disk().vms.length, 1)
++    assert.ok(readdirSync(dir).some((f) => f.includes('.corrupt-')))
++  })
++
++  it('treats valid JSON with a wrong shape as damaged and does not poison the backup', () => {
++    store.load()
++    writeFileSync(cfgFile, '{"version":1,"vms":{}}')
++    store.load()
++    assert.equal(store.vms.length, 1)
++    store.setTunnelPort('k', 21001)
++  })
++
++  it('writes ciphertext back unchanged when the keychain is unavailable', () => {
++    const before = disk().vms[0].password
++    const g = globalThis as { __decryptFails?: boolean }
++    g.__decryptFails = true
++    store.load()
++    g.__decryptFails = false
++    store.setTunnelPort('k', 21002)
++    assert.ok(before?.startsWith('enc:'))
++    assert.equal(disk().vms[0].password, before)
++  })
++
++  it('never carries preserved ciphertext over to a different host', () => {
++    const g = globalThis as { __decryptFails?: boolean }
++    g.__decryptFails = true
++    store.load()
++    g.__decryptFails = false
++    store.upsertVm(vm({ host: 'other', password: undefined }))
++    assert.equal(disk().vms[0].password, undefined)
++  })
++})
++
++describe('refreshAll', () => {
++  it('reports accounts that failed', async () => {
++    store.commitCloudBillingAccount({
++      id: 'c', name: 'c', provider: 'custom', mode: 'api', currency: 'USD', autoRefreshMinutes: 0, creditGrants: [],
++      customFetchMode: 'api', customApiUrl: 'http://127.0.0.1:9/x', customAuthType: 'none', customFieldMap: { monthGrossPath: 'a' }
++    } as never)
++    const r = (await cloudBillingManager.refreshAll()) as never as { attempted: number; failures: { accountId: string }[] }
++    assert.equal(r.attempted, 1)
++    assert.equal(r.failures[0].accountId, 'c')
++  })
++})
++
++describe('silent SSH link', () => {
++  it('reports an error quickly, reconnects, and lets a service tunnel be reopened on the same URL', { timeout: 90_000 }, async () => {
++    const web = http.createServer((_q, r) => r.end('panel'))
++    await listen(web)
++    const svc = {
++      id: 'docker:g', name: 'g', display_name: 'G', kind: 'grafana', status: 'running', health: 'healthy',
++      ports: [{ port: port(web), host_port: port(web), proto: 'tcp', bind: '127.0.0.1' }],
++      web: { port: port(web), scheme: 'http', path: '/' }
++    }
++    const agent = http.createServer((q, r) => {
++      const u = q.url || ''
++      r.end(JSON.stringify(u.includes('services') ? { services: [svc] } : u.includes('info') ? { agent_version: 'x' } : { ts: 1 }))
++    })
++    await listen(agent)
++    const key = ssh2.utils.generateKeyPairSync('ed25519')
++    const sshd = new ssh2.Server({ hostKeys: [key.private] }, (c) => {
++      c.on('error', () => {})
++      c.on('authentication', (a) => a.accept())
++      c.on('ready', () => {
++        c.on('tcpip', (accept, reject, i) => {
++          const s = net.connect(i.destPort, i.destIP, () => {
++            const ch = accept()
++            ch.on('error', () => {})
++            ch.pipe(s).pipe(ch)
++          })
++          s.on('error', () => reject?.())
++        })
++      })
++    })
++    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
++    // TCP relay that can drop every byte of one connection without closing it
++    let conns = 0
++    const silent = new Set<number>()
++    const relay = net.createServer({ allowHalfOpen: true }, (a) => {
++      const id = ++conns
++      const b = net.connect((sshd.address() as net.AddressInfo).port, '127.0.0.1')
++      a.on('data', (d) => silent.has(id) || b.write(d))
++      b.on('data', (d) => silent.has(id) || a.write(d))
++      a.on('error', () => {})
++      b.on('error', () => {})
++    })
++    await listen(relay)
++
++    store.settings.proxy = { type: 'none', host: '', port: 0 }
++    const log: { state: string; at: number }[] = []
++    let t0 = Date.now()
++    manager.on('status', (s: { state: string }) => log.push({ state: s.state, at: Date.now() - t0 }))
++    manager.saveVm(vm({ id: 'ssh', kind: 'ssh', host: '127.0.0.1', port: port(relay), agentToken: 't', agentPort: port(agent) }))
++    await sleep(2500)
++    const opened = await manager.openService('ssh', 'docker:g')
++    assert.equal((await fetch(opened.url)).status, 200)
++
++    log.length = 0
++    t0 = Date.now()
++    silent.add(conns)
++    while (Date.now() - t0 < 55_000 && !log.some((s) => s.state === 'connected')) await sleep(250)
++    const err = log.find((s) => s.state === 'error')
++    const ok = log.find((s) => s.state === 'connected')
++    console.log(`error after ${err?.at} ms, reconnected after ${ok?.at} ms`)
++    assert.ok(err && err.at < 25_000, 'error state must appear within 25 s')
++    assert.ok(ok, 'must reconnect within 55 s')
++
++    await sleep(500)
++    const again = await manager.openService('ssh', 'docker:g')
++    assert.equal(again.url, opened.url)
++    assert.equal((await fetch(again.url)).status, 200)
++  })
++})
