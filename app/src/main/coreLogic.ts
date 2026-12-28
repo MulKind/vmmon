@@ -936,6 +936,48 @@ export const DEFAULT_VM_ALERT_RULES: VmAlertRules = {
   alertOnServiceDown: true
 }
 
+/** Keep malformed numeric form fields out of polling timers and alert comparisons. */
+export function normalizeSettings(
+  input: Partial<Settings> = {},
+  proxyDefault: Settings['proxy'] = { type: 'http', host: '127.0.0.1', port: 10808 }
+): Settings {
+  const integer = (value: unknown, fallback: number, min: number, max: number): number => {
+    const n = typeof value === 'string' && value.trim() ? Number(value) : value
+    return typeof n === 'number' && Number.isFinite(n)
+      ? Math.max(min, Math.min(max, Math.round(n)))
+      : fallback
+  }
+  const flag = (value: unknown, fallback: boolean) => typeof value === 'boolean' ? value : fallback
+  const p = input.proxy
+  const r = input.vmAlertRules
+  const d = DEFAULT_VM_ALERT_RULES
+  return {
+    proxy: {
+      type: p?.type === 'http' || p?.type === 'socks5' || p?.type === 'none' ? p.type : proxyDefault.type,
+      host: typeof p?.host === 'string' && p.host.trim() ? p.host.trim() : proxyDefault.host,
+      port: integer(p?.port, proxyDefault.port, 1, 65535)
+    },
+    allowDirectFallback: flag(input.allowDirectFallback, false),
+    browserUseProxy: flag(input.browserUseProxy, true),
+    closeToTray: flag(input.closeToTray, true),
+    launchAtLogin: flag(input.launchAtLogin, false),
+    startMinimized: flag(input.startMinimized, false),
+    metricsIntervalMs: integer(input.metricsIntervalMs, 1000, 500, 3600000),
+    servicesIntervalMs: integer(input.servicesIntervalMs, 5000, 2000, 3600000),
+    historyPoints: integer(input.historyPoints, 900, 60, 3600),
+    notificationsEnabled: flag(input.notificationsEnabled, true),
+    alertCooldownMinutes: integer(input.alertCooldownMinutes, 30, 1, 1440),
+    vmAlertRules: {
+      enabled: flag(r?.enabled, d.enabled),
+      cpuThreshold: integer(r?.cpuThreshold, d.cpuThreshold, 10, 100),
+      memThreshold: integer(r?.memThreshold, d.memThreshold, 10, 100),
+      diskThreshold: integer(r?.diskThreshold, d.diskThreshold, 10, 100),
+      alertOnOffline: flag(r?.alertOnOffline, d.alertOnOffline),
+      alertOnServiceDown: flag(r?.alertOnServiceDown, d.alertOnServiceDown)
+    }
+  }
+}
+
 export interface VmAlertPayload {
   key: string
   level: 'warn' | 'critical'

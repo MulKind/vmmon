@@ -1,0 +1,163 @@
+import { beforeEach, afterEach, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { parseImportBundle } from '../src/main/coreLogic.ts'
+import { store } from '../src/main/store.ts'
+
+const stub = globalThis as { __decryptFails?: boolean }
+let dir: string
+let file: string
+const vm = { id: 'v', name: 'A', kind: 'ssh' as const, host: 'example.invalid', port: 22, username: 'test', authType: 'agent' as const, agentPort: 9527 }
+const disk = (path = file) => JSON.parse(readFileSync(path, 'utf8'))
+const load = (data: object) => {
+  writeFileSync(file, JSON.stringify(data))
+  store.load()
+}
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'vmmon-store-'))
+  process.env.VMMON_TEST_USERDATA = dir
+  file = join(dir, 'vmmon-config.json')
+  load({ version: 1, vms: [vm] })
+})
+afterEach(() => {
+  stub.__decryptFails = false
+  rmSync(dir, { recursive: true, force: true })
+})
+
+it('R03: failed writes do not change live references or leak into another save', () => {
+  const original = store.getVm('v')
+  const settings = store.settings
+  store.setTunnelPort('v|a', 21000)
+  const before = disk()
+  mkdirSync(file + '.tmp')
+  assert.throws(() => store.patchVm('v', { name: 'B' }))
+  assert.equal(original?.name, 'A')
+  assert.throws(() => store.upsertVm({ ...vm, id: 'new' }))
+  assert.throws(() => store.setSettings({ ...settings, closeToTray: false }))
+  assert.throws(() => store.setBilling({ ...store.billing, projectId: 'example' }))
+  assert.throws(() => store.setBillingSummary({} as NonNullable<typeof store.billingSummary>))
+  assert.throws(() => store.setTunnelPort('v|b', 21001))
+  assert.throws(() => store.deleteVm('v'))
+  assert.equal(store.getVm('v'), original)
+  assert.equal(store.settings, settings)
+  assert.deepEqual(disk(), before)
+  rmSync(file + '.tmp', { recursive: true })
+  store.setSettings(settings)
+  assert.deepEqual(disk(), before)
+})
+
+it('R03: a failed replacement retains undecrypted ciphertext', () => {
+  stub.__decryptFails = true
+  load({ vms: [{ ...vm, password: 'enc:RXRlc3Q=' }] })
+  mkdirSync(file + '.tmp')
+  assert.throws(() => store.upsertVm({ ...vm, password: 'synthetic' }))
+  rmSync(file + '.tmp', { recursive: true })
+  store.setTunnelPort('v|a', 21000)
+  assert.equal(disk().vms[0].password, 'enc:RXRlc3Q=')
+})
+
+const legacy = { billing: { mode: 'bigquery', projectId: 'sample', serviceAccountJson: 'enc:RXRlc3Q=' } }
+it('R01: locked legacy migration preserves ciphertext across saves and unlock', () => {
+  stub.__decryptFails = true
+  load(legacy)
+  store.setTunnelPort('v|s', 21000)
+  assert.equal(disk().cloudBillingAccounts[0].gcpServiceAccountJson, legacy.billing.serviceAccountJson)
+  store.load()
+  store.setSettings(store.settings)
+  stub.__decryptFails = false
+  store.load()
+  assert.equal(store.getCloudBillingAccount('gcp-primary')?.gcpServiceAccountJson, 'test')
+})
+
+it('R01: even a legacy key without project metadata survives migration', () => {
+  stub.__decryptFails = true
+  load({ billing: { serviceAccountJson: legacy.billing.serviceAccountJson } })
+  store.setSettings(store.settings)
+  assert.equal(disk().cloudBillingAccounts[0]?.gcpServiceAccountJson, legacy.billing.serviceAccountJson)
+})
+
+it('R01: do not restore a locked key after explicit clear or account change', () => {
+  stub.__decryptFails = true
+  for (const patch of [{ clearGcpKey: true }, { gcpProjectId: 'another' }, { gcpServiceAccountEmail: 'other@example.invalid' }]) {
+    load(legacy)
+    store.upsertCloudBillingAccount({ ...store.cloudBillingAccounts[0], ...patch })
+    assert.equal(disk().cloudBillingAccounts[0].gcpServiceAccountJson, undefined)
+  }
+})
+
+it('R02: wrong collection types restore the backup instead of running migration', () => {
+  for (const bad of [{ vms: {} }, { cloudBillingAccounts: null }, { cloudBillingAccounts: {} }]) {
+    load({ ...legacy, ...bad })
+    assert.equal(store.vms[0]?.id, 'v')
+    assert.equal(store.cloudBillingAccounts.length, 0)
+    assert.equal(disk(file + '.bak').vms[0].id, 'v')
+  }
+})
+
+it('C4: salvage newer entries, deduplicate damaged copies and keep the backup after save/reload', () => {
+  const before = disk(file + '.bak')
+  load({ vms: [null, { ...vm, name: 'new' }, { id: 0 }], cloudBillingAccounts: [false, { id: 'good' }] })
+  store.load()
+  assert.deepEqual(store.vms.map(v => v.name), ['new'])
+  assert.deepEqual(store.cloudBillingAccounts.map(a => a.id), ['good'])
+  assert.match(store.configWarnings.join(' '), /3/)
+  assert.equal(readdirSync(dir).filter(f => f.includes('.corrupt-')).length, 1)
+  assert.deepEqual(disk(file + '.bak'), before)
+  store.setTunnelPort('v|s', 21000)
+  store.load()
+  assert.equal(store.vms[0].name, 'new')
+  assert.deepEqual(disk(file + '.bak'), before)
+  store.setSettings(store.settings)
+  store.load()
+  assert.equal(disk(file + '.bak').vms[0].name, 'new')
+})
+
+it('C4: construction failure retries the backup without carrying locked secrets across attempts', () => {
+  stub.__decryptFails = true
+  load({ vms: [{ ...vm, password: 'enc:RXRlc3Q=' }], billing: { creditGrants: {} } })
+  assert.equal(store.vms[0]?.name, 'A')
+  store.setSettings(store.settings)
+  assert.equal(disk().vms[0].password, undefined)
+  assert.match(store.configWarnings.join(' '), /恢复/)
+})
+
+it('E5: load, save and partial imports normalize the same way', () => {
+  const malformed = {
+    metricsIntervalMs: '', servicesIntervalMs: -1, historyPoints: 99999, alertCooldownMinutes: ' ',
+    proxy: { type: 'bad', host: '  example.invalid ', port: 70000 },
+    vmAlertRules: { cpuThreshold: '', memThreshold: 4, diskThreshold: 110, enabled: 'false' }
+  }
+  load({ settings: malformed })
+  const clean = store.settings
+  assert.equal(clean.metricsIntervalMs, 1000)
+  assert.equal(clean.servicesIntervalMs, 2000)
+  assert.equal(clean.historyPoints, 3600)
+  assert.equal(clean.alertCooldownMinutes, 30)
+  assert.equal(clean.proxy.host, 'example.invalid')
+  assert.equal(clean.proxy.port, 65535)
+  assert.notEqual(clean.proxy.type, 'bad')
+  assert.deepEqual(clean.vmAlertRules, {
+    enabled: false, cpuThreshold: 90, memThreshold: 10, diskThreshold: 100,
+    alertOnOffline: true, alertOnServiceDown: true
+  })
+  load({})
+  const imported = parseImportBundle(JSON.stringify({ schema: 'vmmon-export-v1', settings: malformed }))
+  assert.deepEqual(store.setSettings(imported.settings!), clean)
+  assert.deepEqual(disk().settings, clean)
+  const partial = store.setSettings({ metricsIntervalMs: Infinity, alertCooldownMinutes: 2000 })
+  assert.equal(partial.alertCooldownMinutes, 1440)
+  assert.equal(partial.metricsIntervalMs, 1000)
+  assert.deepEqual(partial.proxy, clean.proxy)
+  assert.deepEqual(partial.vmAlertRules, clean.vmAlertRules)
+})
+
+it('E3: new installs keep 900 samples, existing preferences survive', () => {
+  process.env.VMMON_TEST_USERDATA = join(dir, 'fresh')
+  store.load()
+  assert.equal(store.settings.historyPoints, 900)
+  store.setSettings({ historyPoints: 300 })
+  store.load()
+  assert.equal(store.settings.historyPoints, 300)
+})

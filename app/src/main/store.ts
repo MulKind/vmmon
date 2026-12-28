@@ -1,6 +1,6 @@
 import { app, safeStorage } from 'electron'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
-import { join } from 'path'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
+import { basename, dirname, join } from 'path'
 import type {
   CloudBillingAccount,
   CloudBillingSummary,
@@ -10,7 +10,7 @@ import type {
   VmConfig
 } from '@shared/types'
 import {
-  DEFAULT_VM_ALERT_RULES,
+  normalizeSettings,
   mergeBillingSecrets,
   mergeVmSecrets,
   redactBilling,
@@ -31,6 +31,8 @@ export {
 
 interface StoreData {
   version: 1
+  /** Preserve the prior backup until a clean load and subsequent save. */
+  recoveredLists?: boolean
   settings: Settings
   vms: VmConfig[]
   /** stable local tunnel ports per service key so browser origins (and logins) persist */
@@ -60,20 +62,7 @@ function defaultProxy(): Settings['proxy'] {
 function defaults(): StoreData {
   return {
     version: 1,
-    settings: {
-      proxy: defaultProxy(),
-      allowDirectFallback: false,
-      browserUseProxy: true,
-      closeToTray: true,
-      launchAtLogin: false,
-      startMinimized: false,
-      metricsIntervalMs: 1000,
-      servicesIntervalMs: 5000,
-      historyPoints: 300,
-      notificationsEnabled: true,
-      alertCooldownMinutes: 30,
-      vmAlertRules: { ...DEFAULT_VM_ALERT_RULES }
-    },
+    settings: normalizeSettings({}, defaultProxy()),
     vms: [],
     tunnelPorts: {},
     billing: {
@@ -143,6 +132,9 @@ function cloudBinding(acc: CloudBillingAccount): string {
   }
   return JSON.stringify([
     acc.provider,
+    acc.gcpProjectId,
+    acc.gcpBillingAccountId,
+    acc.gcpServiceAccountEmail,
     acc.awsAccessKeyId,
     acc.azureTenantId,
     acc.azureClientId,
@@ -166,14 +158,23 @@ class Store {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as StoreData
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('config root is not an object')
     if (parsed.vms !== undefined && !Array.isArray(parsed.vms)) throw new Error('config.vms is not an array')
+    if (parsed.cloudBillingAccounts !== undefined && !Array.isArray(parsed.cloudBillingAccounts)) {
+      throw new Error('config.cloudBillingAccounts is not an array')
+    }
     return parsed
   }
 
   /** Keep a copy of an unreadable config before anything can overwrite it; block saving if that fails. */
   private preserveDamagedConfig(): void {
     if (!existsSync(this.file)) return
-    const keep = `${this.file}.corrupt-${Date.now()}`
     try {
+      const prefix = basename(this.file) + '.corrupt-'
+      const copies = readdirSync(dirname(this.file))
+        .filter((name) => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)))
+        .map((name) => Number(name.slice(prefix.length)))
+      const newest = copies.reduce((a, b) => Math.max(a, b), 0)
+      if (newest && readFileSync(this.file).equals(readFileSync(this.file + '.corrupt-' + newest))) return
+      const keep = `${this.file}.corrupt-${Math.max(Date.now(), newest + 1)}`
       copyFileSync(this.file, keep)
       try {
         chmodSync(keep, 0o600)
@@ -187,175 +188,180 @@ class Store {
     }
   }
 
-  /** Read the config; if it is damaged, keep a copy, then fall back to the last good backup, then to defaults (null). */
-  private readConfigWithRecovery(): StoreData | null {
-    const bak = this.file + '.bak'
-    if (!existsSync(this.file) && !existsSync(bak)) return null
-    try {
-      return this.parseConfigFile(this.file)
-    } catch (e) {
-      console.error('[store] failed to read config', e)
+  private buildConfig(raw: StoreData): StoreData {
+    const d = defaults()
+    let failedVmSecrets = 0
+    let failedBillingSecret = false
+    const data: StoreData = {
+      ...d,
+      ...raw,
+      settings: normalizeSettings(raw.settings ?? {}, d.settings.proxy),
+      vms: (raw.vms || []).map((vm) => {
+        const out: VmConfig = sanitizeVmHost({ ...vm })
+        for (const f of SECRET_FIELDS) {
+          out[f] = decrypt(vm[f], () => {
+            failedVmSecrets++
+            this.undecrypted.set(`vm:${out.id}:${f}`, { raw: vm[f] as string, binding: vmBinding(out) })
+          })
+        }
+        return out
+      }),
+      tunnelPorts: raw.tunnelPorts || {},
+      billing: {
+        ...d.billing,
+        ...(raw.billing || {}),
+        serviceAccountJson: decrypt(raw.billing?.serviceAccountJson, () => {
+          failedBillingSecret = true
+        }),
+        creditGrants: (raw.billing?.creditGrants || []).filter((g) => g.id !== 'default-trial')
+      },
+      billingSummary: raw.billingSummary || null,
+      cloudBillingAccounts: Array.isArray(raw.cloudBillingAccounts)
+        ? raw.cloudBillingAccounts.map((acc) => {
+            const out: CloudBillingAccount = { ...acc, creditGrants: acc.creditGrants || [] }
+            for (const f of CLOUD_SECRET_FIELDS) {
+              out[f] = decrypt(acc[f], () => {
+                failedBillingSecret = true
+                this.undecrypted.set(`cloud:${out.id}:${f}`, { raw: acc[f] as string, binding: cloudBinding(out) })
+              })
+            }
+            return out
+          })
+        : [],
+      cloudBillingSummaries: raw.cloudBillingSummaries || {}
     }
-    this.preserveDamagedConfig()
-    try {
-      const raw = this.parseConfigFile(bak)
-      this.configWarnings.push('已从上一次的有效备份恢复配置，最近一次启动后的更改可能丢失。')
-      return raw
-    } catch {
-      this.configWarnings.push('没有可用的配置备份，已使用默认配置。')
-      return null
+
+    // Seamless one-time migration from legacy single-GCP config to multi-cloud account list
+    if (!Array.isArray(raw.cloudBillingAccounts)) {
+      const b = data.billing
+      const hasLegacyGcp =
+        b.mode !== 'unconfigured' ||
+        Boolean(raw.billing?.serviceAccountJson) ||
+        Boolean(b.projectId) ||
+        (b.creditGrants && b.creditGrants.length > 0)
+      if (hasLegacyGcp) {
+        const migratedId = 'gcp-primary'
+        const migratedAcc: CloudBillingAccount = {
+          id: migratedId,
+          name: b.projectId ? `GCP (${b.projectId})` : 'Google Cloud',
+          provider: 'gcp',
+          mode: b.mode === 'bigquery' ? 'api' : b.mode,
+          currency: b.currency || 'USD',
+          monthlyBudget: b.monthlyBudget,
+          budgetAlertPct: 80,
+          autoRefreshMinutes: b.autoRefreshMinutes ?? 30,
+          creditGrants: b.creditGrants || [],
+          consoleSyncedAt: b.consoleSyncedAt,
+          gcpProjectId: b.projectId,
+          gcpDatasetId: b.datasetId || 'billing_export',
+          gcpTableId: b.tableId,
+          gcpBillingAccountId: b.billingAccountId,
+          gcpServiceAccountJson: b.serviceAccountJson,
+          gcpServiceAccountEmail: b.serviceAccountEmail
+        }
+        if (failedBillingSecret && raw.billing?.serviceAccountJson) {
+          // Move the locked ciphertext to the same account as a successful migration.
+          this.undecrypted.set(`cloud:${migratedId}:gcpServiceAccountJson`, {
+            raw: raw.billing.serviceAccountJson,
+            binding: cloudBinding(migratedAcc)
+          })
+        }
+        data.cloudBillingAccounts = [migratedAcc]
+        if (data.billingSummary) {
+          data.cloudBillingSummaries = {
+            [migratedId]: {
+              ...data.billingSummary,
+              accountId: migratedId,
+              accountName: migratedAcc.name,
+              provider: 'gcp',
+              cashBalance: null,
+              budgetStatus: null
+            }
+          }
+        }
+      }
     }
+    if (failedVmSecrets > 0) {
+      const msg = `有 ${failedVmSecrets} 项已保存的虚拟机加密凭据无法被当前系统密钥链解密，对应虚拟机可能需要重新填写密码或重连 Agent。`
+      console.warn('[store]', msg)
+      this.configWarnings.push(msg)
+    }
+    if (failedBillingSecret) {
+      const msg = '已保存的云账单密钥无法被当前系统密钥链解密，请在账单设置中为对应账户重新填写或导入密钥。'
+      console.warn('[store]', msg)
+      this.configWarnings.push(msg)
+    }
+    return data
   }
 
   load(): void {
     this.configWarnings = []
-    this.undecrypted.clear()
     this.saveBlockedReason = null
+    this.undecrypted.clear()
+    this.data = defaults()
     const dir = app.getPath('userData')
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.file = join(dir, 'vmmon-config.json')
-    const raw = this.readConfigWithRecovery()
-    if (raw) {
-      try {
-        const d = defaults()
-        let failedVmSecrets = 0
-        let failedBillingSecret = false
-        this.data = {
-          ...d,
-          ...raw,
-          settings: {
-            ...d.settings,
-            ...raw.settings,
-            proxy: { ...d.settings.proxy, ...raw.settings?.proxy },
-            vmAlertRules: { ...DEFAULT_VM_ALERT_RULES, ...raw.settings?.vmAlertRules }
-          },
-          vms: (raw.vms || []).map((vm) => {
-            const out: VmConfig = sanitizeVmHost({ ...vm })
-            for (const f of SECRET_FIELDS) {
-              out[f] = decrypt(vm[f], () => {
-                failedVmSecrets++
-                this.undecrypted.set(`vm:${out.id}:${f}`, { raw: vm[f] as string, binding: vmBinding(out) })
-              })
-            }
-            return out
-          }),
-          tunnelPorts: raw.tunnelPorts || {},
-          billing: {
-            ...d.billing,
-            ...(raw.billing || {}),
-            serviceAccountJson: decrypt(raw.billing?.serviceAccountJson, () => {
-              failedBillingSecret = true
-            }),
-            creditGrants: (raw.billing?.creditGrants || []).filter((g) => g.id !== 'default-trial')
-          },
-          billingSummary: raw.billingSummary || null,
-          cloudBillingAccounts: Array.isArray(raw.cloudBillingAccounts)
-            ? raw.cloudBillingAccounts.map((acc) => {
-                const out: CloudBillingAccount = { ...acc, creditGrants: acc.creditGrants || [] }
-                for (const f of CLOUD_SECRET_FIELDS) {
-                  out[f] = decrypt(acc[f], () => {
-                    failedBillingSecret = true
-                    this.undecrypted.set(`cloud:${out.id}:${f}`, { raw: acc[f] as string, binding: cloudBinding(out) })
-                  })
-                }
-                return out
-              })
-            : [],
-          cloudBillingSummaries: raw.cloudBillingSummaries || {}
-        }
+    const bak = this.file + '.bak'
+    if (!existsSync(this.file) && !existsSync(bak)) return
 
-        // Seamless one-time migration from legacy single-GCP config to multi-cloud account list
-        if (!Array.isArray(raw.cloudBillingAccounts)) {
-          const b = this.data.billing
-          const hasLegacyGcp =
-            b.mode !== 'unconfigured' ||
-            Boolean(b.serviceAccountJson) ||
-            Boolean(b.projectId) ||
-            (b.creditGrants && b.creditGrants.length > 0)
-          if (hasLegacyGcp) {
-            const migratedId = 'gcp-primary'
-            const migratedAcc: CloudBillingAccount = {
-              id: migratedId,
-              name: b.projectId ? `GCP (${b.projectId})` : 'Google Cloud',
-              provider: 'gcp',
-              mode: b.mode === 'bigquery' ? 'api' : b.mode,
-              currency: b.currency || 'USD',
-              monthlyBudget: b.monthlyBudget,
-              budgetAlertPct: 80,
-              autoRefreshMinutes: b.autoRefreshMinutes ?? 30,
-              creditGrants: b.creditGrants || [],
-              consoleSyncedAt: b.consoleSyncedAt,
-              gcpProjectId: b.projectId,
-              gcpDatasetId: b.datasetId || 'billing_export',
-              gcpTableId: b.tableId,
-              gcpBillingAccountId: b.billingAccountId,
-              gcpServiceAccountJson: b.serviceAccountJson,
-              gcpServiceAccountEmail: b.serviceAccountEmail
-            }
-            this.data.cloudBillingAccounts = [migratedAcc]
-            if (this.data.billingSummary) {
-              this.data.cloudBillingSummaries = {
-                [migratedId]: {
-                  ...this.data.billingSummary,
-                  accountId: migratedId,
-                  accountName: migratedAcc.name,
-                  provider: 'gcp',
-                  cashBalance: null,
-                  budgetStatus: null
-                }
-              }
-            }
-          }
+    for (const path of [this.file, bak]) {
+      const primary = path === this.file
+      this.undecrypted.clear()
+      try {
+        const raw = this.parseConfigFile(path)
+        const valid = (item: unknown): boolean =>
+          !!item && typeof item === 'object' && 'id' in item && typeof item.id === 'string'
+        const count = (raw.vms?.length ?? 0) + (raw.cloudBillingAccounts?.length ?? 0)
+        raw.vms = (raw.vms ?? []).filter(valid)
+        // Absence is the legacy migration signal. Never turn it into an empty list.
+        if (raw.cloudBillingAccounts) raw.cloudBillingAccounts = raw.cloudBillingAccounts.filter(valid)
+        const dropped = count - raw.vms.length - (raw.cloudBillingAccounts?.length ?? 0)
+        const recovered = raw.recoveredLists === true
+        delete raw.recoveredLists
+        this.data = this.buildConfig(raw)
+        if (dropped) {
+          if (primary) this.preserveDamagedConfig()
+          this.data.recoveredLists = true
+          this.configWarnings.push(`已跳过 ${dropped} 条无效的虚拟机或云账单账户记录，其他记录已保留。`)
         }
-        if (failedVmSecrets > 0) {
-          const msg = `有 ${failedVmSecrets} 项已保存的虚拟机加密凭据无法被当前系统密钥链解密，对应虚拟机可能需要重新填写密码或重连 Agent。`
-          console.warn('[store]', msg)
-          this.configWarnings.push(msg)
-        }
-        if (failedBillingSecret) {
-          const msg = '已保存的云账单密钥无法被当前系统密钥链解密，请在账单设置中为对应账户重新填写或导入密钥。'
-          console.warn('[store]', msg)
-          this.configWarnings.push(msg)
-        }
-        // Refresh the backup only from a config that loaded completely
-        if (existsSync(this.file) && !this.configWarnings.some((w) => w.includes('.corrupt-'))) {
+        if (!primary) {
+          this.configWarnings.push('已从上一次的有效备份恢复配置，最近一次启动后的更改可能丢失。')
+        } else if (!dropped && !recovered) {
           try {
-            copyFileSync(this.file, this.file + '.bak')
-            try {
-              chmodSync(this.file + '.bak', 0o600)
-            } catch {
-              /* ignore on platforms without POSIX chmod */
-            }
+            copyFileSync(this.file, bak)
+            chmodSync(bak, 0o600)
           } catch (e) {
             console.warn('[store] could not update config backup', (e as Error).message)
           }
         }
+        return
       } catch (e) {
-        console.error('[store] failed to load config, using defaults', e)
-        this.preserveDamagedConfig()
-        this.data = defaults()
-        this.configWarnings.push('配置内容无效，已回退为默认配置。')
+        console.error('[store] failed to load config', e)
+        if (primary) this.preserveDamagedConfig()
       }
     }
+    this.undecrypted.clear()
+    this.configWarnings.push('没有可用的配置备份，已使用默认配置。')
   }
 
   /** Encrypt a live secret, or write the preserved ciphertext back if it still belongs to the same endpoint. */
-  private secretForDisk(plain: string | undefined, key: string, binding: string): string | undefined {
-    if (plain) {
-      this.undecrypted.delete(key)
-      return encrypt(plain)
-    }
+  private secretForDisk(retained: typeof this.undecrypted, plain: string | undefined, key: string, binding: string): string | undefined {
+    if (plain) return encrypt(plain)
     const kept = this.undecrypted.get(key)
-    return kept && kept.binding === binding ? kept.raw : undefined
+    if (!kept || kept.binding !== binding) return undefined
+    retained.set(key, kept)
+    return kept.raw
   }
 
-  private save(data: StoreData = this.data): void {
+  private save(data: StoreData, clearGcpKeyFor?: string): void {
     if (this.saveBlockedReason) throw new Error(this.saveBlockedReason)
+    const retained: typeof this.undecrypted = new Map()
     const out: StoreData = {
       ...data,
       vms: data.vms.map((vm) => {
         const c: VmConfig = { ...vm }
-        for (const f of SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `vm:${vm.id}:${f}`, vmBinding(vm))
+        for (const f of SECRET_FIELDS) c[f] = this.secretForDisk(retained, c[f], `vm:${vm.id}:${f}`, vmBinding(vm))
         return c
       }),
       billing: {
@@ -366,13 +372,18 @@ class Store {
       },
       cloudBillingAccounts: (data.cloudBillingAccounts || []).map((acc) => {
         const c: CloudBillingAccount = { ...acc }
-        for (const f of CLOUD_SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
+        for (const f of CLOUD_SECRET_FIELDS) {
+          if (f === 'gcpServiceAccountJson' && acc.id === clearGcpKeyFor && !c[f]) continue
+          c[f] = this.secretForDisk(retained, c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
+        }
         return c
       })
     }
     const tmp = this.file + '.tmp'
     writeFileSync(tmp, JSON.stringify(out, null, 2), { encoding: 'utf8', mode: 0o600 })
     renameSync(tmp, this.file)
+    this.data = data
+    this.undecrypted = retained
     try {
       chmodSync(this.file, 0o600)
     } catch {
@@ -392,9 +403,16 @@ class Store {
     return this.data.settings
   }
 
-  setSettings(s: Settings): void {
-    this.data.settings = s
-    this.save()
+  setSettings(s: Partial<Settings>): Settings {
+    const old = this.data.settings
+    const settings = normalizeSettings({
+      ...old,
+      ...s,
+      proxy: { ...old.proxy, ...s.proxy },
+      vmAlertRules: { ...old.vmAlertRules!, ...s.vmAlertRules }
+    }, defaultProxy())
+    this.save({ ...this.data, settings })
+    return settings
   }
 
   get vms(): VmConfig[] {
@@ -413,18 +431,19 @@ class Store {
     const existing = this.getVm(vm.id)
     const merged = mergeVmSecrets(vm, existing)
     const i = this.data.vms.findIndex((v) => v.id === merged.id)
-    if (i >= 0) this.data.vms[i] = merged
-    else this.data.vms.push(merged)
-    this.save()
+    const vms = [...this.data.vms]
+    if (i >= 0) vms[i] = merged
+    else vms.push(merged)
+    this.save({ ...this.data, vms })
     return merged
   }
 
   patchVm(id: string, patch: Partial<VmConfig>): VmConfig | undefined {
     const vm = this.getVm(id)
     if (!vm) return undefined
-    Object.assign(vm, patch)
-    this.save()
-    return vm
+    const updated = { ...vm, ...patch }
+    this.save({ ...this.data, vms: this.data.vms.map((v) => v === vm ? updated : v) })
+    return updated
   }
 
   tunnelPortsForVm(id: string): number[] {
@@ -436,10 +455,9 @@ class Store {
   }
 
   deleteVm(id: string): void {
-    this.data.vms = this.data.vms.filter((v) => v.id !== id)
-    for (const k of Object.keys(this.data.tunnelPorts)) if (k.startsWith(id + '|')) delete this.data.tunnelPorts[k]
-    for (const f of SECRET_FIELDS) this.undecrypted.delete(`vm:${id}:${f}`)
-    this.save()
+    const tunnelPorts = { ...this.data.tunnelPorts }
+    for (const k of Object.keys(tunnelPorts)) if (k.startsWith(id + '|')) delete tunnelPorts[k]
+    this.save({ ...this.data, vms: this.data.vms.filter((v) => v.id !== id), tunnelPorts })
   }
 
   getTunnelPort(key: string): number | undefined {
@@ -447,8 +465,7 @@ class Store {
   }
 
   setTunnelPort(key: string, port: number): void {
-    this.data.tunnelPorts[key] = port
-    this.save()
+    this.save({ ...this.data, tunnelPorts: { ...this.data.tunnelPorts, [key]: port } })
   }
 
   usedTunnelPorts(): Set<number> {
@@ -465,8 +482,7 @@ class Store {
 
   setBilling(cfg: GcpBillingConfig): GcpBillingConfig {
     const merged = mergeBillingSecrets(cfg, this.data.billing)
-    this.data.billing = merged
-    this.save()
+    this.save({ ...this.data, billing: merged })
     return merged
   }
 
@@ -475,8 +491,7 @@ class Store {
   }
 
   setBillingSummary(summary: GcpBillingSummary | null): void {
-    this.data.billingSummary = summary
-    this.save()
+    this.save({ ...this.data, billingSummary: summary })
   }
 
   get cloudBillingAccounts(): CloudBillingAccount[] {
@@ -538,15 +553,14 @@ class Store {
       cloudBillingAccounts: nextAccounts,
       cloudBillingSummaries: nextSummaries
     }
-    this.save(nextData)
-    this.data = nextData
+    this.save(nextData, preMergedAcc.clearGcpKey ? cleaned.id : undefined)
     return cleaned
   }
 
   upsertCloudBillingAccount(acc: CloudBillingAccount): CloudBillingAccount {
     const existing = this.getCloudBillingAccount(acc.id)
     const merged = mergeCloudBillingSecrets(acc, existing)
-    return this.commitCloudBillingAccount(merged, undefined)
+    return this.commitCloudBillingAccount({ ...merged, clearGcpKey: acc.clearGcpKey }, undefined)
   }
 
   deleteCloudBillingAccount(id: string): void {
@@ -559,8 +573,6 @@ class Store {
       cloudBillingSummaries: nextSummaries
     }
     this.save(nextData)
-    this.data = nextData
-    for (const f of CLOUD_SECRET_FIELDS) this.undecrypted.delete(`cloud:${id}:${f}`)
   }
 
   get cloudBillingSummaries(): Record<string, CloudBillingSummary> {
@@ -574,7 +586,6 @@ class Store {
     }
     const nextData: StoreData = { ...this.data, cloudBillingSummaries: nextSummaries }
     this.save(nextData)
-    this.data = nextData
   }
 
   deleteCloudBillingSummary(id: string): void {
@@ -583,7 +594,6 @@ class Store {
     delete nextSummaries[id]
     const nextData: StoreData = { ...this.data, cloudBillingSummaries: nextSummaries }
     this.save(nextData)
-    this.data = nextData
   }
 }
 
