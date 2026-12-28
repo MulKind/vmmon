@@ -1034,11 +1034,12 @@ describe('vm and service alerts', () => {
       let cpuPct = 95
       let memPct = 95
       let svcHealth = 'down'
+      let mockTs = 0
       const mockAgent = {
         destroy: () => {},
         get: async (path: string) => {
           if (path.includes('metrics')) {
-            return { ts: 1, cpu: { percent: cpuPct }, mem: { percent: memPct }, disks: [], net: { rx_bps: 0, tx_bps: 0 }, disk_io: { read_bps: 0, write_bps: 0 }, load: [0, 0, 0] }
+            return { ts: ++mockTs, cpu: { percent: cpuPct }, mem: { percent: memPct }, disks: [], net: { rx_bps: 0, tx_bps: 0 }, disk_io: { read_bps: 0, write_bps: 0 }, load: [0, 0, 0] }
           }
           return {
             services: [{ id: 'docker:api', name: 'api', display_name: 'API', health: svcHealth, status: 'running' }]
@@ -1182,6 +1183,666 @@ describe('ssh auth failure handling (B5)', () => {
     } finally {
       manager.deleteVm('b5-key')
       sshd.close()
+    }
+  })
+})
+
+describe('round 2 monitoring fixes', () => {
+  it('clears info and services and emits reset only when host, port, or kind changes (R04)', async () => {
+    store.load()
+    const resets: string[] = []
+    const onReset = (id: string): void => {
+      resets.push(id)
+    }
+    manager.on('reset', onReset)
+    try {
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM A', kind: 'demo', host: '10.0.0.1', port: 22 }))
+      const rt = manager.rt('r04-vm')
+      // Wait for demo VM to populate info and services
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline && (!rt.info || rt.services.length === 0)) await sleep(40)
+      assert.ok(rt.info, 'demo VM should populate info')
+      assert.ok(rt.services.length > 0, 'demo VM should populate services')
+      const oldSvcId = rt.services[0].id
+
+      // Reconnecting to the same host must NOT reset or emit reset
+      manager.reconnect('r04-vm')
+      assert.equal(resets.length, 0)
+      assert.ok(rt.info, 'normal reconnect must keep info')
+      assert.ok(rt.services.length > 0, 'normal reconnect must keep services')
+
+      // Changing only name must NOT reset
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM A Renamed', kind: 'demo', host: '10.0.0.1', port: 22 }))
+      assert.equal(resets.length, 0)
+
+      // Changing kind/host to an unreachable SSH host MUST clear info & services, emit reset, and refuse opening old service
+      store.settings.proxy = { type: 'none', host: '', port: 0 }
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM B', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      assert.deepEqual(resets, ['r04-vm'])
+      assert.equal(rt.info, null)
+      assert.deepEqual(rt.services, [])
+      assert.equal(manager.infos()['r04-vm'], undefined)
+      assert.deepEqual(manager.servicesAll()['r04-vm'], [])
+      await assert.rejects(() => manager.openService('r04-vm', oldSvcId), /服务不存在/)
+
+      // Changing port on SSH host also resets
+      resets.length = 0
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM B', kind: 'ssh', host: '127.0.0.1', port: 2222 }))
+      assert.deepEqual(resets, ['r04-vm'])
+    } finally {
+      manager.off('reset', onReset)
+      manager.deleteVm('r04-vm')
+    }
+  })
+
+  it('keeps metrics fast (< 1.5s) while two 4s actions run sequentially without starving sockets (D3)', async () => {
+    const { AgentClient } = await import('../src/main/agent.ts')
+    let inFlightActions = 0
+    let maxConcurrentActions = 0
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url?.includes('/action')) {
+        inFlightActions++
+        maxConcurrentActions = Math.max(maxConcurrentActions, inFlightActions)
+        setTimeout(() => {
+          inFlightActions--
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, output: 'done' }))
+        }, 4000)
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ts: 123, cpu: { percent: 10 } }))
+    })
+    await listen(server)
+    store.load()
+    const client = new AgentClient(port(server), 'tok')
+    try {
+      // 1. Direct AgentClient check: two 4s POSTs must NOT block GET /api/v1/metrics
+      const p1 = client.post('/api/v1/services/a/action', { action: 'restart' }, 10000)
+      const p2 = client.post('/api/v1/services/b/action', { action: 'restart' }, 10000)
+      await sleep(100)
+      const t0 = Date.now()
+      const m = await client.get<{ ts: number }>('/api/v1/metrics', 1500)
+      const elapsed = Date.now() - t0
+      assert.equal(m.ts, 123)
+      assert.ok(elapsed < 1500, `metrics took ${elapsed}ms while actions ran`)
+      assert.equal(maxConcurrentActions, 1, 'POST action agent must keep maxSockets = 1')
+
+      // 2. VmManager.action serialization check (using a fast stub agent on a runtime)
+      manager.saveVm(vm({ id: 'd3-vm', name: 'd3-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      const rt = manager.rt('d3-vm') as unknown as { stop: () => void; agent: unknown }
+      rt.stop()
+      const order: string[] = []
+      let activeMgrActions = 0
+      let maxMgrActions = 0
+      rt.agent = {
+        destroy: () => {},
+        post: async (path: string) => {
+          activeMgrActions++
+          maxMgrActions = Math.max(maxMgrActions, activeMgrActions)
+          order.push('start:' + path)
+          await sleep(60)
+          order.push('end:' + path)
+          activeMgrActions--
+          return { ok: true, output: '' }
+        }
+      }
+      await Promise.all([
+        manager.action('d3-vm', 'svc1', 'restart'),
+        manager.action('d3-vm', 'svc2', 'stop')
+      ])
+      assert.equal(maxMgrActions, 1, 'VmManager.action must run actions for one VM sequentially')
+      assert.deepEqual(order, [
+        'start:/api/v1/services/svc1/action',
+        'end:/api/v1/services/svc1/action',
+        'start:/api/v1/services/svc2/action',
+        'end:/api/v1/services/svc2/action'
+      ])
+      manager.deleteVm('d3-vm')
+
+      client.destroy()
+      await Promise.allSettled([p1, p2])
+    } finally {
+      client.destroy()
+      server.close()
+    }
+  })
+
+  it('clears exact outage cooldown after 5m continuous recovery but suppresses flapping (D4)', async () => {
+    store.load()
+    const prevRules = store.settings.vmAlertRules
+    store.settings.vmAlertRules = {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 90,
+      alertOnOffline: true,
+      alertOnServiceDown: true,
+      cooldownMinutes: 30
+    }
+    notificationHub.setConfigProvider(() => ({ enabled: true, defaultCooldownMs: 30 * 60_000 }))
+    notificationHub.clearCooldown()
+    const sent: { key: string }[] = []
+    const onNotify = (ev: { key: string }): void => {
+      sent.push(ev)
+    }
+    notificationHub.on('notify', onNotify)
+    try {
+      manager.saveVm(vm({ id: 'd4-vm', name: 'd4-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      const rt = manager.rt('d4-vm') as unknown as {
+        stop: () => void
+        stopped: boolean
+        agent: unknown
+        setStatus: (state: string, msg?: string, now?: number) => void
+        pollMetrics: (now?: number) => Promise<void>
+        pollServices: (now?: number) => Promise<void>
+      }
+      rt.stop()
+      rt.stopped = false
+
+      let svcHealth = 'down'
+      rt.agent = {
+        destroy: () => {},
+        get: async (path: string) => {
+          if (path.includes('metrics')) {
+            return { ts: Date.now(), cpu: { percent: 10 }, mem: { percent: 10 }, disks: [], net: { rx_bps: 0, tx_bps: 0 }, disk_io: { read_bps: 0, write_bps: 0 }, load: [0, 0, 0] }
+          }
+          return {
+            services: [{ id: 'docker:web', name: 'web', display_name: 'Web', health: svcHealth, status: 'running' }]
+          }
+        }
+      }
+
+      // 1. Service down -> 6m healthy -> down again => 2 notifications
+      const t0 = 1_000_000
+      await rt.pollServices(t0)
+      await rt.pollServices(t0 + 25_000) // down #1 notifies
+      assert.equal(sent.filter((s) => s.key === 'svc:d4-vm:docker:web:down').length, 1)
+
+      svcHealth = 'healthy'
+      await rt.pollServices(t0 + 30_000) // recovery starts
+      await rt.pollServices(t0 + 30_000 + 6 * 60_000) // 6m continuous healthy -> cooldown cleared
+
+      svcHealth = 'down'
+      await rt.pollServices(t0 + 400_000)
+      await rt.pollServices(t0 + 425_000) // down #2 notifies!
+      assert.equal(sent.filter((s) => s.key === 'svc:d4-vm:docker:web:down').length, 2)
+
+      // 2. Service flapping every 1 minute => still only 1 additional notification (total stays 2)
+      svcHealth = 'healthy'
+      await rt.pollServices(t0 + 430_000)
+      await rt.pollServices(t0 + 480_000) // only 50s healthy (< 5m)
+      svcHealth = 'down'
+      await rt.pollServices(t0 + 490_000)
+      await rt.pollServices(t0 + 515_000) // within 30m cooldown, not cleared
+      assert.equal(sent.filter((s) => s.key === 'svc:d4-vm:docker:web:down').length, 2)
+
+      // 3. VM offline -> 6m connected -> offline again => 2 notifications; 1m flapping => still 2
+      rt.setStatus('connected', undefined, t0)
+      rt.setStatus('error', 'lost 1', t0 + 10_000) // offline #1
+      assert.equal(sent.filter((s) => s.key === 'vm:d4-vm:offline').length, 1)
+
+      rt.setStatus('connected', undefined, t0 + 20_000)
+      await rt.pollMetrics(t0 + 20_000 + 6 * 60_000) // 6m connected -> clears vm:d4-vm:offline
+      rt.setStatus('error', 'lost 2', t0 + 400_000) // offline #2
+      assert.equal(sent.filter((s) => s.key === 'vm:d4-vm:offline').length, 2)
+
+      // Flapping every 1m: connected 60s then error again -> suppressed
+      rt.setStatus('connected', undefined, t0 + 410_000)
+      await rt.pollMetrics(t0 + 470_000) // only 60s connected
+      rt.setStatus('error', 'lost 3', t0 + 475_000)
+      assert.equal(sent.filter((s) => s.key === 'vm:d4-vm:offline').length, 2)
+    } finally {
+      notificationHub.off('notify', onNotify)
+      store.settings.vmAlertRules = prevRules
+      manager.deleteVm('d4-vm')
+    }
+  })
+
+  it('ignores duplicate metric ts samples for alerts, clears timers on stall, and alerts when ts advances (R05)', async () => {
+    store.load()
+    const prevRules = store.settings.vmAlertRules
+    store.settings.vmAlertRules = {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 90,
+      alertOnOffline: false,
+      alertOnServiceDown: false,
+      cooldownMinutes: 30
+    }
+    notificationHub.clearCooldown()
+    const sent: { key: string }[] = []
+    const emittedMetrics: number[] = []
+    const onNotify = (ev: { key: string }): void => {
+      sent.push(ev)
+    }
+    const onMetrics = (id: string, m: { ts: number }): void => {
+      if (id === 'r05-vm') emittedMetrics.push(m.ts)
+    }
+    notificationHub.on('notify', onNotify)
+    manager.on('metrics', onMetrics)
+    try {
+      manager.saveVm(vm({ id: 'r05-vm', name: 'r05-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      const rt = manager.rt('r05-vm') as unknown as {
+        stop: () => void
+        stopped: boolean
+        agent: unknown
+        pollMetrics: (now?: number) => Promise<void>
+      }
+      rt.stop()
+      rt.stopped = false
+
+      // Server clock intentionally far behind PC clock (ts = 10) to ensure we never compare server vs PC clocks
+      let sampleTs = 10
+      rt.agent = {
+        destroy: () => {},
+        get: async () => ({
+          ts: sampleTs,
+          cpu: { percent: 96 },
+          mem: { percent: 20 },
+          disks: [],
+          net: { rx_bps: 0, tx_bps: 0 },
+          disk_io: { read_bps: 0, write_bps: 0 },
+          load: [0, 0, 0]
+        })
+      }
+
+      // 1. Duplicate ts=10 across 60s MUST NOT emit duplicate metrics or trigger cpu-high
+      await rt.pollMetrics(1_000)
+      await rt.pollMetrics(30_000)
+      await rt.pollMetrics(61_000)
+      assert.deepEqual(emittedMetrics, [10])
+      assert.equal(sent.length, 0, 'duplicate ts sample must never trigger sustained cpu-high')
+
+      // 2. Sampler recovers after stall (ts advances): sustained timer restarted cleanly at 70_000
+      sampleTs = 11
+      await rt.pollMetrics(70_000)
+      sampleTs = 12
+      await rt.pollMetrics(120_000) // 50s since 70_000 -> not yet 60s
+      assert.equal(sent.length, 0)
+      sampleTs = 13
+      await rt.pollMetrics(131_000) // 61s since 70_000 with advancing ts -> fires!
+      assert.deepEqual(sent.map((s) => s.key), ['vm:r05-vm:cpu-high'])
+      assert.deepEqual(emittedMetrics, [10, 11, 12, 13])
+    } finally {
+      notificationHub.off('notify', onNotify)
+      manager.off('metrics', onMetrics)
+      store.settings.vmAlertRules = prevRules
+      manager.deleteVm('r05-vm')
+    }
+  })
+
+  it('passes the chosen agent port to install.sh on first install (R08)', async () => {
+    const mod = (await import('../src/main/manager.ts')) as unknown as {
+      buildAgentInstallCommand: (tmpDir: string, agentPort?: number) => string
+    }
+    assert.equal(typeof mod.buildAgentInstallCommand, 'function')
+    const cmdCustom = mod.buildAgentInstallCommand('/tmp/vmmon.abc123', 19527)
+    assert.match(cmdCustom, /install\.sh' '\/tmp\/vmmon\.abc123\/vmmon_agent\.py' '19527'/)
+    const cmdDefault = mod.buildAgentInstallCommand('/tmp/vmmon.abc123')
+    assert.match(cmdDefault, /install\.sh' '\/tmp\/vmmon\.abc123\/vmmon_agent\.py' '9527'/)
+    assert.throws(() => mod.buildAgentInstallCommand('/tmp/vmmon.abc123', 70000))
+  })
+
+  it('persists deleteVm and deleteAccount before stopping runtimes/timers and keeps SshSession on a VM copy (R03)', async () => {
+    const { SshSession } = await import('../src/main/ssh.ts')
+    store.load()
+
+    // 1. deleteVm: if store.deleteVm throws, runtime must stay intact and not be stopped
+    manager.saveVm(vm({ id: 'r03-vm', name: 'r03-vm', kind: 'demo' }))
+    const rt = manager.rt('r03-vm') as unknown as { stopped: boolean }
+    const origDeleteVm = store.deleteVm.bind(store)
+    store.deleteVm = () => {
+      throw new Error('simulated disk full')
+    }
+    try {
+      assert.throws(() => manager.deleteVm('r03-vm'), /simulated disk full/)
+      assert.equal(rt.stopped, false, 'failed deleteVm must not stop the live runtime')
+      assert.doesNotThrow(() => manager.rt('r03-vm'), 'failed deleteVm must not remove runtime from manager')
+    } finally {
+      store.deleteVm = origDeleteVm
+      manager.deleteVm('r03-vm')
+    }
+
+    // 2. deleteAccount: if store.deleteCloudBillingAccount throws, timer must stay intact and deleted must not fire
+    const accId = 'r03-bill'
+    const acc = {
+      id: accId,
+      name: 'R03 Bill',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      autoRefreshMinutes: 720,
+      creditGrants: [],
+      awsAccessKeyId: 'AKIAEXAMPLE',
+      awsSecretAccessKey: 'secret-example'
+    }
+    store.commitCloudBillingAccount(acc as never, null)
+    const timers = (cloudBillingManager as unknown as { timers: Map<string, unknown> }).timers
+    const dummyTimer = setTimeout(() => {}, 600_000)
+    timers.set(accId, { timeout: dummyTimer })
+    let deletedEmitted = false
+    const onDeleted = (id: string): void => {
+      if (id === accId) deletedEmitted = true
+    }
+    cloudBillingManager.on('deleted', onDeleted)
+    const origDeleteAcc = store.deleteCloudBillingAccount.bind(store)
+    store.deleteCloudBillingAccount = () => {
+      throw new Error('simulated disk full')
+    }
+    try {
+      assert.throws(() => cloudBillingManager.deleteAccount(accId), /simulated disk full/)
+      assert.ok(timers.has(accId), 'failed deleteAccount must not clear active timer')
+      assert.equal(deletedEmitted, false, 'failed deleteAccount must not emit deleted')
+    } finally {
+      store.deleteCloudBillingAccount = origDeleteAcc
+      cloudBillingManager.off('deleted', onDeleted)
+      clearTimeout(dummyTimer)
+      cloudBillingManager.deleteAccount(accId)
+    }
+
+    // 3. SshSession works on a copy and does not mutate the caller's VM object when pinning fingerprint
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => ctx.accept())
+      c.on('ready', () => {})
+    })
+    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
+    const sshPort = (sshd.address() as net.AddressInfo).port
+    const sharedVm = vm({ id: 'r03-ssh', kind: 'ssh', host: '127.0.0.1', port: sshPort, hostFingerprint: undefined })
+    const sess = new SshSession(sharedVm)
+    let pinned = ''
+    try {
+      await sess.connect({ type: 'none', host: '', port: 0 }, { onPinFingerprint: (fp) => (pinned = fp) })
+      assert.ok(pinned.startsWith('SHA256:'), 'should compute SHA256 fingerprint')
+      assert.equal(sharedVm.hostFingerprint, undefined, 'SshSession must not mutate shared VM object before save')
+    } finally {
+      sess.end()
+      sshd.close()
+    }
+  })
+
+  it('detects SSH 2FA partialSuccess, reports clear message, stops retrying, and never sends password twice (E4)', async () => {
+    store.load()
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const methodsAttempted: string[] = []
+    const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        methodsAttempted.push(ctx.method)
+        if (ctx.method === 'none') {
+          ctx.reject(['password', 'keyboard-interactive'])
+          return
+        }
+        if (ctx.method === 'password') {
+          // Password accepted, but server demands a second factor (partialSuccess = true)
+          ctx.reject(['keyboard-interactive'], true)
+          return
+        }
+        ctx.reject(['keyboard-interactive'])
+      })
+    })
+    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
+    const sshPort = (sshd.address() as net.AddressInfo).port
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    try {
+      manager.saveVm(
+        vm({
+          id: 'e4-2fa',
+          name: 'e4-2fa',
+          kind: 'ssh',
+          host: '127.0.0.1',
+          port: sshPort,
+          authType: 'password',
+          password: 'right-password'
+        })
+      )
+      const rt = manager.rt('e4-2fa') as unknown as { status: { state: string; message?: string }; retry: unknown }
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline && rt.status.state !== 'error') await sleep(30)
+      assert.equal(rt.status.state, 'error')
+      assert.equal(rt.status.message, '该服务器要求二次验证，暂不支持')
+      assert.equal(rt.retry, null, '2FA unsupported must stop automatic reconnect')
+      const pwdAttempts = methodsAttempted.filter((m) => m === 'password' || m === 'keyboard-interactive')
+      assert.deepEqual(pwdAttempts, ['password'], 'password must still be sent at most once (B5)')
+    } finally {
+      manager.deleteVm('e4-2fa')
+      sshd.close()
+    }
+  })
+
+  it('persists alert cooldowns across restarts and prunes entries older than 24h (E6)', async () => {
+    const mod = (await import('../src/main/notifier.ts')) as unknown as {
+      NotificationHub: new () => {
+        notify: (ev: unknown, opts?: { force?: boolean; now?: number }) => boolean
+        loadCooldowns: (entries: Record<string, number> | null | undefined, now?: number) => void
+        exportCooldowns: (now?: number) => Record<string, number>
+        setCooldownPersistence: (fn: ((m: Record<string, number>) => void) | null) => void
+        clearCooldownKey: (key: string) => void
+      }
+      pruneAlertCooldowns: (entries: Record<string, number>, now?: number) => Record<string, number>
+    }
+    assert.equal(typeof mod.pruneAlertCooldowns, 'function')
+
+    const t0 = 1_700_000_000_000
+    const DAY = 24 * 3600_000
+    let persisted: Record<string, number> = {}
+
+    // Session 1: send a billing alert and persist cooldowns
+    const hub1 = new mod.NotificationHub()
+    hub1.setCooldownPersistence((m) => {
+      persisted = { ...m }
+    })
+    const alertEv = {
+      key: 'billing:acc1:202612:budget-over',
+      level: 'critical',
+      source: 'billing',
+      title: 'Over budget',
+      body: 'Over budget',
+      cooldownMs: DAY
+    }
+    assert.equal(hub1.notify(alertEv, { now: t0 }), true)
+    assert.equal(persisted[alertEv.key], t0)
+
+    // Session 2 (simulated app restart 2h later): loads persisted map + an expired (>24h) entry
+    const hub2 = new mod.NotificationHub()
+    hub2.setCooldownPersistence((m) => {
+      persisted = { ...m }
+    })
+    hub2.loadCooldowns(
+      {
+        ...persisted,
+        'billing:old:202611:budget-warn': t0 - DAY - 1000 // older than 24h -> must be pruned
+      },
+      t0 + 2 * 3600_000
+    )
+    const exported = hub2.exportCooldowns(t0 + 2 * 3600_000)
+    assert.equal(exported[alertEv.key], t0)
+    assert.equal(exported['billing:old:202611:budget-warn'], undefined)
+
+    // Active alert within 24h stays suppressed after restart
+    assert.equal(hub2.notify(alertEv, { now: t0 + 2 * 3600_000 }), false)
+    // After 24h elapses, it notifies again and updates persisted timestamp
+    assert.equal(hub2.notify(alertEv, { now: t0 + DAY + 1000 }), true)
+    assert.equal(persisted[alertEv.key], t0 + DAY + 1000)
+
+    // Clearing exact key also updates persisted map
+    hub2.clearCooldownKey(alertEv.key)
+    assert.equal(persisted[alertEv.key], undefined)
+  })
+
+  it('returns the action error to the caller without causing an unhandled promise rejection (G3)', async () => {
+    store.load()
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    manager.saveVm(vm({ id: 'g3-vm', name: 'g3-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+    const rt = manager.rt('g3-vm') as unknown as { stop: () => void; agent: unknown }
+    rt.stop()
+    rt.agent = {
+      destroy: () => {},
+      post: async () => {
+        throw new Error('simulated action boom')
+      }
+    }
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      await assert.rejects(() => manager.action('g3-vm', 'docker:app', 'restart'), /simulated action boom/)
+      await sleep(25)
+      assert.deepEqual(unhandled, [], 'failed action must not emit an unhandledRejection from the queue tail')
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      manager.deleteVm('g3-vm')
+    }
+  })
+
+  it('rejects a queued action if the VM target changes or the VM is deleted before it starts (G1)', async () => {
+    store.load()
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    manager.saveVm(vm({ id: 'g1-vm', name: 'VM A', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+    const rt = manager.rt('g1-vm') as unknown as { stop: () => void; agent: unknown }
+    rt.stop()
+
+    let markFirstStarted!: () => void
+    const firstStarted = new Promise<void>((r) => (markFirstStarted = r))
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((r) => (releaseFirst = r))
+    const hostBCalls: string[] = []
+
+    rt.agent = {
+      destroy: () => {},
+      post: async () => {
+        markFirstStarted()
+        await firstGate
+        return { ok: true, output: 'hostA' }
+      }
+    }
+
+    try {
+      // Queue action 1 (blocked on firstGate) and action 2 (stop) while VM points to host A
+      const p1 = manager.action('g1-vm', 'docker:app', 'restart')
+      const p2 = manager.action('g1-vm', 'docker:app', 'stop')
+      const p2Check = assert.rejects(p2, /目标地址已变更/)
+      await firstStarted
+
+      // While action 1 is still running, change the VM's host to host B and attach a host B agent stub
+      manager.saveVm(vm({ id: 'g1-vm', name: 'VM B', kind: 'ssh', host: '10.0.0.2', port: 9 }))
+      rt.stop()
+      rt.agent = {
+        destroy: () => {},
+        post: async (path: string) => {
+          hostBCalls.push(path)
+          return { ok: true, output: 'hostB' }
+        }
+      }
+
+      releaseFirst()
+      await p1
+      await p2Check
+      assert.deepEqual(hostBCalls, [], 'queued action for host A must never run on host B')
+
+      // Also verify deleting the VM while an action is queued rejects cleanly
+      let markDelStarted!: () => void
+      const delStarted = new Promise<void>((r) => (markDelStarted = r))
+      let releaseDel!: () => void
+      const delGate = new Promise<void>((r) => (releaseDel = r))
+      rt.agent = {
+        destroy: () => {},
+        post: async () => {
+          markDelStarted()
+          await delGate
+          return { ok: true, output: '' }
+        }
+      }
+      const p3 = manager.action('g1-vm', 'docker:app', 'restart')
+      const p4 = manager.action('g1-vm', 'docker:app', 'stop')
+      const p4Check = assert.rejects(p4, /已删除/)
+      await delStarted
+      manager.deleteVm('g1-vm')
+      releaseDel()
+      await p3
+      await p4Check
+    } finally {
+      try {
+        manager.deleteVm('g1-vm')
+      } catch {
+        /* already deleted */
+      }
+    }
+  })
+
+  it('tries none auth first for key and agent login while preserving 2FA partialSuccess detection (G2)', async () => {
+    const { SshSession } = await import('../src/main/ssh.ts')
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const clientKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const keyPath = join(dir, 'g2-key')
+    writeFileSync(keyPath, clientKey.private)
+
+    // 1. Server that accepts ONLY 'none' auth
+    const methodsSeen: string[] = []
+    const sshdNone = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        methodsSeen.push(ctx.method)
+        if (ctx.method === 'none') {
+          ctx.accept()
+          return
+        }
+        ctx.reject(['none'])
+      })
+      c.on('ready', () => {})
+    })
+    await new Promise<void>((r) => sshdNone.listen(0, '127.0.0.1', () => r()))
+    const nonePort = (sshdNone.address() as net.AddressInfo).port
+
+    // 2. Server that returns partialSuccess after publickey (2FA required)
+    const sshd2fa = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        if (ctx.method === 'none') {
+          ctx.reject(['publickey'])
+          return
+        }
+        if (ctx.method === 'publickey') {
+          ctx.reject(['keyboard-interactive'], true)
+          return
+        }
+        ctx.reject(['keyboard-interactive'])
+      })
+    })
+    await new Promise<void>((r) => sshd2fa.listen(0, '127.0.0.1', () => r()))
+    const twoFaPort = (sshd2fa.address() as net.AddressInfo).port
+
+    const keySess = new SshSession(
+      vm({ id: 'g2-key', kind: 'ssh', host: '127.0.0.1', port: nonePort, authType: 'key', privateKeyPath: keyPath, password: undefined })
+    )
+    const agentSess = new SshSession(
+      vm({ id: 'g2-agent', kind: 'ssh', host: '127.0.0.1', port: nonePort, authType: 'agent', password: undefined })
+    )
+    const twoFaSess = new SshSession(
+      vm({ id: 'g2-2fa', kind: 'ssh', host: '127.0.0.1', port: twoFaPort, authType: 'key', privateKeyPath: keyPath, password: undefined })
+    )
+    try {
+      await keySess.connect({ type: 'none', host: '', port: 0 })
+      assert.equal(keySess.connected, true)
+
+      await agentSess.connect({ type: 'none', host: '', port: 0 })
+      assert.equal(agentSess.connected, true)
+
+      assert.deepEqual(methodsSeen, ['none', 'none'])
+
+      await assert.rejects(() => twoFaSess.connect({ type: 'none', host: '', port: 0 }), /二次验证/)
+    } finally {
+      keySess.end()
+      agentSess.end()
+      twoFaSess.end()
+      sshdNone.close()
+      sshd2fa.close()
     }
   })
 })

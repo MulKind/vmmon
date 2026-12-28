@@ -21,9 +21,19 @@ import type {
 
 const AGENT_FILES = ['vmmon_agent.py', 'install.sh', 'uninstall.sh', 'vmmon-agent.service']
 const METRIC_SUSTAIN_MS = 60_000
+const METRIC_STALL_MS = 15_000
 const SERVICE_DOWN_SUSTAIN_MS = 20_000
+const RECOVERY_CLEAR_COOLDOWN_MS = 5 * 60_000
 const AUTH_RETRY_DELAY_MS = 60_000
 const MAX_KEY_AUTH_RETRIES = 5
+
+export function buildAgentInstallCommand(tmpDir: string, agentPort?: number): string {
+  const port = agentPort === undefined ? 9527 : Math.floor(Number(agentPort))
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`无效的 Agent 端口: ${agentPort}`)
+  }
+  return `if [ "$(id -u)" -eq 0 ]; then sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py' '${port}'; else sudo -n sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py' '${port}'; fi 2>&1`
+}
 
 export function agentDir(): string {
   const candidates = [
@@ -59,8 +69,14 @@ class VmRuntime {
   private attachSeq = 0
   private activeAttach: { gen: number; seq: number } | null = null
   private wasConnected = false
+  private connectedSince: number | null = null
+  private vmOfflineRecoveryCleared = false
+  private lastMetricTs: number | null = null
+  private lastMetricChangedAt: number | null = null
   private metricAlertSince = new Map<string, number>()
   private serviceDownSince = new Map<string, number>()
+  private serviceHealthySince = new Map<string, number>()
+  private serviceRecoveryCleared = new Set<string>()
 
   constructor(
     public vm: VmConfig,
@@ -73,7 +89,7 @@ class VmRuntime {
     return this.gen
   }
 
-  setStatus(state: ConnState, message?: string): void {
+  setStatus(state: ConnState, message?: string, now = Date.now()): void {
     const resolvedForwardMode = this.session?.getResolvedForwardMode()
     if (
       this.status.state === state &&
@@ -83,25 +99,36 @@ class VmRuntime {
       return
     }
     const prevState = this.status.state
-    this.status = { vmId: this.vm.id, state, message, since: Date.now(), resolvedForwardMode }
+    this.status = { vmId: this.vm.id, state, message, since: now, resolvedForwardMode }
     this.mgr.emit('status', this.status)
     if (state === 'connected') {
       this.wasConnected = true
-    } else if (
-      state === 'error' &&
-      this.wasConnected &&
-      prevState !== 'error' &&
-      this.vm.kind !== 'demo' &&
-      store.settings.vmAlertRules?.enabled &&
-      store.settings.vmAlertRules?.alertOnOffline
-    ) {
-      notificationHub.notify({
-        key: `vm:${this.vm.id}:offline`,
-        level: 'critical',
-        source: 'vm',
-        title: `虚拟机连接断开 · ${this.vm.name}`,
-        body: message || 'SSH 连接意外断开，正在尝试自动重连'
-      })
+      if (this.connectedSince === null) {
+        this.connectedSince = now
+        this.vmOfflineRecoveryCleared = false
+      }
+    } else {
+      this.connectedSince = null
+      this.vmOfflineRecoveryCleared = false
+      if (
+        state === 'error' &&
+        this.wasConnected &&
+        prevState !== 'error' &&
+        this.vm.kind !== 'demo' &&
+        store.settings.vmAlertRules?.enabled &&
+        store.settings.vmAlertRules?.alertOnOffline
+      ) {
+        notificationHub.notify(
+          {
+            key: `vm:${this.vm.id}:offline`,
+            level: 'critical',
+            source: 'vm',
+            title: `虚拟机连接断开 · ${this.vm.name}`,
+            body: message || 'SSH 连接意外断开，正在尝试自动重连'
+          },
+          { now }
+        )
+      }
     }
   }
 
@@ -130,8 +157,31 @@ class VmRuntime {
   }
 
   private clearAlertTimers(): void {
+    this.lastMetricTs = null
+    this.lastMetricChangedAt = null
     this.metricAlertSince.clear()
     this.serviceDownSince.clear()
+    this.serviceHealthySince.clear()
+    this.serviceRecoveryCleared.clear()
+  }
+
+  private maybeClearVmOfflineCooldown(now: number): void {
+    if (
+      this.status.state === 'connected' &&
+      this.connectedSince !== null &&
+      !this.vmOfflineRecoveryCleared &&
+      now - this.connectedSince >= RECOVERY_CLEAR_COOLDOWN_MS
+    ) {
+      notificationHub.clearCooldownKey(`vm:${this.vm.id}:offline`)
+      this.vmOfflineRecoveryCleared = true
+    }
+  }
+
+  resetTargetData(): void {
+    this.info = null
+    this.services = []
+    this.wasConnected = false
+    this.clearAlertTimers()
   }
 
   private clearTimers(): void {
@@ -219,6 +269,10 @@ class VmRuntime {
       const isAuthErr = err.level === 'client-authentication' || /authentication methods failed/i.test(msg)
       if (/主机公钥指纹不匹配/i.test(msg)) {
         this.setStatus('error', 'SSH 连接失败: ' + msg)
+        return
+      }
+      if ((err as { code?: string }).code === 'SSH_2FA_UNSUPPORTED' || /二次验证/i.test(msg)) {
+        this.setStatus('error', '该服务器要求二次验证，暂不支持')
         return
       }
       if (isAuthErr) {
@@ -409,7 +463,19 @@ class VmRuntime {
       else m = await agent!.get<Metrics>('/api/v1/metrics', 5000)
       if (!isSameOwner()) return
       this.metricFails = 0
-      if (this.status.state !== 'connected') this.setStatus('connected')
+      if (this.status.state !== 'connected') this.setStatus('connected', undefined, now)
+      this.maybeClearVmOfflineCooldown(now)
+      // R05: Ignore duplicate metric samples (same ts from the same connection) so they never
+      // advance sustained alert timers or pollute history; never compare server vs PC clocks.
+      const sampleTs = typeof m.ts === 'number' && Number.isFinite(m.ts) ? m.ts : null
+      if (this.vm.kind !== 'demo' && sampleTs !== null && this.lastMetricTs !== null && sampleTs === this.lastMetricTs) {
+        if (this.lastMetricChangedAt !== null && now - this.lastMetricChangedAt >= METRIC_STALL_MS) {
+          this.metricAlertSince.clear()
+        }
+        return
+      }
+      this.lastMetricTs = sampleTs
+      this.lastMetricChangedAt = now
       this.mgr.emit('metrics', this.vm.id, m)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
         const alerts = evaluateVmMetricAlerts(this.vm.id, this.vm.name, m, store.settings.vmAlertRules)
@@ -421,10 +487,10 @@ class VmRuntime {
             if (since === undefined) {
               this.metricAlertSince.set(a.key, now)
             } else if (now - since >= METRIC_SUSTAIN_MS) {
-              notificationHub.notify(a)
+              notificationHub.notify(a, { now })
             }
           } else {
-            notificationHub.notify(a)
+            notificationHub.notify(a, { now })
           }
         }
         for (const k of [...this.metricAlertSince.keys()]) {
@@ -466,12 +532,36 @@ class VmRuntime {
       else list = (await agent!.get<{ services: Service[] }>('/api/v1/services', 8000)).services || []
       if (!isSameOwner()) return
       this.services = list
+      this.maybeClearVmOfflineCooldown(now)
       this.mgr.emit('services', this.vm.id, list)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
         const overrides = this.vm.serviceOverrides || {}
         const visible = list.filter((s) => !overrides[s.id]?.hidden)
         const alerts = evaluateServiceAlerts(this.vm.id, this.vm.name, visible, store.settings.vmAlertRules)
         const activeDown = new Set(alerts.map((a) => a.key))
+        const visibleKeys = new Set<string>()
+        for (const s of visible) {
+          const key = `svc:${this.vm.id}:${s.id}:down`
+          visibleKeys.add(key)
+          if (activeDown.has(key)) {
+            this.serviceHealthySince.delete(key)
+            this.serviceRecoveryCleared.delete(key)
+          } else if (!this.serviceRecoveryCleared.has(key)) {
+            const healthySince = this.serviceHealthySince.get(key)
+            if (healthySince === undefined) {
+              this.serviceHealthySince.set(key, now)
+            } else if (now - healthySince >= RECOVERY_CLEAR_COOLDOWN_MS) {
+              notificationHub.clearCooldownKey(key)
+              this.serviceRecoveryCleared.add(key)
+            }
+          }
+        }
+        for (const k of [...this.serviceHealthySince.keys()]) {
+          if (!visibleKeys.has(k)) this.serviceHealthySince.delete(k)
+        }
+        for (const k of [...this.serviceRecoveryCleared]) {
+          if (!visibleKeys.has(k)) this.serviceRecoveryCleared.delete(k)
+        }
         for (const k of [...this.serviceDownSince.keys()]) {
           if (!activeDown.has(k)) this.serviceDownSince.delete(k)
         }
@@ -480,11 +570,13 @@ class VmRuntime {
           if (since === undefined) {
             this.serviceDownSince.set(a.key, now)
           } else if (now - since >= SERVICE_DOWN_SUSTAIN_MS) {
-            notificationHub.notify(a)
+            notificationHub.notify(a, { now })
           }
         }
       } else {
         this.serviceDownSince.clear()
+        this.serviceHealthySince.clear()
+        this.serviceRecoveryCleared.clear()
       }
     } catch (e) {
       if (!isSameOwner()) return
@@ -497,6 +589,7 @@ class VmRuntime {
 
 export class VmManager extends EventEmitter {
   private rts = new Map<string, VmRuntime>()
+  private actionQueues = new Map<string, Promise<unknown>>()
   /** origins (host:port) for which TLS errors are accepted (our own tunnels to self-signed panels) */
   trustedOrigins = new Set<string>()
 
@@ -555,10 +648,17 @@ export class VmManager extends EventEmitter {
         'agentToken',
         'kind'
       ].some((k) => (old as unknown as Record<string, unknown>)[k] !== (saved as unknown as Record<string, unknown>)[k])
+    const targetChanged = Boolean(
+      old && (old.host !== saved.host || old.port !== saved.port || old.kind !== saved.kind)
+    )
     if (rt) {
       rt.vm = saved
       if (connChanged) {
         rt.stop()
+        if (targetChanged) {
+          rt.resetTargetData()
+          this.emit('reset', saved.id)
+        }
         rt.start()
       }
     } else this.ensure(saved).start()
@@ -571,7 +671,10 @@ export class VmManager extends EventEmitter {
       ...(rt?.services.map((s) => s.id) || []),
       ...Object.keys(rt?.vm.serviceOverrides || {})
     ])
-    for (const p of store.tunnelPortsForVm(id)) {
+    const tunnelPorts = store.tunnelPortsForVm(id)
+    // R03: Persist deletion first; if disk write fails, keep active runtime and tunnels intact
+    store.deleteVm(id)
+    for (const p of tunnelPorts) {
       this.trustedOrigins.delete(`127.0.0.1:${p}`)
     }
     for (const svcId of svcIds) {
@@ -580,7 +683,6 @@ export class VmManager extends EventEmitter {
     }
     rt?.stop()
     this.rts.delete(id)
-    store.deleteVm(id)
   }
 
   reconnect(id: string): void {
@@ -612,17 +714,35 @@ export class VmManager extends EventEmitter {
   }
 
   async action(vmId: string, svcId: string, action: 'start' | 'stop' | 'restart'): Promise<{ ok: boolean; output: string }> {
-    const rt = this.rt(vmId)
-    let res: { ok: boolean; output: string }
-    if (rt.vm.kind === 'demo') {
-      demo.demoAction(vmId, svcId, action)
-      res = { ok: true, output: '' }
-    } else {
-      if (!rt.agent) throw new Error('Agent 未连接')
-      res = await rt.agent.post(`/api/v1/services/${encodeURIComponent(svcId)}/action`, { action }, 60000)
+    const snapRt = this.rt(vmId)
+    const target = { host: snapRt.vm.host, port: snapRt.vm.port, kind: snapRt.vm.kind }
+    const prev = this.actionQueues.get(vmId) || Promise.resolve()
+    const run = async (): Promise<{ ok: boolean; output: string }> => {
+      const rt = this.rts.get(vmId)
+      if (!rt) throw new Error('虚拟机已删除，已取消排队中的服务操作')
+      if (rt.vm.host !== target.host || rt.vm.port !== target.port || rt.vm.kind !== target.kind) {
+        throw new Error('虚拟机目标地址已变更，已取消排队中的服务操作')
+      }
+      let res: { ok: boolean; output: string }
+      if (rt.vm.kind === 'demo') {
+        demo.demoAction(vmId, svcId, action)
+        res = { ok: true, output: '' }
+      } else {
+        if (!rt.agent) throw new Error('Agent 未连接')
+        res = await rt.agent.post(`/api/v1/services/${encodeURIComponent(svcId)}/action`, { action }, 60000)
+      }
+      setTimeout(() => void rt.pollServices(), 800)
+      return res
     }
-    setTimeout(() => void rt.pollServices(), 800)
-    return res
+    const next = prev.then(run)
+    // G3: Store a swallowed tail so failed actions never trigger unhandledRejection while callers still receive the error
+    const tail = next
+      .catch(() => {})
+      .finally(() => {
+        if (this.actionQueues.get(vmId) === tail) this.actionQueues.delete(vmId)
+      })
+    this.actionQueues.set(vmId, tail)
+    return next
   }
 
   async top(vmId: string): Promise<TopProc[]> {
@@ -720,7 +840,7 @@ export class VmManager extends EventEmitter {
       }
       log('执行安装脚本…')
       let token = ''
-      const installCmd = `if [ "$(id -u)" -eq 0 ]; then sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py'; else sudo -n sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py'; fi 2>&1`
+      const installCmd = buildAgentInstallCommand(tmpDir, rt.vm.agentPort)
       const r = await s.exec(installCmd, {
         timeoutMs: 180000,
         onLine: (l) => {

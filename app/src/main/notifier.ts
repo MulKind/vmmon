@@ -17,6 +17,25 @@ export interface NotifierConfig {
   defaultCooldownMs: number
 }
 
+export const COOLDOWN_RETENTION_MS = 24 * 3600_000
+
+/** Drop alert cooldown timestamps older than 24 hours (or invalid). */
+export function pruneAlertCooldowns(
+  entries: Record<string, number> | null | undefined,
+  now = Date.now()
+): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!entries || typeof entries !== 'object') return out
+  for (const [k, v] of Object.entries(entries)) {
+    if (typeof k === 'string' && k && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      if (now - v < COOLDOWN_RETENTION_MS) {
+        out[k] = v
+      }
+    }
+  }
+  return out
+}
+
 /**
  * Shared notification hub for budget alerts and VM/service monitoring alerts.
  * Dispatches Electron OS desktop notifications with cooldown deduplication.
@@ -24,6 +43,7 @@ export interface NotifierConfig {
 export class NotificationHub extends EventEmitter {
   private lastSent = new Map<string, number>()
   private onClickHandler: ((ev: NotifyEvent) => void) | null = null
+  private persistCooldowns: ((map: Record<string, number>) => void) | null = null
   private configProvider: () => NotifierConfig = () => ({
     enabled: true,
     defaultCooldownMs: 30 * 60_000
@@ -37,18 +57,56 @@ export class NotificationHub extends EventEmitter {
     this.onClickHandler = cb
   }
 
-  notify(ev: NotifyEvent, opts?: { force?: boolean }): boolean {
+  /** E6: Hook for persisting active cooldown timestamps into config storage. */
+  setCooldownPersistence(fn: ((map: Record<string, number>) => void) | null): void {
+    this.persistCooldowns = fn
+  }
+
+  /** E6: Restore persisted cooldown timestamps on startup, dropping entries older than 24 h. */
+  loadCooldowns(entries: Record<string, number> | null | undefined, now = Date.now()): void {
+    this.lastSent.clear()
+    const pruned = pruneAlertCooldowns(entries, now)
+    for (const [k, v] of Object.entries(pruned)) {
+      this.lastSent.set(k, v)
+    }
+  }
+
+  /** E6: Export current cooldown timestamps with entries older than 24 h removed. */
+  exportCooldowns(now = Date.now()): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const [k, v] of this.lastSent.entries()) {
+      if (k === 'vmmon:test') continue
+      if (Number.isFinite(v) && v > 0 && now - v < COOLDOWN_RETENTION_MS) {
+        out[k] = v
+      } else {
+        this.lastSent.delete(k)
+      }
+    }
+    return out
+  }
+
+  private persist(now = Date.now()): void {
+    if (!this.persistCooldowns) return
+    try {
+      this.persistCooldowns(this.exportCooldowns(now))
+    } catch (e) {
+      console.warn('[notifier] failed to persist alert cooldowns:', (e as Error).message)
+    }
+  }
+
+  notify(ev: NotifyEvent, opts?: { force?: boolean; now?: number }): boolean {
     const cfg = this.configProvider()
     if (!opts?.force && !cfg.enabled) {
       return false
     }
-    const now = Date.now()
+    const now = opts?.now ?? Date.now()
     const cooldown = ev.cooldownMs ?? cfg.defaultCooldownMs ?? 30 * 60_000
     const prev = this.lastSent.get(ev.key)
     if (!opts?.force && prev && now - prev < cooldown) {
       return false
     }
     this.lastSent.set(ev.key, now)
+    if (ev.key !== 'vmmon:test') this.persist(now)
     this.emit('notify', ev)
 
     try {
@@ -83,12 +141,25 @@ export class NotificationHub extends EventEmitter {
   }
 
   clearCooldown(keyPrefix?: string): void {
+    let changed = false
     if (!keyPrefix) {
+      changed = this.lastSent.size > 0
       this.lastSent.clear()
-      return
+    } else {
+      for (const k of [...this.lastSent.keys()]) {
+        if (k.startsWith(keyPrefix)) {
+          this.lastSent.delete(k)
+          changed = true
+        }
+      }
     }
-    for (const k of [...this.lastSent.keys()]) {
-      if (k.startsWith(keyPrefix)) this.lastSent.delete(k)
+    if (changed) this.persist()
+  }
+
+  /** D4: Remove cooldown for one exact alert key without prefix matching. */
+  clearCooldownKey(key: string): void {
+    if (this.lastSent.delete(key)) {
+      this.persist()
     }
   }
 }

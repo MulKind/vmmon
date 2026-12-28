@@ -96,6 +96,7 @@ const api = {
   onMetrics: (cb: (id: string, m: Metrics) => void) => on<[string, Metrics]>('vm:metrics', cb),
   onServices: (cb: (id: string, list: Service[]) => void) => on<[string, Service[]]>('vm:services', cb),
   onVmConfig: (cb: (vm: VmConfig) => void) => on<[VmConfig]>('vm:config', cb),
+  onVmReset: (cb: (id: string) => void) => on<[string]>('vm:reset', cb),
   onInstallLog: (cb: (l: InstallLog) => void) => on<[InstallLog]>('install:log', cb),
   onCloudBillingUpdated: (cb: (accountId: string, s: CloudBillingSummary | null) => void) =>
     on<[string, CloudBillingSummary | null]>('cloudBilling:updated', cb),

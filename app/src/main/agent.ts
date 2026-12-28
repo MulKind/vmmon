@@ -38,6 +38,7 @@ function isRecycledSocketError(err: unknown): boolean {
  */
 export class AgentClient {
   private agent: http.Agent
+  private actionAgent: http.Agent
   private port: number
   private token: string
   private streamOpener: AgentStreamOpener | null
@@ -60,72 +61,82 @@ export class AgentClient {
       keepAliveMsecs: 15_000
     })
 
+    // D3: Keep POST actions off the GET polling pool; maxSockets=1 preserves exec-relay slots
+    this.actionAgent = new http.Agent({
+      keepAlive: false,
+      maxSockets: 1
+    })
+
     if (this.streamOpener) {
-      const opener = this.streamOpener
-      ;(this.agent as unknown as { createConnection: unknown }).createConnection = (
-        options: { _deadlineMs?: number; _abortSignal?: AbortSignal },
-        cb: (err: Error | null, sock?: net.Socket) => void
-      ): void => {
-        if (this.destroyed) {
-          cb(new Error('AgentClient 已销毁'))
+      this.attachStreamOpener(this.agent, this.streamOpener)
+      this.attachStreamOpener(this.actionAgent, this.streamOpener)
+    }
+  }
+
+  private attachStreamOpener(targetAgent: http.Agent, opener: AgentStreamOpener): void {
+    ;(targetAgent as unknown as { createConnection: unknown }).createConnection = (
+      options: { _deadlineMs?: number; _abortSignal?: AbortSignal },
+      cb: (err: Error | null, sock?: net.Socket) => void
+    ): void => {
+      if (this.destroyed) {
+        cb(new Error('AgentClient 已销毁'))
+        return
+      }
+      const remaining = options._deadlineMs ? Math.max(250, options._deadlineMs - Date.now()) : 8000
+      const controller = new AbortController()
+      const externalSignal = options._abortSignal
+      const onExternalAbort = (): void => controller.abort()
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          cb(Object.assign(new Error('请求已取消'), { code: 'RELAY_SLOT_EXHAUSTED' }))
           return
         }
-        const remaining = options._deadlineMs ? Math.max(250, options._deadlineMs - Date.now()) : 8000
-        const controller = new AbortController()
-        const externalSignal = options._abortSignal
-        const onExternalAbort = (): void => controller.abort()
-        if (externalSignal) {
-          if (externalSignal.aborted) {
-            cb(Object.assign(new Error('请求已取消'), { code: 'RELAY_SLOT_EXHAUSTED' }))
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+
+      opener({ timeoutMs: remaining, signal: controller.signal })
+        .then(({ stream, release }) => {
+          externalSignal?.removeEventListener('abort', onExternalAbort)
+          let released = false
+          const done = (): void => {
+            if (released) return
+            released = true
+            this.activeReleases.delete(done)
+            release?.()
+          }
+          if (this.destroyed || controller.signal.aborted) {
+            try {
+              stream.destroy()
+            } catch {
+              /* ignore */
+            }
+            done()
+            cb(new Error('AgentClient 在连接就绪前已取消'))
             return
           }
-          externalSignal.addEventListener('abort', onExternalAbort, { once: true })
-        }
-
-        opener({ timeoutMs: remaining, signal: controller.signal })
-          .then(({ stream, release }) => {
-            externalSignal?.removeEventListener('abort', onExternalAbort)
-            let released = false
-            const done = (): void => {
-              if (released) return
-              released = true
-              this.activeReleases.delete(done)
-              release?.()
-            }
-            if (this.destroyed || controller.signal.aborted) {
-              try {
-                stream.destroy()
-              } catch {
-                /* ignore */
-              }
-              done()
-              cb(new Error('AgentClient 在连接就绪前已取消'))
-              return
-            }
-            this.activeReleases.add(done)
-            stream.once('close', done)
-            stream.once('error', done)
-            // ssh2 ClientChannel is a Duplex stream compatible with Node http.ClientRequest;
-            // provide harmless socket-like shims if absent so http.Agent keep-alive manages it cleanly.
-            const sock = stream as unknown as net.Socket & {
-              setTimeout?: (ms: number, listener?: () => void) => unknown
-              setNoDelay?: (noDelay?: boolean) => unknown
-              setKeepAlive?: (enable?: boolean, initialDelay?: number) => unknown
-              ref?: () => unknown
-              unref?: () => unknown
-            }
-            if (typeof sock.setNoDelay !== 'function') sock.setNoDelay = () => sock
-            if (typeof sock.setKeepAlive !== 'function') sock.setKeepAlive = () => sock
-            if (typeof sock.ref !== 'function') sock.ref = () => sock
-            if (typeof sock.unref !== 'function') sock.unref = () => sock
-            if (typeof sock.setTimeout !== 'function') sock.setTimeout = () => sock
-            cb(null, sock)
-          })
-          .catch((err) => {
-            externalSignal?.removeEventListener('abort', onExternalAbort)
-            cb(err as Error)
-          })
-      }
+          this.activeReleases.add(done)
+          stream.once('close', done)
+          stream.once('error', done)
+          // ssh2 ClientChannel is a Duplex stream compatible with Node http.ClientRequest;
+          // provide harmless socket-like shims if absent so http.Agent keep-alive manages it cleanly.
+          const sock = stream as unknown as net.Socket & {
+            setTimeout?: (ms: number, listener?: () => void) => unknown
+            setNoDelay?: (noDelay?: boolean) => unknown
+            setKeepAlive?: (enable?: boolean, initialDelay?: number) => unknown
+            ref?: () => unknown
+            unref?: () => unknown
+          }
+          if (typeof sock.setNoDelay !== 'function') sock.setNoDelay = () => sock
+          if (typeof sock.setKeepAlive !== 'function') sock.setKeepAlive = () => sock
+          if (typeof sock.ref !== 'function') sock.ref = () => sock
+          if (typeof sock.unref !== 'function') sock.unref = () => sock
+          if (typeof sock.setTimeout !== 'function') sock.setTimeout = () => sock
+          cb(null, sock)
+        })
+        .catch((err) => {
+          externalSignal?.removeEventListener('abort', onExternalAbort)
+          cb(err as Error)
+        })
     }
   }
 
@@ -168,7 +179,7 @@ export class AgentClient {
         port: this.port,
         method,
         path,
-        agent: this.agent,
+        agent: method === 'POST' ? this.actionAgent : this.agent,
         headers: {
           Authorization: `Bearer ${this.token}`,
           Accept: 'application/json',
@@ -275,6 +286,11 @@ export class AgentClient {
     this.destroyed = true
     try {
       this.agent.destroy()
+    } catch {
+      /* ignore */
+    }
+    try {
+      this.actionAgent.destroy()
     } catch {
       /* ignore */
     }
