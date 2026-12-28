@@ -950,6 +950,8 @@ if (!gotLock) {
     Menu.setApplicationMenu(null)
     hardenSessionPermissions(session.defaultSession)
     store.load()
+    notificationHub.loadCooldowns(store.alertCooldowns)
+    notificationHub.setCooldownPersistence((entries) => store.setAlertCooldowns(entries))
     try {
       syncWindowsStartupLoginItem({
         platform: process.platform,

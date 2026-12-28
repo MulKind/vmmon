@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { parseImportBundle } from '../src/main/coreLogic.ts'
+import { NotificationHub, COOLDOWN_RETENTION_MS } from '../src/main/notifier.ts'
+import { buildRedactedExportBundle, parseImportBundle } from '../src/main/coreLogic.ts'
 import { store } from '../src/main/store.ts'
 
 const stub = globalThis as { __decryptFails?: boolean }
@@ -24,6 +25,46 @@ beforeEach(() => {
 afterEach(() => {
   stub.__decryptFails = false
   rmSync(dir, { recursive: true, force: true })
+})
+
+it('G4: a saved billing alert stays suppressed after reloading the real config, without exporting cooldowns', () => {
+  const event = {
+    key: 'billing:sample:budget-over', source: 'billing', level: 'warn',
+    title: 'Sample', body: 'Sample', cooldownMs: COOLDOWN_RETENTION_MS
+  } as const
+  const startHub = () => {
+    const hub = new NotificationHub()
+    hub.loadCooldowns(store.alertCooldowns)
+    hub.setCooldownPersistence((entries) => store.setAlertCooldowns(entries))
+    return hub
+  }
+  const now = Date.now()
+  assert.equal(startHub().notify(event, { now }), true)
+  assert.deepEqual(disk().alertCooldowns, { [event.key]: now })
+  store.load()
+  const restarted = startHub()
+  assert.equal(restarted.notify(event, { now: now + 1000 }), false)
+  const bundle = buildRedactedExportBundle(store.settings, store.vms, store.cloudBillingAccounts, 'test')
+  assert.doesNotMatch(JSON.stringify(bundle), /alertCooldowns|billing:sample:budget-over/)
+  restarted.clearCooldownKey(event.key)
+  assert.deepEqual(disk().alertCooldowns, {})
+  store.load()
+  assert.equal(startHub().notify(event, { now: now + 2000 }), true)
+})
+
+it('G4: damaged cooldown data does not invalidate VM records or restore invalid timestamps', () => {
+  const now = Date.now()
+  for (const alertCooldowns of [null, 'bad', [now], 42]) {
+    load({ vms: [vm], alertCooldowns })
+    assert.deepEqual(store.alertCooldowns, {})
+    assert.equal(store.vms[0].id, vm.id)
+  }
+  load({ vms: [vm], alertCooldowns: {
+    valid: now, expired: now - COOLDOWN_RETENTION_MS, future: now + 86400000, invalid: 'bad', '': now
+  } })
+  assert.deepEqual(store.alertCooldowns, { valid: now })
+  store.setTunnelPort('v|s', 21000)
+  assert.deepEqual(disk().alertCooldowns, { valid: now })
 })
 
 it('R03: failed writes do not change live references or leak into another save', () => {
