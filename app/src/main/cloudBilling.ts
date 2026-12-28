@@ -986,7 +986,14 @@ export async function fetchAllTencentVouchers(
       }
       vouchers.push(row)
     }
-    if (rows.length === 0) break
+    if (rows.length === 0) {
+      if (totalCount > vouchers.length) {
+        warnings.push(
+          `腾讯云代金券分页提前返回空页（已拉取 ${vouchers.length}/${totalCount} 张），剩余代金券未计入。`
+        )
+      }
+      break
+    }
     if (totalCount > 0 && vouchers.length >= totalCount) break
     if (totalCount === 0 && rows.length < TENCENT_VOUCHER_PAGE_LIMIT) break
     if (page === TENCENT_VOUCHER_MAX_PAGES && (totalCount > vouchers.length || rows.length >= TENCENT_VOUCHER_PAGE_LIMIT)) {
@@ -1283,7 +1290,14 @@ export async function fetchHuaweiOffsetPages<T>(
       items.push(row)
     }
     offset += rows.length
-    if (rows.length === 0) break
+    if (rows.length === 0) {
+      if (totalCount !== null && offset < totalCount) {
+        const msg = `${label}分页提前返回空页（已拉取 ${offset}/${totalCount} 条），数据不完整。`
+        if (opts.throwOnTruncated) throw new Error(msg)
+        warnings.push(msg)
+      }
+      break
+    }
     if (totalCount !== null && offset >= totalCount) break
     if (totalCount === null && rows.length < limit) break
 

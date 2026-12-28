@@ -618,6 +618,49 @@ describe('refreshAll', () => {
     assert.equal(mod.computeAzureDailyQueryStart(mar1, []), mar1.thirtyDaysAgo)
   })
 
+  it('rejects empty later pages for Huawei bills and warns for Huawei coupons and Tencent vouchers when total says more exist (F2)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      fetchHuaweiOffsetPages: <T>(
+        fetchPage: (offset: number, limit: number) => Promise<Record<string, unknown>>,
+        extractRows: (res: Record<string, unknown>) => T[],
+        opts?: { limit?: number; maxPages?: number; getKey?: (r: T) => string | undefined; throwOnTruncated?: boolean; label?: string }
+      ) => Promise<{ firstRes: Record<string, unknown>; items: T[]; warnings: string[] }>
+      fetchAllTencentVouchers: (
+        fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: unknown[] }>
+      ) => Promise<{ vouchers: unknown[]; warnings: string[] }>
+    }
+
+    // Huawei bills (throwOnTruncated: true): 100 of 101 then empty page => throws
+    const make100 = () => Array.from({ length: 100 }, (_, i) => ({ id: `r-${i}` }))
+    await assert.rejects(
+      () =>
+        mod.fetchHuaweiOffsetPages(
+          async (offset) => (offset === 0 ? { total_count: 101, bill_sums: make100() } : { total_count: 101, bill_sums: [] }),
+          (r) => (r.bill_sums as { id: string }[]) || [],
+          { limit: 100, throwOnTruncated: true, label: '华为云本月账单汇总' }
+        ),
+      /100\/101/
+    )
+
+    // Huawei coupons (throwOnTruncated: false): 100 of 150 then empty page => returns partial with warning
+    const hwCoupons = await mod.fetchHuaweiOffsetPages(
+      async (offset) => (offset === 0 ? { total_count: 150, user_coupons: make100() } : { total_count: 150, user_coupons: [] }),
+      (r) => (r.user_coupons as { id: string }[]) || [],
+      { limit: 100, label: '华为云优惠券' }
+    )
+    assert.equal(hwCoupons.items.length, 100)
+    assert.ok(hwCoupons.warnings.some((w) => w.includes('100/150')))
+
+    // Tencent vouchers: 100 of 150 then empty page => returns partial with warning
+    const tcVouchers = await mod.fetchAllTencentVouchers(async (offset) =>
+      offset === 1
+        ? { TotalCount: 150, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `v-${i}` })) }
+        : { TotalCount: 150, VoucherInfos: [] }
+    )
+    assert.equal(tcVouchers.vouchers.length, 100)
+    assert.ok(tcVouchers.warnings.some((w) => w.includes('100/150')))
+  })
+
   it('allows offline rename without fetching, still fetches on secret change, and skips fresh startup refreshes (D5)', async () => {
     const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
       shouldRefreshBillingOnInit: (acc: unknown, summary: unknown, nowMs?: number) => boolean
