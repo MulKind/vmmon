@@ -1034,11 +1034,12 @@ describe('vm and service alerts', () => {
       let cpuPct = 95
       let memPct = 95
       let svcHealth = 'down'
+      let mockTs = 0
       const mockAgent = {
         destroy: () => {},
         get: async (path: string) => {
           if (path.includes('metrics')) {
-            return { ts: 1, cpu: { percent: cpuPct }, mem: { percent: memPct }, disks: [], net: { rx_bps: 0, tx_bps: 0 }, disk_io: { read_bps: 0, write_bps: 0 }, load: [0, 0, 0] }
+            return { ts: ++mockTs, cpu: { percent: cpuPct }, mem: { percent: memPct }, disks: [], net: { rx_bps: 0, tx_bps: 0 }, disk_io: { read_bps: 0, write_bps: 0 }, load: [0, 0, 0] }
           }
           return {
             services: [{ id: 'docker:api', name: 'api', display_name: 'API', health: svcHealth, status: 'running' }]
@@ -1394,6 +1395,80 @@ describe('round 2 monitoring fixes', () => {
       notificationHub.off('notify', onNotify)
       store.settings.vmAlertRules = prevRules
       manager.deleteVm('d4-vm')
+    }
+  })
+
+  it('ignores duplicate metric ts samples for alerts, clears timers on stall, and alerts when ts advances (R05)', async () => {
+    store.load()
+    const prevRules = store.settings.vmAlertRules
+    store.settings.vmAlertRules = {
+      enabled: true,
+      cpuThreshold: 90,
+      memThreshold: 90,
+      diskThreshold: 90,
+      alertOnOffline: false,
+      alertOnServiceDown: false,
+      cooldownMinutes: 30
+    }
+    notificationHub.clearCooldown()
+    const sent: { key: string }[] = []
+    const emittedMetrics: number[] = []
+    const onNotify = (ev: { key: string }): void => {
+      sent.push(ev)
+    }
+    const onMetrics = (id: string, m: { ts: number }): void => {
+      if (id === 'r05-vm') emittedMetrics.push(m.ts)
+    }
+    notificationHub.on('notify', onNotify)
+    manager.on('metrics', onMetrics)
+    try {
+      manager.saveVm(vm({ id: 'r05-vm', name: 'r05-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      const rt = manager.rt('r05-vm') as unknown as {
+        stop: () => void
+        stopped: boolean
+        agent: unknown
+        pollMetrics: (now?: number) => Promise<void>
+      }
+      rt.stop()
+      rt.stopped = false
+
+      // Server clock intentionally far behind PC clock (ts = 10) to ensure we never compare server vs PC clocks
+      let sampleTs = 10
+      rt.agent = {
+        destroy: () => {},
+        get: async () => ({
+          ts: sampleTs,
+          cpu: { percent: 96 },
+          mem: { percent: 20 },
+          disks: [],
+          net: { rx_bps: 0, tx_bps: 0 },
+          disk_io: { read_bps: 0, write_bps: 0 },
+          load: [0, 0, 0]
+        })
+      }
+
+      // 1. Duplicate ts=10 across 60s MUST NOT emit duplicate metrics or trigger cpu-high
+      await rt.pollMetrics(1_000)
+      await rt.pollMetrics(30_000)
+      await rt.pollMetrics(61_000)
+      assert.deepEqual(emittedMetrics, [10])
+      assert.equal(sent.length, 0, 'duplicate ts sample must never trigger sustained cpu-high')
+
+      // 2. Sampler recovers after stall (ts advances): sustained timer restarted cleanly at 70_000
+      sampleTs = 11
+      await rt.pollMetrics(70_000)
+      sampleTs = 12
+      await rt.pollMetrics(120_000) // 50s since 70_000 -> not yet 60s
+      assert.equal(sent.length, 0)
+      sampleTs = 13
+      await rt.pollMetrics(131_000) // 61s since 70_000 with advancing ts -> fires!
+      assert.deepEqual(sent.map((s) => s.key), ['vm:r05-vm:cpu-high'])
+      assert.deepEqual(emittedMetrics, [10, 11, 12, 13])
+    } finally {
+      notificationHub.off('notify', onNotify)
+      manager.off('metrics', onMetrics)
+      store.settings.vmAlertRules = prevRules
+      manager.deleteVm('r05-vm')
     }
   })
 })

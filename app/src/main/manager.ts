@@ -21,6 +21,7 @@ import type {
 
 const AGENT_FILES = ['vmmon_agent.py', 'install.sh', 'uninstall.sh', 'vmmon-agent.service']
 const METRIC_SUSTAIN_MS = 60_000
+const METRIC_STALL_MS = 15_000
 const SERVICE_DOWN_SUSTAIN_MS = 20_000
 const RECOVERY_CLEAR_COOLDOWN_MS = 5 * 60_000
 const AUTH_RETRY_DELAY_MS = 60_000
@@ -62,6 +63,8 @@ class VmRuntime {
   private wasConnected = false
   private connectedSince: number | null = null
   private vmOfflineRecoveryCleared = false
+  private lastMetricTs: number | null = null
+  private lastMetricChangedAt: number | null = null
   private metricAlertSince = new Map<string, number>()
   private serviceDownSince = new Map<string, number>()
   private serviceHealthySince = new Map<string, number>()
@@ -146,6 +149,8 @@ class VmRuntime {
   }
 
   private clearAlertTimers(): void {
+    this.lastMetricTs = null
+    this.lastMetricChangedAt = null
     this.metricAlertSince.clear()
     this.serviceDownSince.clear()
     this.serviceHealthySince.clear()
@@ -448,6 +453,17 @@ class VmRuntime {
       this.metricFails = 0
       if (this.status.state !== 'connected') this.setStatus('connected', undefined, now)
       this.maybeClearVmOfflineCooldown(now)
+      // R05: Ignore duplicate metric samples (same ts from the same connection) so they never
+      // advance sustained alert timers or pollute history; never compare server vs PC clocks.
+      const sampleTs = typeof m.ts === 'number' && Number.isFinite(m.ts) ? m.ts : null
+      if (this.vm.kind !== 'demo' && sampleTs !== null && this.lastMetricTs !== null && sampleTs === this.lastMetricTs) {
+        if (this.lastMetricChangedAt !== null && now - this.lastMetricChangedAt >= METRIC_STALL_MS) {
+          this.metricAlertSince.clear()
+        }
+        return
+      }
+      this.lastMetricTs = sampleTs
+      this.lastMetricChangedAt = now
       this.mgr.emit('metrics', this.vm.id, m)
       if (this.vm.kind !== 'demo' && store.settings.vmAlertRules?.enabled) {
         const alerts = evaluateVmMetricAlerts(this.vm.id, this.vm.name, m, store.settings.vmAlertRules)
