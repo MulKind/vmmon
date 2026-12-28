@@ -1562,6 +1562,55 @@ describe('round 2 monitoring fixes', () => {
       sshd.close()
     }
   })
+
+  it('detects SSH 2FA partialSuccess, reports clear message, stops retrying, and never sends password twice (E4)', async () => {
+    store.load()
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const methodsAttempted: string[] = []
+    const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        methodsAttempted.push(ctx.method)
+        if (ctx.method === 'none') {
+          ctx.reject(['password', 'keyboard-interactive'])
+          return
+        }
+        if (ctx.method === 'password') {
+          // Password accepted, but server demands a second factor (partialSuccess = true)
+          ctx.reject(['keyboard-interactive'], true)
+          return
+        }
+        ctx.reject(['keyboard-interactive'])
+      })
+    })
+    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
+    const sshPort = (sshd.address() as net.AddressInfo).port
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    try {
+      manager.saveVm(
+        vm({
+          id: 'e4-2fa',
+          name: 'e4-2fa',
+          kind: 'ssh',
+          host: '127.0.0.1',
+          port: sshPort,
+          authType: 'password',
+          password: 'right-password'
+        })
+      )
+      const rt = manager.rt('e4-2fa') as unknown as { status: { state: string; message?: string }; retry: unknown }
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline && rt.status.state !== 'error') await sleep(30)
+      assert.equal(rt.status.state, 'error')
+      assert.equal(rt.status.message, '该服务器要求二次验证，暂不支持')
+      assert.equal(rt.retry, null, '2FA unsupported must stop automatic reconnect')
+      const pwdAttempts = methodsAttempted.filter((m) => m === 'password' || m === 'keyboard-interactive')
+      assert.deepEqual(pwdAttempts, ['password'], 'password must still be sent at most once (B5)')
+    } finally {
+      manager.deleteVm('e4-2fa')
+      sshd.close()
+    }
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

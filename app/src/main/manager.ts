@@ -271,6 +271,10 @@ class VmRuntime {
         this.setStatus('error', 'SSH 连接失败: ' + msg)
         return
       }
+      if ((err as { code?: string }).code === 'SSH_2FA_UNSUPPORTED' || /二次验证/i.test(msg)) {
+        this.setStatus('error', '该服务器要求二次验证，暂不支持')
+        return
+      }
       if (isAuthErr) {
         if (this.vm.authType === 'password') {
           this.setStatus('error', 'SSH 密码认证失败，已停止自动重连，请编辑虚拟机修改凭据后重试')
