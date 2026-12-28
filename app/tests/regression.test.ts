@@ -264,6 +264,106 @@ describe('refreshAll', () => {
     assert.equal(inFen.coupon, 25)
     assert.equal(inFen.net, 75)
   })
+
+  it('fetches all Huawei offset-paginated pages (101 records crossing budget) and rejects partial totals on page 2 failure (R07)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      fetchHuaweiOffsetPages: <T>(
+        fetchPage: (offset: number, limit: number) => Promise<Record<string, unknown>>,
+        extractRows: (res: Record<string, unknown>) => T[],
+        opts?: { limit?: number; maxPages?: number; getKey?: (row: T) => string | undefined; label?: string }
+      ) => Promise<{ firstRes: Record<string, unknown>; items: T[]; warnings: string[] }>
+      summarizeHuaweiMonthlyBill: (res: Record<string, unknown> | null | undefined, items?: unknown[]) => {
+        gross: number
+        net: number
+      }
+      fetchAllTencentVouchers: (
+        fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: unknown[] }>
+      ) => Promise<{ vouchers: unknown[]; warnings: string[] }>
+    }
+    const { computeBudgetStatus } = await import('../src/main/cloudSigners.ts')
+    assert.equal(typeof mod.fetchHuaweiOffsetPages, 'function')
+
+    // 1. 101 Huawei bill_sums records: page 1 has 100 items of $0.90 ($90), page 2 has 1 item of $20 => $110 > $100 budget
+    const billOffsets: number[] = []
+    const billRes = await mod.fetchHuaweiOffsetPages(
+      async (offset, limit) => {
+        billOffsets.push(offset)
+        assert.equal(limit, 100)
+        if (offset === 0) {
+          return {
+            total_count: 101,
+            currency: 'USD',
+            measure_id: 1,
+            bill_sums: Array.from({ length: 100 }, (_, i) => ({
+              cloud_service_type_name: `ECS-${i}`,
+              official_amount: 0.9,
+              consume_amount: 0.9,
+              cash_amount: 0.9
+            }))
+          }
+        }
+        return {
+          total_count: 101,
+          currency: 'USD',
+          measure_id: 1,
+          bill_sums: [{ cloud_service_type_name: 'RDS-101', official_amount: 20, consume_amount: 20, cash_amount: 20 }]
+        }
+      },
+      (r) => (r.bill_sums as unknown[]) || []
+    )
+    assert.deepEqual(billOffsets, [0, 100])
+    assert.equal(billRes.items.length, 101)
+    const sum = mod.summarizeHuaweiMonthlyBill(billRes.firstRes, billRes.items)
+    assert.equal(Number(sum.gross.toFixed(2)), 110)
+    const bStatus = computeBudgetStatus({ monthlyBudget: 100, budgetAlertPct: 80 } as never, sum.gross)
+    assert.equal(bStatus?.level, 'over')
+
+    // 2. Huawei coupons deduplicate across pages and advance offset by record count
+    const couponOffsets: number[] = []
+    const couponRes = await mod.fetchHuaweiOffsetPages(
+      async (offset) => {
+        couponOffsets.push(offset)
+        if (offset === 0) {
+          return {
+            total_count: 101,
+            user_coupons: Array.from({ length: 100 }, (_, i) => ({ coupon_id: `cp-${i}`, balance: 1 }))
+          }
+        }
+        return {
+          total_count: 101,
+          user_coupons: [
+            { coupon_id: 'cp-99', balance: 1 }, // overlapping duplicate
+            { coupon_id: 'cp-100', balance: 5 }
+          ]
+        }
+      },
+      (r) => (r.user_coupons as { coupon_id?: string }[]) || [],
+      { getKey: (c) => c.coupon_id }
+    )
+    assert.deepEqual(couponOffsets, [0, 100])
+    assert.equal(couponRes.items.length, 101)
+
+    // 3. Page 2 failure must reject rather than returning partial page 1 as complete (Huawei + Tencent)
+    await assert.rejects(
+      () =>
+        mod.fetchHuaweiOffsetPages(
+          async (offset) => {
+            if (offset === 0) return { total_count: 150, bill_sums: Array.from({ length: 100 }, () => ({ official_amount: 1 })) }
+            throw new Error('page 2 timeout')
+          },
+          (r) => (r.bill_sums as unknown[]) || []
+        ),
+      /page 2 timeout/
+    )
+    await assert.rejects(
+      () =>
+        mod.fetchAllTencentVouchers(async (offset) => {
+          if (offset === 1) return { TotalCount: 150, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `v-${i}` })) }
+          throw new Error('tencent page 2 failed')
+        }),
+      /tencent page 2 failed/
+    )
+  })
 })
 
 describe('vm and service alerts', () => {

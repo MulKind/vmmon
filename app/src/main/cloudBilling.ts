@@ -978,27 +978,112 @@ export function summarizeHuaweiMonthlyBill(
   return { gross, coupon, discount, net, byService }
 }
 
+export async function fetchHuaweiOffsetPages<T>(
+  fetchPage: (offset: number, limit: number) => Promise<Record<string, unknown>>,
+  extractRows: (res: Record<string, unknown>) => T[],
+  opts: {
+    limit?: number
+    maxPages?: number
+    getKey?: (row: T) => string | undefined
+    throwOnTruncated?: boolean
+    label?: string
+  } = {}
+): Promise<{ firstRes: Record<string, unknown>; items: T[]; warnings: string[] }> {
+  const limit = opts.limit ?? 100
+  const maxPages = opts.maxPages ?? 20
+  const label = opts.label || '华为云分页数据'
+  const items: T[] = []
+  const seenKeys = new Set<string>()
+  const warnings: string[] = []
+  let firstRes: Record<string, unknown> = {}
+  let offset = 0
+  let totalCount: number | null = null
+
+  for (let page = 0; page < maxPages; page++) {
+    const res = await fetchPage(offset, limit)
+    if (page === 0) firstRes = res
+    const rawTotal = res.total_count ?? res.count
+    if (rawTotal !== undefined && rawTotal !== null && Number.isFinite(Number(rawTotal))) {
+      totalCount = Math.max(totalCount ?? 0, Math.floor(Number(rawTotal)))
+    }
+    const rows = extractRows(res)
+    for (const row of rows) {
+      const k = opts.getKey?.(row)
+      if (k) {
+        if (seenKeys.has(k)) continue
+        seenKeys.add(k)
+      }
+      items.push(row)
+    }
+    offset += rows.length
+    if (rows.length === 0) break
+    if (totalCount !== null && offset >= totalCount) break
+    if (totalCount === null && rows.length < limit) break
+
+    if (page === maxPages - 1) {
+      const hasMore = (totalCount !== null && offset < totalCount) || (totalCount === null && rows.length >= limit)
+      if (hasMore) {
+        const msg = `${label}超过 ${maxPages} 页上限（已拉取 ${offset}${totalCount !== null ? `/${totalCount}` : ''} 条），数据不完整。`
+        if (opts.throwOnTruncated) throw new Error(msg)
+        warnings.push(msg)
+      }
+    }
+  }
+  return { firstRes, items, warnings }
+}
+
 async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
   const cal = billingCalendar(new Date(), CHINA_BILLING)
   const curCycle = cal.month
   const prevCycle = cal.prevMonth
   const warnings: string[] = []
 
-  const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
+  type HwCoupon = {
+    coupon_id?: string
+    coupon_name?: string
+    face_value?: number
+    balance?: number
+    expire_time?: string
+    expired_time?: string
+    measure_id?: number
+  }
+
+  const [balRes, curBillPaged, prevBillPaged, couponPaged] = await Promise.all([
     huaweiBssCall(acc, 'GET', '/v2/accounts/customer-accounts/balances'),
-    huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
-      query: { bill_cycle: curCycle, offset: '0', limit: '100' }
+    fetchHuaweiOffsetPages<HuaweiBillItem>(
+      (offset, limit) =>
+        huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
+          query: { bill_cycle: curCycle, offset: String(offset), limit: String(limit) }
+        }),
+      (r) => (Array.isArray(r.bill_sums) ? (r.bill_sums as HuaweiBillItem[]) : []),
+      { limit: 100, maxPages: 20, throwOnTruncated: true, label: '华为云本月账单汇总' }
+    ),
+    fetchHuaweiOffsetPages<HuaweiBillItem>(
+      (offset, limit) =>
+        huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
+          query: { bill_cycle: prevCycle, offset: String(offset), limit: String(limit) }
+        }),
+      (r) => (Array.isArray(r.bill_sums) ? (r.bill_sums as HuaweiBillItem[]) : []),
+      { limit: 100, maxPages: 20, throwOnTruncated: true, label: '华为云上月账单汇总' }
+    ).catch((e) => {
+      warnings.push(`未能完整拉取上月华为云账单（${(e as Error).message}），上月消费暂不计入部分页数据。`)
+      return null
     }),
-    huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
-      query: { bill_cycle: prevCycle, offset: '0', limit: '100' }
-    }).catch(() => null),
-    huaweiBssCall(acc, 'GET', '/v2/promotions/benefits/coupons', {
-      query: { status: '2', offset: '0', limit: '100' }
-    }).catch((e) => {
-      warnings.push(`未能拉取华为云优惠券明细（${(e as Error).message}），可检查 IAM 是否授予 BSS 只读权限。`)
+    fetchHuaweiOffsetPages<HwCoupon>(
+      (offset, limit) =>
+        huaweiBssCall(acc, 'GET', '/v2/promotions/benefits/coupons', {
+          query: { status: '2', offset: String(offset), limit: String(limit) }
+        }),
+      (r) => (Array.isArray(r.user_coupons) ? (r.user_coupons as HwCoupon[]) : []),
+      { limit: 100, maxPages: 10, getKey: (c) => c.coupon_id, label: '华为云优惠券' }
+    ).catch((e) => {
+      warnings.push(`未能完整拉取华为云优惠券明细（${(e as Error).message}），本次不计入部分优惠券余额。`)
       return null
     })
   ])
+  const curBillRes = curBillPaged.firstRes
+  const prevBillRes = prevBillPaged?.firstRes ?? null
+  if (couponPaged?.warnings.length) warnings.push(...couponPaged.warnings)
 
   type HwBalance = { account_type?: number; amount?: number; currency?: string; measure_id?: number }
   const balances = (balRes.account_balances as HwBalance[]) || []
@@ -1016,8 +1101,8 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     else if (b.account_type === 5 || b.account_type === 3) bonusBalance += amt
   }
 
-  const curSum = summarizeHuaweiMonthlyBill(curBillRes)
-  const prevSum = summarizeHuaweiMonthlyBill(prevBillRes)
+  const curSum = summarizeHuaweiMonthlyBill(curBillRes, curBillPaged.items)
+  const prevSum = summarizeHuaweiMonthlyBill(prevBillRes, prevBillPaged?.items)
   const monthGross = curSum.gross
   const monthCoupon = curSum.coupon
   const monthDiscount = curSum.discount
@@ -1026,16 +1111,7 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
   const prevMonthNet = prevSum.net
   const byService = curSum.byService
 
-  type HwCoupon = {
-    coupon_id?: string
-    coupon_name?: string
-    face_value?: number
-    balance?: number
-    expire_time?: string
-    expired_time?: string
-    measure_id?: number
-  }
-  const rawCoupons = (couponRes?.user_coupons as HwCoupon[]) || []
+  const rawCoupons = couponPaged?.items || []
   const todayIso = cal.today
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
     const scale = huaweiMeasureScale(c.measure_id)
