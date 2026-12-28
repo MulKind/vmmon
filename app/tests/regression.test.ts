@@ -661,6 +661,47 @@ describe('refreshAll', () => {
     assert.ok(tcVouchers.warnings.some((w) => w.includes('100/150')))
   })
 
+  it('rejects Azure nextLink pointing outside https://management.azure.com without sending the token (F3)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      fetchAzurePagedQuery: (
+        runPage: (url: string, payload: Record<string, unknown>) => Promise<Record<string, unknown>>,
+        firstUrl: string,
+        payload: Record<string, unknown>,
+        maxPages?: number
+      ) => Promise<{ columns: { name: string }[]; rows: unknown[][] }>
+    }
+
+    const badLinks = [
+      'https://evil.example/steal-token',
+      'http://management.azure.com/downgraded',
+      'https://management.azure.com.evil.com/spoof',
+      'https://management.azure.com:8443/alt-port',
+      'not-a-valid-url'
+    ]
+    for (const bad of badLinks) {
+      const visited: string[] = []
+      await assert.rejects(
+        () =>
+          mod.fetchAzurePagedQuery(
+            async (url) => {
+              visited.push(url)
+              return {
+                properties: {
+                  columns: [{ name: 'PreTaxCost' }],
+                  rows: [[1]],
+                  nextLink: bad
+                }
+              }
+            },
+            'https://management.azure.com/query',
+            {}
+          ),
+        /nextLink/
+      )
+      assert.deepEqual(visited, ['https://management.azure.com/query'], `must never request untrusted nextLink: ${bad}`)
+    }
+  })
+
   it('allows offline rename without fetching, still fetches on secret change, and skips fresh startup refreshes (D5)', async () => {
     const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
       shouldRefreshBillingOnInit: (acc: unknown, summary: unknown, nowMs?: number) => boolean

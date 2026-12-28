@@ -476,6 +476,19 @@ export function splitDateRangeMonths(startIso: string, endIso: string, maxMonths
 
 const AZURE_MAX_PAGES = 20
 
+function assertAzureNextLink(rawUrl: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error('Azure Cost Management nextLink URL 格式无效，已拒绝继续请求')
+  }
+  if (parsed.origin !== 'https://management.azure.com' || parsed.username || parsed.password) {
+    throw new Error(`Azure Cost Management nextLink 指向非授权主机 (${parsed.origin})，已拒绝发送访问令牌`)
+  }
+  return rawUrl
+}
+
 /**
  * Execute an Azure Cost Management query and follow `properties.nextLink` across all pages.
  */
@@ -498,7 +511,7 @@ export async function fetchAzurePagedQuery(
     }
     if (columns.length === 0 && Array.isArray(props.columns)) columns = props.columns
     if (Array.isArray(props.rows)) rows.push(...props.rows)
-    nextUrl = typeof props.nextLink === 'string' && props.nextLink ? props.nextLink : undefined
+    nextUrl = typeof props.nextLink === 'string' && props.nextLink ? assertAzureNextLink(props.nextLink) : undefined
     if (!nextUrl) return { columns, rows }
   }
   throw new Error(`Azure Cost Management 分页超过 ${maxPages} 页上限（仍有 nextLink），已中止以避免显示不完整账单`)
