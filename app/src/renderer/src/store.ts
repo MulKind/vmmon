@@ -51,6 +51,7 @@ export const state = reactive({
   vms: [] as VmConfig[],
   settings: null as Settings | null,
   statuses: {} as Record<string, VmStatus>,
+  targetRevision: {} as Record<string, number>,
   infos: {} as Record<string, AgentInfo>,
   metrics: {} as Record<string, Metrics>,
   history: {} as Record<string, Sample[]>,
@@ -280,11 +281,13 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void> 
     state.activeTab = existing.id
     return
   }
-  const key = `${vmId}|${svc.id}`
+  const revision = state.targetRevision[vmId] ?? 0
+  const key = JSON.stringify([vmId, revision, svc.id])
   if (pendingServiceTabs.has(key)) return
   pendingServiceTabs.add(key)
   try {
     const r = await window.api.openService(vmId, svc.id)
+    if ((state.targetRevision[vmId] ?? 0) !== revision) return
     const dup = state.tabs.find((t) => t.tabType === 'browser' && t.vmId === vmId && t.svcId === svc.id)
     if (dup) {
       state.activeTab = dup.id
@@ -305,7 +308,7 @@ export async function openServiceTab(vmId: string, svc: Service): Promise<void> 
     state.tabs.push(tab)
     state.activeTab = tab.id
   } catch (e) {
-    toast('打开失败: ' + errMsg(e), 'error')
+    if ((state.targetRevision[vmId] ?? 0) === revision) toast('打开失败: ' + errMsg(e), 'error')
   } finally {
     pendingServiceTabs.delete(key)
   }
@@ -384,8 +387,21 @@ export function errMsg(e: unknown): string {
   return m.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 }
 
+function resetVmTarget(id: string): void {
+  // Invalidate pending browser opens and remount detail views with frozen charts or service drawers.
+  state.targetRevision[id] = (state.targetRevision[id] ?? 0) + 1
+  delete state.infos[id]
+  delete state.metrics[id]
+  delete state.history[id]
+  delete state.services[id]
+  for (const tab of [...state.tabs]) {
+    if (tab.vmId === id) closeTab(tab.id)
+  }
+}
+
 export async function initStore(): Promise<void> {
-  const api = window.api
+  // The reset bridge ships with the matching monitoring/preload changes.
+  const api = window.api as typeof window.api & { onVmReset?: (cb: (id: string) => void) => void }
   const snap = await api.snapshot()
   state.vms = snap.vms
   state.settings = snap.settings
@@ -398,6 +414,7 @@ export async function initStore(): Promise<void> {
   if (snap.configWarnings?.length) {
     for (const w of snap.configWarnings) toast(w, 'error')
   }
+  api.onVmReset?.(resetVmTarget)
   api.onStatus((s) => (state.statuses[s.vmId] = s))
   api.onInfo((id, info) => (state.infos[id] = info))
   api.onMetrics((id, m) => {

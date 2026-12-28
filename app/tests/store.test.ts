@@ -351,3 +351,46 @@ it('E13: only reset the issues filter when the last issue clears', async () => {
   assert.equal(vm.healthFilter.value, 'stopped')
   stop()
 })
+
+it('R04: endpoint reset clears only that VM and invalidates old tab opens, reconnect keeps history', async () => {
+  const closed: string[] = []
+  const old = Promise.withResolvers<object>()
+  const fresh = Promise.withResolvers<object>()
+  const pending = [old, fresh]
+  const { onVmReset, onStatus } = await setupStore({
+    closeTerminal: (id: string) => closed.push(id),
+    openService: () => pending.shift()!.promise
+  })
+  const s = ui.state
+  s.tabs = []
+  for (const id of ['a', 'b']) {
+    s.infos[id] = {} as typeof s.infos[string]
+    s.services[id] = []
+    s.history[id] = []
+    s.metrics[id] = {} as typeof s.metrics[string]
+    s.tabs.push({ id, vmId: id, tabType: 'terminal', termId: id } as ui.Tab)
+  }
+  s.tabs.push({ id: 'popup', vmId: 'a', tabType: 'browser' } as ui.Tab)
+  s.activeTab = 'popup'
+  onStatus({ vmId: 'a', state: 'connecting' })
+  assert.ok(s.history.a)
+  assert.equal(s.tabs.length, 3)
+  const svc = { id: 'pending' } as typeof s.services[string][number]
+  const first = ui.openServiceTab('a', svc)
+  assert.equal(typeof onVmReset, 'function')
+  onVmReset('a')
+  for (const map of [s.infos, s.metrics, s.services, s.history]) {
+    assert.equal(map.a, undefined)
+    assert.ok(map.b)
+  }
+  assert.deepEqual(closed, ['a'])
+  assert.deepEqual(s.tabs.map(tab => tab.id), ['b'])
+  assert.equal(s.activeTab, 'b')
+  const second = ui.openServiceTab('a', svc)
+  old.resolve({ url: 'old' })
+  await first
+  assert.equal(s.tabs.length, 1)
+  fresh.resolve({ url: 'fresh' })
+  await second
+  assert.equal(s.tabs[1].url, 'fresh')
+})

@@ -898,6 +898,7 @@ function registerIpc(): void {
     updateTrayMenu()
   })
   manager.on('vm-updated', (vm) => send('vm:config', vm))
+  manager.on('reset', (id: string) => send('vm:reset', id))
   manager.on('info', (id, info) => send('vm:info', id, info))
   manager.on('metrics', (id, m) => send('vm:metrics', id, m))
   manager.on('services', (id, list) => send('vm:services', id, list))
