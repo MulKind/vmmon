@@ -1672,6 +1672,34 @@ describe('round 2 monitoring fixes', () => {
     hub2.clearCooldownKey(alertEv.key)
     assert.equal(persisted[alertEv.key], undefined)
   })
+
+  it('returns the action error to the caller without causing an unhandled promise rejection (G3)', async () => {
+    store.load()
+    store.settings.proxy = { type: 'none', host: '', port: 0 }
+    manager.saveVm(vm({ id: 'g3-vm', name: 'g3-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+    const rt = manager.rt('g3-vm') as unknown as { stop: () => void; agent: unknown }
+    rt.stop()
+    rt.agent = {
+      destroy: () => {},
+      post: async () => {
+        throw new Error('simulated action boom')
+      }
+    }
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      await assert.rejects(() => manager.action('g3-vm', 'docker:app', 'restart'), /simulated action boom/)
+      await sleep(25)
+      assert.deepEqual(unhandled, [], 'failed action must not emit an unhandledRejection from the queue tail')
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      manager.deleteVm('g3-vm')
+    }
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

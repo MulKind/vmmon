@@ -728,10 +728,13 @@ export class VmManager extends EventEmitter {
       setTimeout(() => void rt.pollServices(), 800)
       return res
     }
-    const next = prev.catch(() => {}).then(run)
-    const tail = next.finally(() => {
-      if (this.actionQueues.get(vmId) === tail) this.actionQueues.delete(vmId)
-    })
+    const next = prev.then(run)
+    // G3: Store a swallowed tail so failed actions never trigger unhandledRejection while callers still receive the error
+    const tail = next
+      .catch(() => {})
+      .finally(() => {
+        if (this.actionQueues.get(vmId) === tail) this.actionQueues.delete(vmId)
+      })
     this.actionQueues.set(vmId, tail)
     return next
   }
