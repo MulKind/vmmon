@@ -225,3 +225,30 @@ it('R09: ignore late successes and errors, skip busy and hidden automatic log re
   assert.equal(calls.length, 4)
   assert.deepEqual(vm.logs.value, ['current'])
 })
+
+async function setupStore(extra = {}) {
+  const callbacks: Record<string, (...args: any[]) => void> = {}
+  const api = new Proxy({
+    snapshot: async () => ({ vms: [], statuses: [], services: {}, infos: {}, settings: {} }),
+    ...extra
+  }, {
+    get(target, key: string) {
+      if (key in target) return Reflect.get(target, key)
+      return (fn: () => void) => { callbacks[key] = fn }
+    }
+  })
+  Object.assign(globalThis, { window: { api } })
+  await ui.initStore()
+  return callbacks
+}
+
+it('R05: repeated server timestamps consume just one history point per VM', async () => {
+  const { onMetrics } = await setupStore()
+  const sample = { ts: 12, cpu: {}, mem: {}, net: {}, disk_io: {}, load: [] }
+  onMetrics('first', sample)
+  onMetrics('second', sample)
+  onMetrics('first', { ...sample })
+  onMetrics('first', { ...sample, ts: 13 })
+  assert.deepEqual(ui.state.history.first.map(s => s.t), [12000, 13000])
+  assert.equal(ui.state.history.second.length, 1)
+})

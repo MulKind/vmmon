@@ -142,6 +142,7 @@ export function healthCounts(vmId: string): Record<string, number> {
 function pushSample(vmId: string, m: Metrics): void {
   // keep history arrays non-reactive-deep for perf; replace array ref to trigger updates
   const prev = state.history[vmId] || []
+  if (prev.at(-1)?.t === m.ts * 1000) return
   const maxPoints = Math.max(60, Math.min(3600, Number(state.settings?.historyPoints) || HISTORY))
   const s: Sample = {
     t: m.ts * 1000,
