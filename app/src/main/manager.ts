@@ -134,6 +134,13 @@ class VmRuntime {
     this.serviceDownSince.clear()
   }
 
+  resetTargetData(): void {
+    this.info = null
+    this.services = []
+    this.wasConnected = false
+    this.clearAlertTimers()
+  }
+
   private clearTimers(): void {
     this.timers.forEach((t) => clearInterval(t))
     this.timers = []
@@ -555,10 +562,17 @@ export class VmManager extends EventEmitter {
         'agentToken',
         'kind'
       ].some((k) => (old as unknown as Record<string, unknown>)[k] !== (saved as unknown as Record<string, unknown>)[k])
+    const targetChanged = Boolean(
+      old && (old.host !== saved.host || old.port !== saved.port || old.kind !== saved.kind)
+    )
     if (rt) {
       rt.vm = saved
       if (connChanged) {
         rt.stop()
+        if (targetChanged) {
+          rt.resetTargetData()
+          this.emit('reset', saved.id)
+        }
         rt.start()
       }
     } else this.ensure(saved).start()

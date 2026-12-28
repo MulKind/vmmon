@@ -1186,6 +1186,55 @@ describe('ssh auth failure handling (B5)', () => {
   })
 })
 
+describe('round 2 monitoring fixes', () => {
+  it('clears info and services and emits reset only when host, port, or kind changes (R04)', async () => {
+    store.load()
+    const resets: string[] = []
+    const onReset = (id: string): void => {
+      resets.push(id)
+    }
+    manager.on('reset', onReset)
+    try {
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM A', kind: 'demo', host: '10.0.0.1', port: 22 }))
+      const rt = manager.rt('r04-vm')
+      // Wait for demo VM to populate info and services
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline && (!rt.info || rt.services.length === 0)) await sleep(40)
+      assert.ok(rt.info, 'demo VM should populate info')
+      assert.ok(rt.services.length > 0, 'demo VM should populate services')
+      const oldSvcId = rt.services[0].id
+
+      // Reconnecting to the same host must NOT reset or emit reset
+      manager.reconnect('r04-vm')
+      assert.equal(resets.length, 0)
+      assert.ok(rt.info, 'normal reconnect must keep info')
+      assert.ok(rt.services.length > 0, 'normal reconnect must keep services')
+
+      // Changing only name must NOT reset
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM A Renamed', kind: 'demo', host: '10.0.0.1', port: 22 }))
+      assert.equal(resets.length, 0)
+
+      // Changing kind/host to an unreachable SSH host MUST clear info & services, emit reset, and refuse opening old service
+      store.settings.proxy = { type: 'none', host: '', port: 0 }
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM B', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      assert.deepEqual(resets, ['r04-vm'])
+      assert.equal(rt.info, null)
+      assert.deepEqual(rt.services, [])
+      assert.equal(manager.infos()['r04-vm'], undefined)
+      assert.deepEqual(manager.servicesAll()['r04-vm'], [])
+      await assert.rejects(() => manager.openService('r04-vm', oldSvcId), /服务不存在/)
+
+      // Changing port on SSH host also resets
+      resets.length = 0
+      manager.saveVm(vm({ id: 'r04-vm', name: 'VM B', kind: 'ssh', host: '127.0.0.1', port: 2222 }))
+      assert.deepEqual(resets, ['r04-vm'])
+    } finally {
+      manager.off('reset', onReset)
+      manager.deleteVm('r04-vm')
+    }
+  })
+})
+
 describe('windows startup login item migration (B7/B8)', () => {
   const emptyState = () => ({ openAtLogin: false, launchItems: [] })
 
