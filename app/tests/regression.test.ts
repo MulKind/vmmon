@@ -702,6 +702,103 @@ describe('refreshAll', () => {
     }
   })
 
+  it('schedules a refresh within a minute when saving offline with stale data (F4)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      computeInitialRefreshDelayMs: (
+        acc: unknown,
+        summary: unknown,
+        nowMs?: number,
+        staleDelayMs?: number
+      ) => number | null
+    }
+
+    const nowMs = Date.now()
+    const now = new Date(nowMs)
+    const currentYm = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}`
+    const awsAcc = {
+      id: 'f4-aws-stale',
+      name: 'AWS Prod',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      autoRefreshMinutes: 720, // 12h
+      creditGrants: [],
+      awsAccessKeyId: 'AKIAEXAMPLE',
+      awsSecretAccessKey: 'secret-example'
+    }
+    const staleSummary = {
+      accountId: awsAcc.id,
+      accountName: awsAcc.name,
+      provider: 'aws',
+      fetchedAt: nowMs - 13 * 3600_000, // 13h old (> 12h interval)
+      mode: 'bigquery',
+      currency: 'USD',
+      invoiceMonth: currentYm,
+      account: null,
+      accounts: [],
+      cashBalance: null,
+      monthGrossCost: 10,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 10,
+      prevMonthGrossCost: 0,
+      prevMonthNetCost: 0,
+      totalCreditGranted: 0,
+      totalCreditUsed: 0,
+      totalCreditRemaining: 0,
+      earliestExpiry: null,
+      dailyBurnRate7d: 1,
+      estimatedRunwayDays: null,
+      grantsBreakdown: [],
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: []
+    }
+
+    // With staleDelayMs = 60_000, stale data schedules within 60s instead of waiting a full 12h
+    const staleDelay = mod.computeInitialRefreshDelayMs(awsAcc, staleSummary, nowMs, 60_000)
+    assert.ok(staleDelay !== null && staleDelay <= 60_000, `expected <= 60_000 ms, got ${staleDelay}`)
+
+    // Previous month data also schedules within 60s even if fetched recently
+    const prevMonthDelay = mod.computeInitialRefreshDelayMs(
+      awsAcc,
+      { ...staleSummary, fetchedAt: nowMs - 30 * 60_000, invoiceMonth: '202001' },
+      nowMs,
+      60_000
+    )
+    assert.ok(prevMonthDelay !== null && prevMonthDelay <= 60_000, `expected <= 60_000 ms, got ${prevMonthDelay}`)
+
+    // Fresh data in current month still schedules at interval - age (10h)
+    const freshDelay = mod.computeInitialRefreshDelayMs(
+      awsAcc,
+      { ...staleSummary, fetchedAt: nowMs - 2 * 3600_000 },
+      nowMs,
+      60_000
+    )
+    assert.equal(freshDelay, 10 * 3600_000)
+
+    // Offline rename on stale account schedules a short one-shot timeout (not a full 12h interval)
+    store.load()
+    try {
+      store.commitCloudBillingAccount(awsAcc as never, staleSummary as never)
+      const saved = await cloudBillingManager.saveAccount({
+        ...awsAcc,
+        name: 'AWS Prod Renamed',
+        awsSecretAccessKey: undefined
+      } as never)
+      assert.equal(saved.refreshed, false)
+      const timers = (cloudBillingManager as unknown as { timers: Map<string, { timeout?: unknown; interval?: unknown }> }).timers
+      const handle = timers.get(awsAcc.id)
+      assert.ok(handle?.timeout, 'stale offline save must schedule a short one-shot timeout before the repeating interval')
+      assert.equal(handle?.interval, undefined)
+    } finally {
+      cloudBillingManager.deleteAccount(awsAcc.id)
+    }
+  })
+
   it('allows offline rename without fetching, still fetches on secret change, and skips fresh startup refreshes (D5)', async () => {
     const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
       shouldRefreshBillingOnInit: (acc: unknown, summary: unknown, nowMs?: number) => boolean

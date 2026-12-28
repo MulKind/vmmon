@@ -1890,10 +1890,13 @@ export function shouldRefreshBillingOnInit(
   return ageMs >= intervalMin * 60_000
 }
 
+const STALE_OFFLINE_REFRESH_DELAY_MS = 60_000
+
 export function computeInitialRefreshDelayMs(
   acc: CloudBillingAccount,
   summary?: CloudBillingSummary | null,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  staleDelayMs?: number
 ): number | null {
   if (acc.mode !== 'api' || !hasBillingCredentials(acc)) return null
   const minMinutes = acc.provider === 'aws' ? 60 : 5
@@ -1901,10 +1904,17 @@ export function computeInitialRefreshDelayMs(
   if (intervalMin <= 0) return null
   const intervalMs = intervalMin * 60_000
   if (summary && Number.isFinite(summary.fetchedAt) && summary.fetchedAt > 0) {
+    const isPrevMonth = Boolean(
+      summary.invoiceMonth && summary.invoiceMonth !== expectedBillingInvoiceMonth(acc.provider, nowMs)
+    )
     const ageMs = Math.max(0, nowMs - summary.fetchedAt)
-    if (ageMs < intervalMs) {
-      return Math.max(1000, intervalMs - ageMs)
+    if (isPrevMonth || ageMs >= intervalMs) {
+      if (staleDelayMs != null && staleDelayMs > 0) {
+        return Math.min(intervalMs, staleDelayMs)
+      }
+      return intervalMs
     }
+    return Math.max(1000, intervalMs - ageMs)
   }
   return intervalMs
 }
@@ -1965,10 +1975,11 @@ export class CloudBillingManager extends EventEmitter {
   private scheduleAccountTimer(
     acc: CloudBillingAccount,
     summary: CloudBillingSummary | null | undefined = store.cloudBillingSummaries[acc.id],
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    staleDelayMs?: number
   ): void {
     this.clearAccountTimer(acc.id)
-    const firstDelayMs = computeInitialRefreshDelayMs(acc, summary, nowMs)
+    const firstDelayMs = computeInitialRefreshDelayMs(acc, summary, nowMs, staleDelayMs)
     if (firstDelayMs === null) return
     const minMinutes = acc.provider === 'aws' ? 60 : 5
     // M-12: Clamp to [minMinutes, 10080] so 32-bit Node timer delay can never overflow
@@ -2089,7 +2100,7 @@ export class CloudBillingManager extends EventEmitter {
         budgetStatus: computeBudgetStatus(candidate, existingSummary.monthGrossCost)
       }
       const committed = store.commitCloudBillingAccount(candidate, reusedSummary)
-      this.scheduleAccountTimer(committed, reusedSummary)
+      this.scheduleAccountTimer(committed, reusedSummary, Date.now(), STALE_OFFLINE_REFRESH_DELAY_MS)
       notificationHub.clearCooldown(`billing:${id}:`)
       this.updateAccountAlerts(committed, reusedSummary, true)
       this.emit('updated', id, reusedSummary)
