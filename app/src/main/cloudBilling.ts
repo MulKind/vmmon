@@ -653,6 +653,84 @@ async function tencentBillingCall(
   return json.Response
 }
 
+const TENCENT_VOUCHER_UNIT = 100_000_000
+const TENCENT_VOUCHER_PAGE_LIMIT = 100
+const TENCENT_VOUCHER_MAX_PAGES = 10
+
+export interface TencentVoucherRow {
+  VoucherId?: string
+  PolicyRemark?: string
+  ApplicableProducts?: { GoodsName?: string } | null
+  NominalValue?: number
+  Balance?: number
+  EndTime?: string
+}
+
+/**
+ * Pure mapper for Tencent Billing `DescribeVoucherInfo` rows (`billing/v20180709`).
+ * `NominalValue` and `Balance` are in micro-units (10^-8 CNY or 10^-8 USD).
+ */
+export function mapTencentVouchers(
+  rawVouchers: TencentVoucherRow[],
+  todayIso: string
+): CloudBillingSummary['grantsBreakdown'] {
+  return rawVouchers.map((v, idx) => {
+    const total = Math.max(0, num(v.NominalValue) / TENCENT_VOUCHER_UNIT)
+    const remaining = Math.max(0, num(v.Balance) / TENCENT_VOUCHER_UNIT)
+    const expiresAt = v.EndTime ? v.EndTime.slice(0, 10) : undefined
+    const expired = Boolean(expiresAt && expiresAt < todayIso)
+    const name =
+      (v.PolicyRemark && v.PolicyRemark.trim()) ||
+      (v.ApplicableProducts?.GoodsName && v.ApplicableProducts.GoodsName.trim()) ||
+      `腾讯云代金券 #${idx + 1}`
+    return {
+      id: v.VoucherId || `tc-v-${idx}`,
+      name,
+      total,
+      used: Math.max(0, total - remaining),
+      remaining: expired ? 0 : remaining,
+      expiresAt,
+      expired
+    }
+  })
+}
+
+/**
+ * Fetch all pages of Tencent `DescribeVoucherInfo`.
+ * `Offset` is a 1-based page number. Stops after 10 pages with a warning; throws if any page fails
+ * so partial results are never treated as complete.
+ */
+export async function fetchAllTencentVouchers(
+  fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: TencentVoucherRow[] }>
+): Promise<{ vouchers: TencentVoucherRow[]; warnings: string[] }> {
+  const vouchers: TencentVoucherRow[] = []
+  const seenIds = new Set<string>()
+  const warnings: string[] = []
+  let totalCount = 0
+
+  for (let page = 1; page <= TENCENT_VOUCHER_MAX_PAGES; page++) {
+    const res = await fetchPage(page, TENCENT_VOUCHER_PAGE_LIMIT)
+    if (res.TotalCount != null) totalCount = Math.max(totalCount, Math.floor(num(res.TotalCount)))
+    const rows = Array.isArray(res.VoucherInfos) ? res.VoucherInfos : []
+    for (const row of rows) {
+      if (row.VoucherId) {
+        if (seenIds.has(row.VoucherId)) continue
+        seenIds.add(row.VoucherId)
+      }
+      vouchers.push(row)
+    }
+    if (rows.length === 0) break
+    if (totalCount > 0 && vouchers.length >= totalCount) break
+    if (totalCount === 0 && rows.length < TENCENT_VOUCHER_PAGE_LIMIT) break
+    if (page === TENCENT_VOUCHER_MAX_PAGES && (totalCount > vouchers.length || rows.length >= TENCENT_VOUCHER_PAGE_LIMIT)) {
+      warnings.push(
+        `腾讯云代金券超过 ${TENCENT_VOUCHER_MAX_PAGES} 页（已拉取 ${vouchers.length}${totalCount > 0 ? `/${totalCount}` : ''} 张），剩余代金券未计入。`
+      )
+    }
+  }
+  return { vouchers, warnings }
+}
+
 async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
   const cal = billingCalendar(new Date(), CHINA_BILLING)
   const monthStart = `${cal.monthStart} 00:00:00`
@@ -661,12 +739,17 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
   const prevEnd = `${cal.prevMonthEnd} 23:59:59`
   const warnings: string[] = []
 
-  const [balRes, curBillRes, prevBillRes, voucherRes] = await Promise.all([
+  const [balRes, curBillRes, prevBillRes, voucherPageRes] = await Promise.all([
     tencentBillingCall(acc, 'DescribeAccountBalance', {}),
     tencentBillingCall(acc, 'DescribeBillSummaryByProduct', { BeginTime: monthStart, EndTime: monthEnd }),
     tencentBillingCall(acc, 'DescribeBillSummaryByProduct', { BeginTime: prevStart, EndTime: prevEnd }).catch(() => null),
-    tencentBillingCall(acc, 'DescribeVoucherInfo', { Limit: 100, Offset: 0, Status: 'unUsed' }).catch((e) => {
-      warnings.push(`未能拉取代金券明细（${(e as Error).message}）。`)
+    fetchAllTencentVouchers((offset, limit) =>
+      tencentBillingCall(acc, 'DescribeVoucherInfo', { Limit: limit, Offset: offset, Status: 'unUsed' }) as Promise<{
+        TotalCount?: number
+        VoucherInfos?: TencentVoucherRow[]
+      }>
+    ).catch((e) => {
+      warnings.push(`未能完整拉取代金券明细（${(e as Error).message}），本次不计入部分代金券余额。`)
       return null
     })
   ])
@@ -709,30 +792,10 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
   }
   byService.sort((a, b) => b.gross - a.gross)
 
-  const rawVouchers = ((voucherRes?.VoucherInfos || []) as {
-    VoucherId?: string
-    VoucherName?: string
-    VoucherValue?: number
-    VoucherBalance?: number
-    EndTime?: string
-  }[])
-
+  if (voucherPageRes?.warnings.length) warnings.push(...voucherPageRes.warnings)
+  const rawVouchers = voucherPageRes?.vouchers || []
   const todayIso = cal.today
-  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawVouchers.map((v, idx) => {
-    const total = num(v.VoucherValue) / 100
-    const remaining = num(v.VoucherBalance) / 100
-    const expiresAt = v.EndTime ? v.EndTime.slice(0, 10) : undefined
-    const expired = Boolean(expiresAt && expiresAt < todayIso)
-    return {
-      id: v.VoucherId || `tc-v-${idx}`,
-      name: v.VoucherName || `腾讯云代金券 #${idx + 1}`,
-      total,
-      used: Math.max(0, total - remaining),
-      remaining: expired ? 0 : remaining,
-      expiresAt,
-      expired
-    }
-  })
+  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = mapTencentVouchers(rawVouchers, todayIso)
   if (presentBalance > 0) {
     grantsBreakdown.unshift({
       id: 'tc-present',

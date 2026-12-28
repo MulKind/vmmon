@@ -138,6 +138,71 @@ describe('refreshAll', () => {
     assert.ok(!k1.includes('secret-old'))
     assert.ok(!k2.includes('secret-new'))
   })
+
+  it('maps Tencent voucher NominalValue/Balance in 1e-8 units with PolicyRemark/GoodsName fallback (C2)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      mapTencentVouchers: (rows: unknown[], todayIso: string) => { id: string; name: string; total: number; used: number; remaining: number; expired?: boolean }[]
+      fetchAllTencentVouchers: (
+        fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: unknown[] }>
+      ) => Promise<{ vouchers: unknown[]; warnings: string[] }>
+    }
+    assert.equal(typeof mod.mapTencentVouchers, 'function')
+    const mapped = mod.mapTencentVouchers(
+      [
+        {
+          VoucherId: 'v1',
+          PolicyRemark: '新客代金券',
+          NominalValue: 10000000000,
+          Balance: 2500000000,
+          EndTime: '2027-06-30 23:59:59'
+        },
+        {
+          VoucherId: 'v2',
+          ApplicableProducts: { GoodsName: '云服务器 CVM' },
+          NominalValue: 5000000000,
+          Balance: 5000000000,
+          EndTime: '2027-06-30 23:59:59'
+        },
+        {
+          VoucherId: 'v3',
+          NominalValue: 1000000000,
+          Balance: 500000000,
+          EndTime: '2025-01-01 00:00:00'
+        }
+      ],
+      '2026-12-28'
+    )
+    assert.equal(mapped[0].name, '新客代金券')
+    assert.equal(mapped[0].total, 100)
+    assert.equal(mapped[0].remaining, 25)
+    assert.equal(mapped[0].used, 75)
+    assert.equal(mapped[1].name, '云服务器 CVM')
+    assert.equal(mapped[1].total, 50)
+    assert.equal(mapped[2].name, '腾讯云代金券 #3')
+    assert.equal(mapped[2].expired, true)
+    assert.equal(mapped[2].remaining, 0)
+
+    // Pagination starts at Offset: 1, fetches subsequent pages, and warns after 10 pages
+    const offsets: number[] = []
+    const paged = await mod.fetchAllTencentVouchers(async (offset) => {
+      offsets.push(offset)
+      if (offset === 1) return { TotalCount: 101, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `p1-${i}` })) }
+      return { TotalCount: 101, VoucherInfos: [{ VoucherId: 'p2-0' }] }
+    })
+    assert.deepEqual(offsets, [1, 2])
+    assert.equal(paged.vouchers.length, 101)
+    assert.equal(paged.warnings.length, 0)
+
+    const cappedOffsets: number[] = []
+    const capped = await mod.fetchAllTencentVouchers(async (offset) => {
+      cappedOffsets.push(offset)
+      return { TotalCount: 1500, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `c-${offset}-${i}` })) }
+    })
+    assert.equal(cappedOffsets.length, 10)
+    assert.equal(cappedOffsets[0], 1)
+    assert.equal(capped.vouchers.length, 1000)
+    assert.ok(capped.warnings.length >= 1)
+  })
 })
 
 describe('vm and service alerts', () => {
