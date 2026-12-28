@@ -11,7 +11,7 @@ import type {
   VmStatus
 } from '@shared/types'
 
-export const HISTORY = 300 // points kept per VM (~5 min at 1s)
+export const HISTORY = 900 // points kept per VM (~15 min at 1s)
 
 export interface Sample {
   t: number

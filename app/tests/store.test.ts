@@ -182,8 +182,8 @@ function setupView(name: string, props: Record<string, unknown>, api = {}, overr
     'echarts/core': { use() {} }
   }
   const exports: Record<string, any> = {}
-  const run = new Function('exports', 'require', 'window', 'localStorage', js)
-  run(exports, (id: string) => modules[id] ?? {}, { api }, { getItem: () => null })
+  const run = new Function('exports', 'require', 'window', 'localStorage', 'document', js)
+  run(exports, (id: string) => modules[id] ?? {}, { api, removeEventListener() {} }, { getItem: () => null }, { removeEventListener() {} })
   const vm = scope.run(() => exports.default.setup(props, { expose() {}, emit() {} }))
   return { vm, stop: () => scope.stop(), template: descriptor.template!.content }
 }
@@ -286,4 +286,22 @@ it('E2: forms guard cancel and mask close, including field maps and uncommitted 
     assert.match(template, /@click="requestClose">取消/)
     stop()
   }
+})
+
+it('E3: chart selection falls back as configured history shrinks, including sub-minute capacity', async () => {
+  await setupStore()
+  const settings = ui.state.settings!
+  settings.historyPoints = 900
+  settings.metricsIntervalMs = 1000
+  const { vm, stop } = setupView('views/VmDetail', { vmId: 'v' })
+  vm.chartWindowMin.value = 15
+  assert.equal(vm.capacityMinutes?.value, 15)
+  assert.equal(vm.effectiveWindow.value, 15)
+  settings.metricsIntervalMs = 500
+  assert.equal(vm.effectiveWindow.value, 5)
+  settings.historyPoints = 120
+  assert.equal(vm.effectiveWindow.value, 1)
+  settings.historyPoints = 60
+  assert.equal(vm.effectiveWindow.value, null)
+  stop()
 })
