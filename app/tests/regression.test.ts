@@ -1775,6 +1775,76 @@ describe('round 2 monitoring fixes', () => {
       }
     }
   })
+
+  it('tries none auth first for key and agent login while preserving 2FA partialSuccess detection (G2)', async () => {
+    const { SshSession } = await import('../src/main/ssh.ts')
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const clientKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const keyPath = join(dir, 'g2-key')
+    writeFileSync(keyPath, clientKey.private)
+
+    // 1. Server that accepts ONLY 'none' auth
+    const methodsSeen: string[] = []
+    const sshdNone = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        methodsSeen.push(ctx.method)
+        if (ctx.method === 'none') {
+          ctx.accept()
+          return
+        }
+        ctx.reject(['none'])
+      })
+      c.on('ready', () => {})
+    })
+    await new Promise<void>((r) => sshdNone.listen(0, '127.0.0.1', () => r()))
+    const nonePort = (sshdNone.address() as net.AddressInfo).port
+
+    // 2. Server that returns partialSuccess after publickey (2FA required)
+    const sshd2fa = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => {
+        if (ctx.method === 'none') {
+          ctx.reject(['publickey'])
+          return
+        }
+        if (ctx.method === 'publickey') {
+          ctx.reject(['keyboard-interactive'], true)
+          return
+        }
+        ctx.reject(['keyboard-interactive'])
+      })
+    })
+    await new Promise<void>((r) => sshd2fa.listen(0, '127.0.0.1', () => r()))
+    const twoFaPort = (sshd2fa.address() as net.AddressInfo).port
+
+    const keySess = new SshSession(
+      vm({ id: 'g2-key', kind: 'ssh', host: '127.0.0.1', port: nonePort, authType: 'key', privateKeyPath: keyPath, password: undefined })
+    )
+    const agentSess = new SshSession(
+      vm({ id: 'g2-agent', kind: 'ssh', host: '127.0.0.1', port: nonePort, authType: 'agent', password: undefined })
+    )
+    const twoFaSess = new SshSession(
+      vm({ id: 'g2-2fa', kind: 'ssh', host: '127.0.0.1', port: twoFaPort, authType: 'key', privateKeyPath: keyPath, password: undefined })
+    )
+    try {
+      await keySess.connect({ type: 'none', host: '', port: 0 })
+      assert.equal(keySess.connected, true)
+
+      await agentSess.connect({ type: 'none', host: '', port: 0 })
+      assert.equal(agentSess.connected, true)
+
+      assert.deepEqual(methodsSeen, ['none', 'none'])
+
+      await assert.rejects(() => twoFaSess.connect({ type: 'none', host: '', port: 0 }), /二次验证/)
+    } finally {
+      keySess.end()
+      agentSess.end()
+      twoFaSess.end()
+      sshdNone.close()
+      sshd2fa.close()
+    }
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

@@ -370,11 +370,17 @@ export class SshSession extends EventEmitter {
         if (!vm.privateKeyPath) throw new Error('未设置私钥文件')
         cfg.privateKey = readFileSync(vm.privateKeyPath)
         if (vm.passphrase) cfg.passphrase = vm.passphrase
+        let queriedNone = false
         let keyTried = false
         cfg.authHandler = (_authsLeft, partialSuccess, next) => {
           if (partialSuccess) {
             mark2faUnsupported()
             next(false as never)
+            return
+          }
+          if (!queriedNone) {
+            queriedNone = true
+            next('none')
             return
           }
           if (keyTried) {
@@ -423,11 +429,17 @@ export class SshSession extends EventEmitter {
         }
       } else {
         cfg.agent = process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : process.env.SSH_AUTH_SOCK
+        let queriedNone = false
         let agentTried = false
         cfg.authHandler = (_authsLeft, partialSuccess, next) => {
           if (partialSuccess) {
             mark2faUnsupported()
             next(false as never)
+            return
+          }
+          if (!queriedNone) {
+            queriedNone = true
+            next('none')
             return
           }
           if (agentTried) {
