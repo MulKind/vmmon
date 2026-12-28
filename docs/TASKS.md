@@ -60,7 +60,7 @@ Do these in order. They all change the same code in `store.ts`.
 | C1 | A container stopped on purpose is not 宕机 | done |
 | D1 | Do not check ports a service does not use | done |
 | D2 | Identify mongo-express, Loki, exporters and others correctly | done |
-| R10 | Unique IDs for manual services with the same name | changes: F5 |
+| R10 | Unique IDs for manual services with the same name | done |
 | D3, part 3 | Longer action timeout in the agent | done |
 | E7, E8, E9, E10 | Process IDs, `check_interval`, network drives, unit names | done |
 | E11 | SSH shown as "systemd": confirm on a real VM first, otherwise skip | todo |
@@ -71,9 +71,9 @@ Do these in order. They all change the same code in `store.ts`.
 |---|---|---|
 | C2 | Tencent voucher fields, unit and page number | done |
 | R06 | Huawei: a real 0 is not a missing value | done |
-| R07 | Fetch all pages for Tencent vouchers and Huawei bills and coupons | changes: F2 |
-| C3 | AWS and Azure credit, AWS gross spending | changes: F1, F3 |
-| D5 | Edit accounts offline, no unnecessary paid calls | changes: F4 |
+| R07 | Fetch all pages for Tencent vouchers and Huawei bills and coupons | done |
+| C3 | AWS and Azure credit, AWS gross spending | done |
+| D5 | Edit accounts offline, no unnecessary paid calls | done |
 
 - **R07:** Tencent's `Offset` is a page number starting at 1. Check separately whether Huawei's `offset` counts records. If a later page
   fails, do not show the partial total as complete.
@@ -89,9 +89,10 @@ Reviewed: `fix2/gpt` at `a1b3f9f` and `fix2/gemini` at `14fd3a8`. Each branch pa
 without conflicts and pass together: 41 agent and 74 desktop tests. Nothing was tested on a real server, a real cloud account or in the
 app window.
 
-**`fix2/gpt` is ready to merge.** `fix2/gemini` needs F1–F4 first.
+**Result:** Gemini fixed F1–F5 (`1c2613a` to `8c7e29a`). Claude reviewed them, and both branches are merged into local `main` as
+`9a522a0`. The merge result passes typecheck, build, 42 agent and 78 desktop tests.
 
-### Fixes for Gemini, on `fix2/gemini`
+### Fixes for Gemini (all done)
 
 One commit per fix, with a test. All five were reproduced or follow directly from the code.
 
@@ -116,11 +117,13 @@ Optional, low priority:
 - **E11** was not reported as confirmed or skipped. It stays open until someone checks a real VM.
 - **Release notes:** AWS grants without 校准起始日 are now reduced by up to 13 months of past credits. Users who entered their *current*
   balance must set that date.
-- **GPT** can start R09, E2, E3 part 2, E12 and E13 as soon as `fix2/gpt` is merged. R04, R05 and D5 (interface) wait for Gemini's branch.
+- **Start of round 2:** both agents run `git merge --ff-only main` in their own worktree first, then continue on the same branch.
+- **GPT** can do everything except R04 (interface) now. That one needs `onVmReset` from Gemini. Build it against the contract below, or do
+  it last.
 
 ---
 
-## Round 2: after Claude has reviewed round 1 and the owner has merged it
+## Round 2: open
 
 ### Gemini: monitoring
 
@@ -169,8 +172,9 @@ V5 is the one time Claude edits version files. Claude does not fix findings in s
 
 ## Owner
 
-- [ ] Commit `docs/TASKS.md`, `docs/REVIEW.md` and `docs/fix-plan/` first. New worktrees do not contain uncommitted files.
-- [ ] After round 1, tell Claude to review, then merge.
+- [x] Commit `docs/TASKS.md`, `docs/REVIEW.md` and `docs/fix-plan/` first. New worktrees do not contain uncommitted files.
+- [x] After round 1, tell Claude to review, then merge.
+- [ ] After round 2, tell Claude to review (V4).
 - [ ] Before release, go through the manual checklist in `FIX_PLAN_2.md` and test on a real VM and real cloud accounts.
 - [ ] Optional: the three decisions at the end of `FIX_PLAN_2.md`. The defaults apply until then.
 
