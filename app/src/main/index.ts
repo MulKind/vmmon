@@ -963,6 +963,7 @@ if (!gotLock) {
         execPath: process.execPath,
         portableExecPath: process.env.PORTABLE_EXECUTABLE_FILE,
         settings: store.settings,
+        getLoginItemSettings: (q) => app.getLoginItemSettings(q),
         setLoginItemSettings: (s) => app.setLoginItemSettings(s)
       })
     } catch (err) {

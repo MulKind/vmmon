@@ -1198,9 +1198,15 @@ export function parseImportBundle(rawJson: string): {
 
 export interface LoginItemCall {
   openAtLogin: boolean
+  enabled?: boolean
   name?: string
   path?: string
   args?: string[]
+}
+
+export interface LoginItemState {
+  openAtLogin: boolean
+  launchItems?: { name?: string; path?: string; enabled?: boolean; scope?: string }[]
 }
 
 /**
@@ -1213,9 +1219,13 @@ export function resolveLoginItemPath(execPath: string, portableExecPath?: string
 
 /**
  * Migrate Windows login-item registry entry after B8 changed the AppUserModelId to
- * `com.klind.vmmon`. Only runs for packaged builds on Windows:
- * 1. Removes the legacy `electron.app.<name>` entry (case-insensitive in HKCU\...\Run).
- * 2. If `launchAtLogin` is enabled, re-registers under the current AppUserModelId and path.
+ * `com.klind.vmmon`, without overriding a user who disabled VMMon in Task Manager.
+ * Only runs for packaged builds on Windows:
+ * 1. Inspects `launchItems` before removal to see if the legacy entry was disabled in Task Manager.
+ * 2. Removes the legacy `electron.app.<name>` entry (case-insensitive in HKCU\...\Run).
+ * 3. If `launchAtLogin` is enabled, checks `getLoginItemSettings({ path, args })`; if `openAtLogin`
+ *    is already true, leaves it untouched, otherwise registers it (with `enabled: false` if the
+ *    migrated legacy entry was disabled).
  */
 export function syncWindowsStartupLoginItem(opts: {
   platform: string
@@ -1224,9 +1234,13 @@ export function syncWindowsStartupLoginItem(opts: {
   execPath: string
   portableExecPath?: string
   settings: Pick<Settings, 'launchAtLogin' | 'startMinimized'>
+  getLoginItemSettings: (query: { path: string; args: string[] }) => LoginItemState
   setLoginItemSettings: (s: LoginItemCall) => void
 }): void {
   if (opts.platform !== 'win32' || !opts.isPackaged) return
+  const path = resolveLoginItemPath(opts.execPath, opts.portableExecPath)
+  const args = opts.settings.startMinimized ? ['--minimized'] : []
+
   const legacyNames: string[] = []
   const addLegacy = (name: string): void => {
     if (!name) return
@@ -1236,14 +1250,26 @@ export function syncWindowsStartupLoginItem(opts: {
   }
   addLegacy(`electron.app.${opts.appName}`)
   addLegacy('electron.app.vmmon')
+  const legacyLower = new Set(legacyNames.map((n) => n.toLowerCase()))
+
+  const before = opts.getLoginItemSettings({ path, args })
+  const legacyDisabled = (before.launchItems || []).some(
+    (item) =>
+      (item.scope === undefined || item.scope === 'user') &&
+      legacyLower.has((item.name || '').toLowerCase()) &&
+      item.enabled === false
+  )
+
   for (const name of legacyNames) {
     opts.setLoginItemSettings({ openAtLogin: false, name })
   }
-  if (opts.settings.launchAtLogin) {
-    opts.setLoginItemSettings({
-      openAtLogin: true,
-      path: resolveLoginItemPath(opts.execPath, opts.portableExecPath),
-      args: opts.settings.startMinimized ? ['--minimized'] : []
-    })
-  }
+
+  if (!opts.settings.launchAtLogin) return
+
+  const current = opts.getLoginItemSettings({ path, args })
+  if (current.openAtLogin) return
+
+  const next: LoginItemCall = { openAtLogin: true, path, args }
+  if (legacyDisabled) next.enabled = false
+  opts.setLoginItemSettings(next)
 }

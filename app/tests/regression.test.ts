@@ -382,6 +382,8 @@ describe('ssh auth failure handling (B5)', () => {
 })
 
 describe('windows startup login item migration (B7/B8)', () => {
+  const emptyState = () => ({ openAtLogin: false, launchItems: [] })
+
   it('does nothing when unpackaged or not on Windows', () => {
     const calls: unknown[] = []
     const setLoginItemSettings = (s: unknown): void => {
@@ -393,6 +395,7 @@ describe('windows startup login item migration (B7/B8)', () => {
       appName: 'vmmon',
       execPath: 'C:\\dev\\electron.exe',
       settings: { launchAtLogin: true, startMinimized: false },
+      getLoginItemSettings: emptyState,
       setLoginItemSettings
     })
     syncWindowsStartupLoginItem({
@@ -401,6 +404,7 @@ describe('windows startup login item migration (B7/B8)', () => {
       appName: 'vmmon',
       execPath: '/Applications/VMMon.app',
       settings: { launchAtLogin: true, startMinimized: false },
+      getLoginItemSettings: emptyState,
       setLoginItemSettings
     })
     assert.equal(calls.length, 0)
@@ -415,6 +419,7 @@ describe('windows startup login item migration (B7/B8)', () => {
       execPath: 'C:\\Temp\\VMMon.exe',
       portableExecPath: 'D:\\Tools\\VMMon-Portable.exe',
       settings: { launchAtLogin: false, startMinimized: true },
+      getLoginItemSettings: emptyState,
       setLoginItemSettings: (s) => offCalls.push(s)
     })
     assert.deepEqual(offCalls, [{ openAtLogin: false, name: 'electron.app.vmmon' }])
@@ -427,6 +432,7 @@ describe('windows startup login item migration (B7/B8)', () => {
       execPath: 'C:\\Temp\\VMMon.exe',
       portableExecPath: 'D:\\Tools\\VMMon-Portable.exe',
       settings: { launchAtLogin: true, startMinimized: true },
+      getLoginItemSettings: emptyState,
       setLoginItemSettings: (s) => portableCalls.push(s)
     })
     assert.deepEqual(portableCalls, [
@@ -441,11 +447,62 @@ describe('windows startup login item migration (B7/B8)', () => {
       appName: 'vmmon',
       execPath: 'C:\\Program Files\\VMMon\\VMMon.exe',
       settings: { launchAtLogin: true, startMinimized: false },
+      getLoginItemSettings: emptyState,
       setLoginItemSettings: (s) => installedCalls.push(s)
     })
     assert.deepEqual(installedCalls, [
       { openAtLogin: false, name: 'electron.app.vmmon' },
       { openAtLogin: true, path: 'C:\\Program Files\\VMMon\\VMMon.exe', args: [] }
+    ])
+  })
+
+  it('skips re-registering when the current entry is already registered (including when disabled in Task Manager)', () => {
+    const calls: unknown[] = []
+    const queries: unknown[] = []
+    syncWindowsStartupLoginItem({
+      platform: 'win32',
+      isPackaged: true,
+      appName: 'vmmon',
+      execPath: 'C:\\Program Files\\VMMon\\VMMon.exe',
+      settings: { launchAtLogin: true, startMinimized: true },
+      getLoginItemSettings: (q) => {
+        queries.push(q)
+        return {
+          openAtLogin: true,
+          launchItems: [{ name: 'com.klind.vmmon', path: q.path, enabled: false, scope: 'user' }]
+        }
+      },
+      setLoginItemSettings: (s) => calls.push(s)
+    })
+    assert.deepEqual(queries[0], { path: 'C:\\Program Files\\VMMon\\VMMon.exe', args: ['--minimized'] })
+    // Only legacy cleanup runs; current com.klind.vmmon entry is NOT rewritten
+    assert.deepEqual(calls, [{ openAtLogin: false, name: 'electron.app.vmmon' }])
+  })
+
+  it('preserves enabled: false when migrating a legacy entry that was disabled in Task Manager', () => {
+    const calls: unknown[] = []
+    let legacyRemoved = false
+    syncWindowsStartupLoginItem({
+      platform: 'win32',
+      isPackaged: true,
+      appName: 'vmmon',
+      execPath: 'C:\\Program Files\\VMMon\\VMMon.exe',
+      settings: { launchAtLogin: true, startMinimized: false },
+      getLoginItemSettings: (q) =>
+        legacyRemoved
+          ? { openAtLogin: false, launchItems: [] }
+          : {
+              openAtLogin: true,
+              launchItems: [{ name: 'electron.app.VMMon', path: q.path, enabled: false, scope: 'user' }]
+            },
+      setLoginItemSettings: (s) => {
+        calls.push(s)
+        if (!s.openAtLogin && s.name?.toLowerCase() === 'electron.app.vmmon') legacyRemoved = true
+      }
+    })
+    assert.deepEqual(calls, [
+      { openAtLogin: false, name: 'electron.app.vmmon' },
+      { openAtLogin: true, enabled: false, path: 'C:\\Program Files\\VMMon\\VMMon.exe', args: [] }
     ])
   })
 })
