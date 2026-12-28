@@ -1320,6 +1320,7 @@ describe('round 2 monitoring fixes', () => {
       alertOnServiceDown: true,
       cooldownMinutes: 30
     }
+    notificationHub.setConfigProvider(() => ({ enabled: true, defaultCooldownMs: 30 * 60_000 }))
     notificationHub.clearCooldown()
     const sent: { key: string }[] = []
     const onNotify = (ev: { key: string }): void => {
