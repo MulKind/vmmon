@@ -5,6 +5,7 @@ import type {
   BudgetAlertItem,
   CloudBillingAccount,
   CloudBillingRefreshAllResult,
+  CloudBillingSaveResult,
   CloudBillingSummary,
   CreditGrant,
   ExportImportResult,
@@ -75,9 +76,7 @@ const api = {
   onTermExit: (cb: (ev: TermExitEvent) => void) => on<[TermExitEvent]>('term:exit', cb),
 
   // Multi-Cloud Billing Center
-  saveCloudBillingAccount: (
-    acc: CloudBillingAccount
-  ): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> =>
+  saveCloudBillingAccount: (acc: CloudBillingAccount): Promise<CloudBillingSaveResult> =>
     ipcRenderer.invoke('cloudBilling:save', acc),
   deleteCloudBillingAccount: (id: string): Promise<void> => ipcRenderer.invoke('cloudBilling:delete', id),
   refreshCloudBillingAccount: (id: string): Promise<CloudBillingSummary | null> =>

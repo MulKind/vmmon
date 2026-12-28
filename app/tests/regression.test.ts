@@ -593,6 +593,151 @@ describe('refreshAll', () => {
     // dailyTrend stays capped to 30-day window
     assert.equal(azSum.dailyTrend.some((d) => d.date === '2026-11-10'), false)
   })
+
+  it('allows offline rename without fetching, still fetches on secret change, and skips fresh startup refreshes (D5)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      shouldRefreshBillingOnInit: (acc: unknown, summary: unknown, nowMs?: number) => boolean
+      computeInitialRefreshDelayMs: (acc: unknown, summary: unknown, nowMs?: number) => number | null
+    }
+    assert.equal(typeof mod.shouldRefreshBillingOnInit, 'function')
+
+    const accId = 'd5-offline-custom'
+    const baseAcc = {
+      id: accId,
+      name: 'Old Name',
+      provider: 'custom',
+      mode: 'api',
+      currency: 'USD',
+      monthlyBudget: 100,
+      budgetAlertPct: 80,
+      autoRefreshMinutes: 720,
+      creditGrants: [],
+      customFetchMode: 'api',
+      customApiUrl: 'http://127.0.0.1:9/unreachable',
+      customAuthType: 'bearer',
+      customApiSecret: 'secret-1',
+      customFieldMap: { monthGrossPath: 'gross' }
+    }
+    const fixedFetchedAt = Date.now() - 2 * 3600_000 // 2h ago (fresh for 12h interval)
+    const now = new Date()
+    const currentYm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
+    const cachedSummary = {
+      accountId: accId,
+      accountName: 'Old Name',
+      provider: 'custom',
+      fetchedAt: fixedFetchedAt,
+      mode: 'bigquery',
+      currency: 'USD',
+      invoiceMonth: currentYm,
+      account: { name: 'custom/Old Name', displayName: 'Old Name', open: true, billingAccountId: 'custom' },
+      accounts: [],
+      cashBalance: null,
+      monthGrossCost: 90,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 90,
+      prevMonthGrossCost: 0,
+      prevMonthNetCost: 0,
+      totalCreditGranted: 0,
+      totalCreditUsed: 0,
+      totalCreditRemaining: 0,
+      earliestExpiry: null,
+      dailyBurnRate7d: 3,
+      estimatedRunwayDays: null,
+      grantsBreakdown: [],
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: []
+    }
+
+    try {
+      store.commitCloudBillingAccount(baseAcc as never, cachedSummary as never)
+
+      // 1. Offline rename + budget change succeeds without network, keeps fetchedAt, updates name & budgetStatus, returns refreshed: false
+      const saved = (await cloudBillingManager.saveAccount({
+        ...baseAcc,
+        name: 'Renamed Offline',
+        monthlyBudget: 80,
+        customApiSecret: undefined // omitted on edit -> preserved by merge
+      } as never)) as unknown as { account: { name: string }; summary: CloudBillingSummary | null; refreshed: boolean }
+      assert.equal(saved.refreshed, false)
+      assert.equal(saved.account.name, 'Renamed Offline')
+      assert.equal(saved.summary?.accountName, 'Renamed Offline')
+      assert.equal(saved.summary?.fetchedAt, fixedFetchedAt)
+      assert.equal(saved.summary?.budgetStatus?.level, 'over') // 90 / 80 > 100%
+
+      // 2. Changing secret, currency, or creditGrants with unreachable provider MUST still fetch and fail without saving
+      await assert.rejects(() =>
+        cloudBillingManager.saveAccount({
+          ...baseAcc,
+          name: 'Should Not Save',
+          customApiSecret: 'secret-2-changed'
+        } as never)
+      )
+      await assert.rejects(() =>
+        cloudBillingManager.saveAccount({
+          ...baseAcc,
+          name: 'Should Not Save Currency',
+          currency: 'EUR',
+          customApiSecret: undefined
+        } as never)
+      )
+      await assert.rejects(() =>
+        cloudBillingManager.saveAccount({
+          ...baseAcc,
+          name: 'Should Not Save Grant',
+          creditGrants: [{ id: 'g1', name: 'New Grant', totalAmount: 50 }],
+          customApiSecret: undefined
+        } as never)
+      )
+      assert.equal(store.getCloudBillingAccount(accId)?.name, 'Renamed Offline')
+      assert.equal(store.getCloudBillingAccount(accId)?.customApiSecret, 'secret-1')
+      assert.equal(store.getCloudBillingAccount(accId)?.currency, 'USD')
+      assert.equal(store.getCloudBillingAccount(accId)?.creditGrants.length, 0)
+
+      // 3. Startup check: fresh summary (< 12h) in current month => no fetch; initial timer delay is interval - age (~10h)
+      const nowMs = fixedFetchedAt + 2 * 3600_000
+      assert.equal(mod.shouldRefreshBillingOnInit(baseAcc, cachedSummary, nowMs), false)
+      const delay = mod.computeInitialRefreshDelayMs(baseAcc, cachedSummary, nowMs)
+      assert.equal(delay, 10 * 3600_000)
+
+      // Stale summary (>= 12h) => fetch on init
+      assert.equal(mod.shouldRefreshBillingOnInit(baseAcc, cachedSummary, fixedFetchedAt + 13 * 3600_000), true)
+
+      // Previous month summary => fetch on init even if < 12h old
+      assert.equal(
+        mod.shouldRefreshBillingOnInit(baseAcc, { ...cachedSummary, invoiceMonth: '202001' }, nowMs),
+        true
+      )
+
+      // Manual-only (autoRefreshMinutes: 0): fetch only if no summary exists
+      const manualAcc = { ...baseAcc, autoRefreshMinutes: 0 }
+      assert.equal(mod.shouldRefreshBillingOnInit(manualAcc, cachedSummary, fixedFetchedAt + 48 * 3600_000), false)
+      assert.equal(mod.shouldRefreshBillingOnInit(manualAcc, undefined, nowMs), true)
+      assert.equal(mod.computeInitialRefreshDelayMs(manualAcc, cachedSummary, nowMs), null)
+
+      // Calling init() with fresh summary triggers zero network calls (would reject if it tried)
+      let refreshCalled = false
+      const origRefresh = cloudBillingManager.refreshAccount.bind(cloudBillingManager)
+      ;(cloudBillingManager as unknown as { refreshAccount: (id: string) => Promise<unknown> }).refreshAccount = async (
+        id: string
+      ) => {
+        if (id === accId) refreshCalled = true
+        return origRefresh(id)
+      }
+      try {
+        cloudBillingManager.init()
+        assert.equal(refreshCalled, false)
+      } finally {
+        ;(cloudBillingManager as unknown as { refreshAccount: typeof origRefresh }).refreshAccount = origRefresh
+      }
+    } finally {
+      cloudBillingManager.deleteAccount(accId)
+    }
+  })
 })
 
 describe('vm and service alerts', () => {

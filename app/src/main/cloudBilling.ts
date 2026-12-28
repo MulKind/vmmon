@@ -38,6 +38,7 @@ import type {
   BudgetAlertItem,
   CloudBillingAccount,
   CloudBillingRefreshAllResult,
+  CloudBillingSaveResult,
   CloudBillingSummary,
   CloudProvider,
   CreditGrant,
@@ -1771,8 +1772,118 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
 
 // ---------- Unified Multi-Cloud Billing Manager ----------
 
+const NON_FETCH_ACCOUNT_FIELDS = new Set<string>([
+  'name',
+  'monthlyBudget',
+  'budgetAlertPct',
+  'creditLowThreshold',
+  'autoRefreshMinutes',
+  'customProviderColor',
+  'customConsoleUrl'
+])
+
+function hasBillingCredentials(acc: CloudBillingAccount): boolean {
+  if (acc.provider === 'gcp') return Boolean(acc.gcpServiceAccountJson)
+  if (acc.provider === 'aws') return Boolean(acc.awsAccessKeyId && acc.awsSecretAccessKey)
+  if (acc.provider === 'azure') {
+    return Boolean(acc.azureTenantId && acc.azureClientId && acc.azureClientSecret && acc.azureSubscriptionId)
+  }
+  if (acc.provider === 'aliyun') return Boolean(acc.aliyunAccessKeyId && acc.aliyunAccessKeySecret)
+  if (acc.provider === 'tencent') return Boolean(acc.tencentSecretId && acc.tencentSecretKey)
+  if (acc.provider === 'huawei') return Boolean(acc.huaweiAccessKey && acc.huaweiSecretKey)
+  if (acc.provider === 'custom') {
+    if (acc.customFetchMode !== 'api') return true
+    return Boolean(acc.customApiUrl && ((acc.customAuthType ?? 'none') === 'none' || acc.customApiSecret))
+  }
+  return false
+}
+
+function expectedBillingInvoiceMonth(provider: CloudProvider, nowMs: number): string {
+  const now = new Date(nowMs)
+  if (provider === 'gcp' || provider === 'aws' || provider === 'azure') {
+    return billingCalendar(now, UTC_BILLING).invoiceMonth
+  }
+  if (provider === 'aliyun' || provider === 'tencent' || provider === 'huawei') {
+    return billingCalendar(now, CHINA_BILLING).invoiceMonth
+  }
+  return currentYearMonth(now)
+}
+
+function canonicalizeValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonicalizeValue)
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+      const val = (v as Record<string, unknown>)[key]
+      if (val !== undefined) out[key] = canonicalizeValue(val)
+    }
+    return out
+  }
+  return v
+}
+
+function canonicalBillingFetchKey(acc: CloudBillingAccount): string {
+  let norm = acc
+  if (acc.provider === 'custom') {
+    try {
+      norm = normalizeCustomProvider(acc)
+    } catch {
+      norm = acc
+    }
+  }
+  const filtered: Record<string, unknown> = {}
+  for (const key of Object.keys(norm).sort()) {
+    if (NON_FETCH_ACCOUNT_FIELDS.has(key) || /^has[A-Z]/.test(key)) continue
+    const val = (norm as unknown as Record<string, unknown>)[key]
+    if (val !== undefined) filtered[key] = canonicalizeValue(val)
+  }
+  if (typeof filtered.currency === 'string') filtered.currency = filtered.currency.toUpperCase()
+  filtered.creditGrants = canonicalizeValue(Array.isArray(norm.creditGrants) ? norm.creditGrants : [])
+  return JSON.stringify(filtered)
+}
+
+export function shouldRefreshBillingOnInit(
+  acc: CloudBillingAccount,
+  summary?: CloudBillingSummary | null,
+  nowMs = Date.now()
+): boolean {
+  if (acc.mode !== 'api' || !hasBillingCredentials(acc)) return false
+  if (!summary) return true
+  const minMinutes = acc.provider === 'aws' ? 60 : 5
+  const intervalMin = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
+  if (intervalMin <= 0) return false
+  if (summary.invoiceMonth !== expectedBillingInvoiceMonth(acc.provider, nowMs)) return true
+  const fetchedAt = Number.isFinite(summary.fetchedAt) ? summary.fetchedAt : 0
+  const ageMs = Math.max(0, nowMs - fetchedAt)
+  return ageMs >= intervalMin * 60_000
+}
+
+export function computeInitialRefreshDelayMs(
+  acc: CloudBillingAccount,
+  summary?: CloudBillingSummary | null,
+  nowMs = Date.now()
+): number | null {
+  if (acc.mode !== 'api' || !hasBillingCredentials(acc)) return null
+  const minMinutes = acc.provider === 'aws' ? 60 : 5
+  const intervalMin = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
+  if (intervalMin <= 0) return null
+  const intervalMs = intervalMin * 60_000
+  if (summary && Number.isFinite(summary.fetchedAt) && summary.fetchedAt > 0) {
+    const ageMs = Math.max(0, nowMs - summary.fetchedAt)
+    if (ageMs < intervalMs) {
+      return Math.max(1000, intervalMs - ageMs)
+    }
+  }
+  return intervalMs
+}
+
+interface AccountTimerHandle {
+  timeout?: NodeJS.Timeout
+  interval?: NodeJS.Timeout
+}
+
 export class CloudBillingManager extends EventEmitter {
-  private timers = new Map<string, NodeJS.Timeout>()
+  private timers = new Map<string, AccountTimerHandle>()
   private inflight = new Map<string, Promise<CloudBillingSummary | null>>()
   /** M-01: Committed store config version (bumped only on persisted commit/delete/import/sync). */
   private commitVersions = new Map<string, number>()
@@ -1781,9 +1892,11 @@ export class CloudBillingManager extends EventEmitter {
   private alertsByAccount = new Map<string, BudgetAlertItem[]>()
 
   init(): void {
+    const nowMs = Date.now()
     for (const acc of store.cloudBillingAccounts) {
-      this.scheduleAccountTimer(acc)
       const cached = store.cloudBillingSummaries[acc.id]
+      const refreshNow = shouldRefreshBillingOnInit(acc, cached, nowMs)
+      this.scheduleAccountTimer(acc, refreshNow ? null : cached, nowMs)
       if (cached) {
         this.updateAccountAlerts(acc, cached, false)
       }
@@ -1791,7 +1904,7 @@ export class CloudBillingManager extends EventEmitter {
         const s = buildDemoCloudSummary(acc)
         store.setCloudBillingSummary(acc.id, s)
         this.updateAccountAlerts(acc, s, false)
-      } else if (acc.mode === 'api' && this.hasCredentials(acc)) {
+      } else if (refreshNow) {
         void this.refreshAccount(acc.id).catch((e) =>
           console.warn(`[cloud-billing:${acc.provider}:${acc.name}] background refresh failed:`, (e as Error).message)
         )
@@ -1806,38 +1919,47 @@ export class CloudBillingManager extends EventEmitter {
   }
 
   private hasCredentials(acc: CloudBillingAccount): boolean {
-    if (acc.provider === 'gcp') return Boolean(acc.gcpServiceAccountJson)
-    if (acc.provider === 'aws') return Boolean(acc.awsAccessKeyId && acc.awsSecretAccessKey)
-    if (acc.provider === 'azure') return Boolean(acc.azureTenantId && acc.azureClientId && acc.azureClientSecret && acc.azureSubscriptionId)
-    if (acc.provider === 'aliyun') return Boolean(acc.aliyunAccessKeyId && acc.aliyunAccessKeySecret)
-    if (acc.provider === 'tencent') return Boolean(acc.tencentSecretId && acc.tencentSecretKey)
-    if (acc.provider === 'huawei') return Boolean(acc.huaweiAccessKey && acc.huaweiSecretKey)
-    if (acc.provider === 'custom') {
-      if (acc.customFetchMode !== 'api') return true
-      return Boolean(acc.customApiUrl && ((acc.customAuthType ?? 'none') === 'none' || acc.customApiSecret))
-    }
-    return false
+    return hasBillingCredentials(acc)
   }
 
-  private scheduleAccountTimer(acc: CloudBillingAccount): void {
-    const old = this.timers.get(acc.id)
-    if (old) {
-      clearInterval(old)
-      this.timers.delete(acc.id)
+  private clearAccountTimer(id: string): void {
+    const old = this.timers.get(id)
+    if (!old) return
+    if (old.timeout) clearTimeout(old.timeout)
+    if (old.interval) clearInterval(old.interval)
+    this.timers.delete(id)
+  }
+
+  private scheduleAccountTimer(
+    acc: CloudBillingAccount,
+    summary: CloudBillingSummary | null | undefined = store.cloudBillingSummaries[acc.id],
+    nowMs = Date.now()
+  ): void {
+    this.clearAccountTimer(acc.id)
+    const firstDelayMs = computeInitialRefreshDelayMs(acc, summary, nowMs)
+    if (firstDelayMs === null) return
+    const minMinutes = acc.provider === 'aws' ? 60 : 5
+    // M-12: Clamp to [minMinutes, 10080] so 32-bit Node timer delay can never overflow
+    const clampedMinutes = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
+    if (clampedMinutes <= 0) return
+    const intervalMs = clampedMinutes * 60_000
+    const handle: AccountTimerHandle = {}
+    const triggerRefresh = (): void => {
+      void this.refreshAccount(acc.id).catch((e) =>
+        console.warn(`[cloud-billing:${acc.name}] auto refresh failed:`, (e as Error).message)
+      )
     }
-    if (acc.mode === 'api' && acc.autoRefreshMinutes > 0 && this.hasCredentials(acc)) {
-      const minMinutes = acc.provider === 'aws' ? 60 : 5
-      // M-12: Clamp to [minMinutes, 10080] so 32-bit Node setInterval delay can never overflow
-      const clampedMinutes = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
-      if (clampedMinutes <= 0) return
-      const ms = clampedMinutes * 60_000
-      const t = setInterval(() => {
-        void this.refreshAccount(acc.id).catch((e) =>
-          console.warn(`[cloud-billing:${acc.name}] auto refresh failed:`, (e as Error).message)
-        )
-      }, ms)
-      this.timers.set(acc.id, t)
+    if (firstDelayMs < intervalMs) {
+      handle.timeout = setTimeout(() => {
+        if (this.timers.get(acc.id) !== handle) return
+        handle.timeout = undefined
+        triggerRefresh()
+        handle.interval = setInterval(triggerRefresh, intervalMs)
+      }, firstDelayMs)
+    } else {
+      handle.interval = setInterval(triggerRefresh, intervalMs)
     }
+    this.timers.set(acc.id, handle)
   }
 
   private updateAccountAlerts(acc: CloudBillingAccount, summary: CloudBillingSummary, dispatchOsNotification: boolean): void {
@@ -1858,7 +1980,7 @@ export class CloudBillingManager extends EventEmitter {
     this.emit('alerts', this.getAlerts())
   }
 
-  async saveAccount(incoming: CloudBillingAccount): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> {
+  async saveAccount(incoming: CloudBillingAccount): Promise<CloudBillingSaveResult> {
     const id = incoming.id || randomUUID()
     const existing = store.getCloudBillingAccount(id)
     const merged = mergeCloudBillingSecrets({ ...incoming, id }, existing)
@@ -1914,7 +2036,32 @@ export class CloudBillingManager extends EventEmitter {
       this.alertsByAccount.delete(id)
       this.emit('alerts', this.getAlerts())
       this.emit('updated', id, null)
-      return { account: committed, summary: null }
+      return { account: committed, summary: null, refreshed: false }
+    }
+
+    // D5: If only non-fetch metadata/budget/timer fields changed and a summary already exists,
+    // save offline without making a network/paid API call.
+    const existingSummary = store.cloudBillingSummaries[id]
+    if (
+      existing &&
+      existingSummary &&
+      candidate.mode === existing.mode &&
+      canonicalBillingFetchKey(existing) === canonicalBillingFetchKey(candidate)
+    ) {
+      this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
+      this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)
+      this.inflight.delete(id)
+      const reusedSummary: CloudBillingSummary = {
+        ...existingSummary,
+        accountName: candidate.name,
+        budgetStatus: computeBudgetStatus(candidate, existingSummary.monthGrossCost)
+      }
+      const committed = store.commitCloudBillingAccount(candidate, reusedSummary)
+      this.scheduleAccountTimer(committed, reusedSummary)
+      notificationHub.clearCooldown(`billing:${id}:`)
+      this.updateAccountAlerts(committed, reusedSummary, true)
+      this.emit('updated', id, reusedSummary)
+      return { account: committed, summary: reusedSummary, refreshed: false }
     }
 
     // H-06 & M-01: Fetch summary with the in-memory candidate BEFORE persisting; track save sequence
@@ -1938,11 +2085,11 @@ export class CloudBillingManager extends EventEmitter {
     this.inflight.delete(id)
     // H-01 & M-02: Single atomic disk write for pre-merged account + new summary
     const committed = store.commitCloudBillingAccount(candidate, summary)
-    this.scheduleAccountTimer(committed)
+    this.scheduleAccountTimer(committed, summary)
     notificationHub.clearCooldown(`billing:${id}:`)
     this.updateAccountAlerts(committed, summary, true)
     this.emit('updated', id, summary)
-    return { account: committed, summary }
+    return { account: committed, summary, refreshed: true }
   }
 
   /**
@@ -1976,9 +2123,7 @@ export class CloudBillingManager extends EventEmitter {
   }
 
   deleteAccount(id: string): void {
-    const t = this.timers.get(id)
-    if (t) clearInterval(t)
-    this.timers.delete(id)
+    this.clearAccountTimer(id)
     this.inflight.delete(id)
     this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
     this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)
