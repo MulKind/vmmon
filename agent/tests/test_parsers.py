@@ -304,10 +304,14 @@ class TestHealthClassification(unittest.TestCase):
     def test_health_classification_rules(self) -> None:
         # stopped -> stopped
         self.assertEqual(vmmon_agent.classify_health("stopped"), "stopped")
-        # stopped with non-zero exit code -> down
-        self.assertEqual(
-            vmmon_agent.classify_health("stopped", exit_code=137), "down"
-        )
+        # stopped intentionally via SIGINT (130), SIGKILL (137), SIGTERM (143) without OOM -> stopped
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=130), "stopped")
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=137), "stopped")
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=143), "stopped")
+        # stopped with exit 137 + OOMKilled -> down
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=137, oom_killed=True), "down")
+        # stopped with crash exit code 1 -> down
+        self.assertEqual(vmmon_agent.classify_health("stopped", exit_code=1), "down")
         # failed -> down
         self.assertEqual(vmmon_agent.classify_health("failed"), "down")
         # restarting -> degraded
@@ -543,7 +547,8 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                             "source": "docker",
                             "status": "stopped",
                             "health": "down",
-                            "_exit_code": 137,
+                            "_exit_code": 1,
+                            "_oom_killed": False,
                             "ports": [],
                             "web": None,
                             "check": None,
@@ -563,6 +568,7 @@ class TestConfigAndHTTPServer(unittest.TestCase):
                     self.assertEqual(len(svcs), 1)
                     self.assertEqual(svcs[0]["health"], "down")
                     self.assertNotIn("_exit_code", svcs[0])
+                    self.assertNotIn("_oom_killed", svcs[0])
             finally:
                 server.shutdown()
                 server.server_close()
@@ -1086,6 +1092,336 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
         self.assertTrue(nps["matched"])
         self.assertEqual(nps["kind"], "nps")
         self.assertEqual(nps["web"]["port"], 8080)
+
+    def test_docker_intentional_stop_vs_oom_and_crash(self) -> None:
+        st = self._state()
+        containers = [
+            {"Id": "1" * 64, "Names": ["/stopped-sigterm"], "Image": "alpine:3", "State": "exited", "Status": "Exited (143)", "Ports": []},
+            {"Id": "2" * 64, "Names": ["/stopped-sigkill"], "Image": "alpine:3", "State": "exited", "Status": "Exited (137)", "Ports": []},
+            {"Id": "3" * 64, "Names": ["/oom-killed"], "Image": "alpine:3", "State": "exited", "Status": "Exited (137)", "Ports": []},
+            {"Id": "4" * 64, "Names": ["/crashed"], "Image": "alpine:3", "State": "exited", "Status": "Exited (1)", "Ports": []},
+        ]
+        inspects = {
+            "1" * 64: {"State": {"Status": "exited", "ExitCode": 143, "OOMKilled": False, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+            "2" * 64: {"State": {"Status": "exited", "ExitCode": 137, "OOMKilled": False, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+            "3" * 64: {"State": {"Status": "exited", "ExitCode": 137, "OOMKilled": True, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+            "4" * 64: {"State": {"Status": "exited", "ExitCode": 1, "OOMKilled": False, "Pid": 0}, "HostConfig": {"NetworkMode": "bridge"}},
+        }
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "list_containers", return_value=containers
+        ), mock.patch.object(st.docker, "inspect_container", side_effect=lambda cid: inspects[cid]), mock.patch.object(
+            st, "_scan_listening_sockets", return_value=[]
+        ), mock.patch("os.path.isdir", return_value=False):
+            svcs = {s["name"]: s["health"] for s in st.discover_services_once()}
+            self.assertEqual(svcs, {
+                "stopped-sigterm": "stopped",
+                "stopped-sigkill": "stopped",
+                "oom-killed": "down",
+                "crashed": "down",
+            })
+            # Re-verify across run_health_checks_once as well
+            st.run_health_checks_once()
+            after = {s["name"]: s["health"] for s in st.get_services()["services"]}
+            self.assertEqual(after, svcs)
+
+    def test_systemd_without_tcp_port_has_no_web_endpoint_and_is_not_down(self) -> None:
+        st = self._state()
+        list_res = mock.Mock(returncode=0, stdout="1panel-agent.service loaded active running 1Panel Agent\n", stderr="")
+        show_res = mock.Mock(
+            returncode=0,
+            stdout="Id=1panel-agent.service\nMainPID=0\nActiveState=active\nSubState=running\nActiveEnterTimestampMonotonic=0\n",
+            stderr="",
+        )
+        with mock.patch.object(st.docker, "is_available", return_value=False), mock.patch.object(
+            st, "_scan_listening_sockets", return_value=[]
+        ), mock.patch("os.path.isdir", return_value=True), mock.patch(
+            "subprocess.run", side_effect=[list_res, show_res]
+        ):
+            svcs = st.discover_services_once()
+            self.assertEqual(len(svcs), 1)
+            self.assertEqual(svcs[0]["id"], "systemd:1panel-agent")
+            self.assertIsNone(svcs[0]["web"])
+            st.run_health_checks_once()
+            after = st.get_services()["services"][0]
+            self.assertEqual(after["health"], "healthy")
+
+    def test_resolve_web_ignores_udp_and_defers_ambiguous_multi_port_to_probe(self) -> None:
+        # Only UDP ports -> None
+        fp_udp_only = vmmon_agent.match_fingerprint(
+            image="lscr.io/linuxserver/qbittorrent:latest",
+            ports=[{"port": 6881, "host_port": 6881, "proto": "udp", "bind": "0.0.0.0"}],
+        )
+        self.assertIsNone(fp_udp_only["web"])
+
+        # UDP peer port + single TCP web port -> uses the single TCP port
+        fp_udp_and_one_tcp = vmmon_agent.match_fingerprint(
+            image="lscr.io/linuxserver/qbittorrent:latest",
+            ports=[
+                {"port": 6881, "host_port": 6881, "proto": "udp", "bind": "0.0.0.0"},
+                {"port": 8090, "host_port": 8090, "proto": "tcp", "bind": "0.0.0.0"},
+            ],
+        )
+        self.assertEqual(fp_udp_and_one_tcp["web"]["port"], 8090)
+
+        # Multiple non-default TCP ports -> None so probe finds the real HTTP port (8090)
+        ports_multi = [
+            {"port": 6881, "host_port": 6881, "proto": "tcp", "bind": "0.0.0.0"},
+            {"port": 8090, "host_port": 8090, "proto": "tcp", "bind": "0.0.0.0"},
+        ]
+        fp_multi = vmmon_agent.match_fingerprint(
+            image="lscr.io/linuxserver/qbittorrent:latest",
+            ports=ports_multi,
+        )
+        self.assertIsNone(fp_multi["web"])
+
+        st = self._state()
+        svc = {
+            "id": "docker:qb",
+            "category": "app",
+            "source": "docker",
+            "web": None,
+            "ports": ports_multi,
+        }
+        def fake_http(scheme, port, path="/", host="127.0.0.1", timeout=3.0):
+            if scheme == "http" and port == 8090:
+                return {"ok": True, "code": 200, "latency_ms": 5.0}
+            return {"ok": False, "code": None, "latency_ms": 1.0}
+
+        with mock.patch.object(vmmon_agent, "probe_http_endpoint", side_effect=fake_http):
+            _, chk, probed = st._probe_single_service(svc)
+        self.assertTrue(chk["ok"])
+        self.assertEqual(probed[("docker:qb", 8090)][0]["port"], 8090)
+
+        # Database with multiple non-default TCP ports keeps first TCP port (probe skips database/cache)
+        fp_es = vmmon_agent.match_fingerprint(
+            image="elasticsearch:8",
+            ports=[
+                {"port": 19200, "host_port": 19200, "proto": "tcp", "bind": "127.0.0.1"},
+                {"port": 19300, "host_port": 19300, "proto": "tcp", "bind": "127.0.0.1"},
+            ],
+        )
+        self.assertEqual(fp_es["web"]["port"], 19200)
+
+    def test_d2_companion_tools_exporters_and_cmdline_url_stripping(self) -> None:
+        me = vmmon_agent.match_fingerprint(image="mongo-express:1.0", ports=[{"port": 8081, "host_port": 8081, "proto": "tcp"}])
+        self.assertEqual((me["matched"], me["kind"], me["category"], me["web"]["port"]), (True, "mongo-express", "app", 8081))
+
+        rc = vmmon_agent.match_fingerprint(image="rediscommander/redis-commander:latest", ports=[{"port": 8081, "host_port": 8081, "proto": "tcp"}])
+        self.assertEqual((rc["matched"], rc["kind"], rc["category"], rc["web"]["port"]), (True, "redis-commander", "app", 8081))
+
+        ri = vmmon_agent.match_fingerprint(image="redis/redisinsight:latest", ports=[{"port": 5540, "host_port": 5540, "proto": "tcp"}])
+        self.assertEqual((ri["matched"], ri["kind"], ri["category"], ri["web"]["port"]), (True, "redisinsight", "app", 5540))
+
+        lk = vmmon_agent.match_fingerprint(image="grafana/loki:3.0")
+        self.assertEqual((lk["matched"], lk["kind"], lk["category"], lk["web"]), (True, "loki", "monitoring", None))
+
+        pt = vmmon_agent.match_fingerprint(image="grafana/promtail:3.0")
+        self.assertEqual((pt["matched"], pt["kind"], pt["category"], pt["web"]), (True, "promtail", "monitoring", None))
+
+        gr = vmmon_agent.match_fingerprint(image="gitea/act_runner:latest")
+        self.assertEqual((gr["matched"], gr["kind"], gr["category"], gr["web"]), (True, "gitea-runner", "app", None))
+        gr2 = vmmon_agent.match_fingerprint(unit="gitea-runner.service")
+        self.assertEqual((gr2["matched"], gr2["kind"], gr2["category"], gr2["web"]), (True, "gitea-runner", "app", None))
+
+        # Exporters (other than node-exporter) are unmatched monitoring exporters with no web
+        re_exp = vmmon_agent.match_fingerprint(image="oliver006/redis_exporter:v1.58", process="redis_exporter")
+        self.assertEqual((re_exp["matched"], re_exp["kind"], re_exp["category"], re_exp["web"]), (False, "exporter", "monitoring", None))
+        pg_exp = vmmon_agent.match_fingerprint(unit="postgres-exporter.service")
+        self.assertEqual((pg_exp["matched"], pg_exp["kind"], pg_exp["category"], pg_exp["web"]), (False, "exporter", "monitoring", None))
+
+        # URLs in cmdline must not misidentify an app as redis/postgres/mysql
+        app_with_url = vmmon_agent.match_fingerprint(
+            process="myworker",
+            cmdline="myworker --broker redis://127.0.0.1:6379/0 --db postgres://u:p@db/app",
+            ports=[{"port": 8125, "host_port": 8125, "proto": "tcp"}],
+        )
+        self.assertFalse(app_with_url["matched"])
+        self.assertEqual(app_with_url["kind"], "unknown")
+
+        # Existing core fingerprints stay unchanged
+        self.assertEqual(vmmon_agent.match_fingerprint(image="redis:7")["kind"], "redis")
+        self.assertEqual(vmmon_agent.match_fingerprint(image="mongo:7")["kind"], "mongodb")
+        self.assertEqual(vmmon_agent.match_fingerprint(image="grafana/grafana:11")["kind"], "grafana")
+        self.assertEqual(vmmon_agent.match_fingerprint(image="gitea/gitea:1")["kind"], "gitea")
+        ne = vmmon_agent.match_fingerprint(image="prom/node-exporter:v1.8")
+        self.assertEqual((ne["matched"], ne["kind"], ne["category"]), (True, "node-exporter", "monitoring"))
+
+    def test_r10_manual_service_ids_unique_stable_and_validate_explicit_duplicates(self) -> None:
+        # 1. Single unique manual service keeps legacy ID 'manual:api'
+        st_single = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [{"name": "API", "port": 8080}],
+        })
+        svcs = st_single._discover_manual_services()
+        self.assertEqual([s["id"] for s in svcs], ["manual:api"])
+
+        # 2. Same name on different ports -> unique, order-independent IDs
+        st_ab = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "API", "port": 8080},
+                {"name": "API", "port": 8081},
+            ],
+        })
+        st_ba = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "API", "port": 8081},
+                {"name": "API", "port": 8080},
+            ],
+        })
+        by_port_ab = {s["ports"][0]["port"]: s["id"] for s in st_ab._discover_manual_services()}
+        by_port_ba = {s["ports"][0]["port"]: s["id"] for s in st_ba._discover_manual_services()}
+        self.assertEqual(len(set(by_port_ab.values())), 2)
+        self.assertEqual(by_port_ab, by_port_ba)
+
+        # 3. Normalized slug collisions ('My API' vs 'my-api') -> unique IDs
+        st_norm = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "My API", "port": 9001},
+                {"name": "my-api", "port": 9002},
+            ],
+        })
+        norm_ids = [s["id"] for s in st_norm._discover_manual_services()]
+        self.assertEqual(len(set(norm_ids)), 2)
+
+        # 4. Collision with already-discovered service ID
+        st_auto_col = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "api", "port": 8080},
+                {"id": "docker:nginx", "name": "Nginx Manual", "port": 8088},
+            ],
+        })
+        with self.assertLogs(vmmon_agent.logger, level="ERROR") as logs:
+            col_svcs = st_auto_col._discover_manual_services(existing_ids={"manual:api", "docker:nginx"})
+        self.assertEqual([s["id"] for s in col_svcs], ["manual:api-8080"])
+        self.assertTrue(any("docker:nginx" in m for m in logs.output))
+
+        # 5. Explicit duplicate manual IDs emit a clear configuration error and do not emit duplicates
+        st_dup = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"id": "manual:shared", "name": "One", "port": 8080},
+                {"id": "manual:shared", "name": "Two", "port": 8081},
+            ],
+        })
+        with self.assertLogs(vmmon_agent.logger, level="ERROR") as logs2:
+            dup_svcs = st_dup._discover_manual_services()
+        self.assertEqual([s["id"] for s in dup_svcs], ["manual:shared"])
+        self.assertTrue(any("manual:shared" in m for m in logs2.output))
+
+    def test_f5_manual_service_conflict_logged_once_across_cycles(self) -> None:
+        st_dup = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"id": "manual:shared", "name": "One", "port": 8080},
+                {"id": "manual:shared", "name": "Two", "port": 8081},
+            ],
+        })
+        with mock.patch.object(vmmon_agent.logger, "error") as mock_err:
+            st_dup._discover_manual_services()
+            st_dup._discover_manual_services()
+            st_dup._discover_manual_services()
+        self.assertEqual(mock_err.call_count, 1)
+
+    def test_d3_agent_action_timeout_is_50s_with_clear_timeout_message(self) -> None:
+        import socket as _sock
+        import subprocess as _sub
+
+        st = self._state()
+        # 1. Docker action uses 50s timeout and returns clear message on timeout
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "_request", return_value=(204, {}, b"")
+        ) as req_ok:
+            code, body = st.perform_service_action("docker:web", "restart")
+            self.assertEqual(code, 200)
+            self.assertTrue(body["ok"])
+            self.assertEqual(req_ok.call_args[1]["timeout"], 50.0)
+
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "_request", side_effect=_sock.timeout("timed out")
+        ):
+            code, body = st.perform_service_action("docker:web", "restart")
+            self.assertGreaterEqual(code, 500)
+            self.assertIn("仍在后台执行", body["error"])
+            self.assertIn("状态", body["error"])
+
+        # 2. systemd action uses 50s timeout and returns clear message on TimeoutExpired
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run_ok:
+            code, body = st.perform_service_action("systemd:nginx", "restart")
+            self.assertEqual(code, 200)
+            self.assertEqual(run_ok.call_args[1]["timeout"], 50.0)
+
+        with mock.patch(
+            "subprocess.run", side_effect=_sub.TimeoutExpired(cmd=["systemctl"], timeout=50.0)
+        ):
+            code, body = st.perform_service_action("systemd:nginx", "restart")
+            self.assertGreaterEqual(code, 500)
+            self.assertIn("仍在后台执行", body["error"])
+            self.assertIn("状态", body["error"])
+
+    def test_e7_process_ids_sorted_by_lowest_port_and_remembered(self) -> None:
+        st = self._state()
+        l_high = {
+            "port": 4101, "host_port": 4101, "proto": "tcp", "bind": "0.0.0.0",
+            "inode": 1, "pid": 101, "comm": "worker", "cmdline": "worker --port 4101",
+            "docker_id": None, "systemd_unit": None,
+        }
+        l_low = {
+            "port": 4100, "host_port": 4100, "proto": "tcp", "bind": "0.0.0.0",
+            "inode": 2, "pid": 102, "comm": "worker", "cmdline": "worker --port 4100",
+            "docker_id": None, "systemd_unit": None,
+        }
+        # Even when port 4101 appears first in scan order, lowest port (4100) gets 'worker' and 4101 gets 'worker-4101'
+        svcs1 = st._discover_process_services([l_high, l_low], set(), None, 100.0)
+        by_port1 = {s["ports"][0]["host_port"]: s["id"] for s in svcs1}
+        self.assertEqual(by_port1, {4100: "process:worker", 4101: "process:worker-4101"})
+
+        # When port 4100 stops, port 4101 keeps its remembered ID 'process:worker-4101'
+        svcs2 = st._discover_process_services([l_high], set(), None, 105.0)
+        self.assertEqual([s["id"] for s in svcs2], ["process:worker-4101"])
+
+    def test_e8_invalid_check_interval_falls_back_to_default(self) -> None:
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": "not-a-number"}), 10.0)
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": None}), 10.0)
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": -5}), 10.0)
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": "15"}), 15.0)
+
+        st = vmmon_agent.AgentState({"port": 9527, "check_interval": "bad-text"})
+        st.stop_event.set()
+        # Neither loop should raise ValueError when check_interval is non-numeric
+        st._discovery_loop()
+        st._health_check_loop()
+
+    def test_e9_parse_proc_mounts_skips_network_drives(self) -> None:
+        sample = "\n".join([
+            "/dev/sda1 / ext4 rw,relatime 0 0",
+            "//10.0.0.2/share /mnt/smb cifs rw 0 0",
+            "//10.0.0.2/share3 /mnt/smb3 smb3 rw 0 0",
+            "//10.0.0.2/old /mnt/smbfs smbfs rw 0 0",
+            "10.0.0.3:/export /mnt/nfs nfs4 rw 0 0",
+            "10.0.0.3:/export2 /mnt/nfs3 nfs rw 0 0",
+        ])
+        mounts = vmmon_agent.parse_proc_mounts(sample)
+        self.assertEqual([m["mount"] for m in mounts], ["/"])
+
+    def test_e10_escaped_systemd_unit_names_allowed_for_logs_and_actions(self) -> None:
+        st = self._state()
+        ok_proc = mock.Mock(returncode=0, stdout="line1\n", stderr="")
+        for unit in (r"a\x2db", "app:v1", r"foo\x2dbar@1:2"):
+            with mock.patch("subprocess.run", return_value=ok_proc):
+                code_l, body_l = st.get_service_logs("systemd:" + unit, lines=10)
+                self.assertEqual(code_l, 200, f"logs failed for {unit}: {body_l}")
+                code_a, body_a = st.perform_service_action("systemd:" + unit, "restart")
+                self.assertEqual(code_a, 200, f"action failed for {unit}: {body_a}")
+        # Leading '-' or shell metacharacters still rejected
+        for bad in ("-evil", r"\x2dlead", "foo;bar"):
+            code_l, _ = st.get_service_logs("systemd:" + bad, lines=10)
+            self.assertEqual(code_l, 400)
+            code_a, _ = st.perform_service_action("systemd:" + bad, "restart")
+            self.assertEqual(code_a, 400)
 
 
 if __name__ == "__main__":

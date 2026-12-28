@@ -19,7 +19,8 @@ import {
   scaleMoneyValue,
   summarizeCreditGrants,
   validateBqIdentifier,
-  validateBqProjectId
+  validateBqProjectId,
+  type PromoUsageSlice
 } from './coreLogic'
 import {
   billingCalendar,
@@ -29,13 +30,15 @@ import {
   signAliyunAcs3,
   signAwsV4,
   signHuaweiSdkHmac,
-  signTencentTc3
+  signTencentTc3,
+  type BillingCalendar
 } from './cloudSigners'
 import { notificationHub } from './notifier'
 import type {
   BudgetAlertItem,
   CloudBillingAccount,
   CloudBillingRefreshAllResult,
+  CloudBillingSaveResult,
   CloudBillingSummary,
   CloudProvider,
   CreditGrant,
@@ -87,16 +90,17 @@ function finalizeSummary(acc: CloudBillingAccount, base: Omit<CloudBillingSummar
   }
 }
 
-function computeManualGrants(acc: CloudBillingAccount, appliedTotal: number): {
+export function computeManualGrants(
+  acc: Pick<CloudBillingAccount, 'creditGrants'>,
+  slices: PromoUsageSlice[],
+  todayIso = isoDate(new Date())
+): {
   grantsBreakdown: CloudBillingSummary['grantsBreakdown']
   totalCreditGranted: number
   totalCreditUsed: number
   totalCreditRemaining: number
   earliestExpiry: string | null
 } {
-  const todayIso = isoDate(new Date())
-  const slices =
-    appliedTotal > 0 ? [{ creditName: 'Promo Credit', usageDate: todayIso, appliedAmount: appliedTotal }] : []
   const grantsBreakdown = allocateCreditsWaterfall(acc.creditGrants || [], slices, todayIso)
   const { totalCreditGranted, totalCreditUsed, totalCreditRemaining } = summarizeCreditGrants(grantsBreakdown, slices)
   return {
@@ -159,55 +163,125 @@ async function awsCeRequest(
   return json
 }
 
-async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
-  const cal = billingCalendar(new Date(), UTC_BILLING)
-  // ISO dates sort lexicographically
-  const queryStart = cal.thirtyDaysAgo < cal.prevMonthStart ? cal.thirtyDaysAgo : cal.prevMonthStart
+export interface AwsCeResultItem {
+  TimePeriod?: { Start?: string }
+  Total?: Record<string, { Amount?: string; Unit?: string }>
+  Groups?: { Keys?: string[]; Metrics?: Record<string, { Amount?: string; Unit?: string }> }[]
+}
 
-  // Minimize Cost Explorer API calls ($0.01/request): 2 calls total (daily trend + current-month service breakdown)
-  const [dailyRes, svcRes] = await Promise.all([
-    awsCeRequest(acc, 'GetCostAndUsage', {
-      TimePeriod: { Start: queryStart, End: cal.tomorrow },
-      Granularity: 'DAILY',
-      Metrics: ['UnblendedCost', 'NetUnblendedCost']
-    }),
-    awsCeRequest(acc, 'GetCostAndUsage', {
-      TimePeriod: { Start: cal.monthStart, End: cal.tomorrow },
-      Granularity: 'MONTHLY',
-      Metrics: ['UnblendedCost', 'NetUnblendedCost'],
-      GroupBy: [{ Type: 'DIMENSION', Key: 'SERVICE' }]
-    })
-  ])
+const AWS_CE_MAX_PAGES = 5
 
-  type CeResultItem = {
-    TimePeriod?: { Start?: string }
-    Total?: Record<string, { Amount?: string; Unit?: string }>
-    Groups?: { Keys?: string[]; Metrics?: Record<string, { Amount?: string; Unit?: string }> }[]
+function utcMonthsBeforeMonthStart(monthStartIso: string, monthsBack: number): string {
+  const [y, m] = monthStartIso.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1 - monthsBack, 1)).toISOString().slice(0, 10)
+}
+
+/**
+ * Determine the daily query start date for AWS Cost Explorer (14-month retention = current month + 13 prior months).
+ */
+export function computeAwsDailyQueryStart(
+  acc: Pick<CloudBillingAccount, 'creditGrants'>,
+  cal: BillingCalendar
+): string {
+  const baseStart = cal.thirtyDaysAgo < cal.prevMonthStart ? cal.thirtyDaysAgo : cal.prevMonthStart
+  const grants = acc.creditGrants || []
+  if (!grants.length) return baseStart
+
+  const thirteenMonthsAgo = utcMonthsBeforeMonthStart(cal.monthStart, 13)
+  let creditStart = baseStart
+  const hasUnanchored = grants.some((g) => !g.baselineDate?.trim())
+  if (hasUnanchored) {
+    creditStart = thirteenMonthsAgo
+  } else {
+    let earliest = ''
+    for (const g of grants) {
+      const b = (g.baselineDate || '').trim()
+      if (b && (!earliest || b < earliest)) earliest = b
+    }
+    if (earliest) {
+      creditStart = earliest < thirteenMonthsAgo ? thirteenMonthsAgo : earliest
+    }
   }
+  return creditStart < baseStart ? creditStart : baseStart
+}
 
-  const dailyList = (dailyRes.ResultsByTime as CeResultItem[]) || []
+/**
+ * Paginate AWS Cost Explorer `GetCostAndUsage` via `NextPageToken`, capped at 5 pages ($0.01/page).
+ * Throws if more pages remain after the cap rather than returning a partial total.
+ */
+export async function fetchAwsCeAllPages(
+  requestPage: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  payload: Record<string, unknown>,
+  maxPages = AWS_CE_MAX_PAGES
+): Promise<AwsCeResultItem[]> {
+  const results: AwsCeResultItem[] = []
+  let nextToken: string | undefined
+  for (let page = 1; page <= maxPages; page++) {
+    const reqPayload = nextToken ? { ...payload, NextPageToken: nextToken } : payload
+    const res = await requestPage(reqPayload)
+    const items = Array.isArray(res.ResultsByTime) ? (res.ResultsByTime as AwsCeResultItem[]) : []
+    results.push(...items)
+    nextToken = typeof res.NextPageToken === 'string' && res.NextPageToken ? res.NextPageToken : undefined
+    if (!nextToken) return results
+  }
+  throw new Error(`AWS Cost Explorer 分页超过 ${maxPages} 页上限（仍有 NextPageToken），已中止以避免显示不完整账单`)
+}
+
+export function buildAwsSummaryFromCeResponses(
+  acc: CloudBillingAccount,
+  cal: BillingCalendar,
+  dailyResults: AwsCeResultItem[],
+  svcResults: AwsCeResultItem[]
+): CloudBillingSummary {
   const curMonthPrefix = cal.month
   const prevMonthPrefix = cal.prevMonth
-
   let currency = (acc.currency || 'USD').toUpperCase()
+
+  const dayMap = new Map<string, { rawGross: number; rawCredit: number; rawRefund: number; rawNet: number }>()
+  for (const item of dailyResults) {
+    const dt = item.TimePeriod?.Start || ''
+    if (!dt) continue
+    const entry = dayMap.get(dt) || { rawGross: 0, rawCredit: 0, rawRefund: 0, rawNet: 0 }
+    for (const g of item.Groups || []) {
+      const recordType = g.Keys?.[0] || ''
+      const u = g.Metrics?.UnblendedCost
+      if (u?.Unit) currency = u.Unit.toUpperCase()
+      const amt = num(u?.Amount)
+      entry.rawNet += amt
+      if (recordType === 'Credit') entry.rawCredit += amt
+      else if (recordType === 'Refund') entry.rawRefund += amt
+      else entry.rawGross += amt
+    }
+    dayMap.set(dt, entry)
+  }
+
   let monthGross = 0
+  let monthPromo = 0
+  let monthRefund = 0
   let monthNet = 0
   let prevMonthGross = 0
   let prevMonthNet = 0
+  let allTimeCreditApplied = 0
+  const creditSlices: PromoUsageSlice[] = []
   const dailyTrend: CloudBillingSummary['dailyTrend'] = []
   const trendStartIso = cal.thirtyDaysAgo
 
-  for (const item of dailyList) {
-    const dt = item.TimePeriod?.Start || ''
-    const u = item.Total?.UnblendedCost
-    const n = item.Total?.NetUnblendedCost
-    if (u?.Unit) currency = u.Unit.toUpperCase()
-    const gross = Math.max(0, num(u?.Amount))
-    const net = num(n?.Amount ?? u?.Amount)
-    const promo = Math.max(0, gross - net)
+  for (const dt of [...dayMap.keys()].sort()) {
+    const d = dayMap.get(dt)!
+    // Clamp only daily sums so negative Savings Plans rows cancel positive usage rows first
+    const gross = Math.max(0, d.rawGross)
+    const credit = Math.max(0, -d.rawCredit)
+    const refund = Math.max(0, -d.rawRefund)
+    const net = d.rawNet
 
+    if (credit > 0) {
+      allTimeCreditApplied += credit
+      creditSlices.push({ creditName: 'AWS Credit', usageDate: dt, appliedAmount: credit })
+    }
     if (dt.startsWith(curMonthPrefix)) {
       monthGross += gross
+      monthPromo += credit
+      monthRefund += refund
       monthNet += net
     } else if (dt.startsWith(prevMonthPrefix)) {
       prevMonthGross += gross
@@ -217,31 +291,47 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
       dailyTrend.push({
         date: dt,
         gross: Number(gross.toFixed(4)),
-        promo: Number(promo.toFixed(4)),
+        promo: Number(credit.toFixed(4)),
         net: Number(net.toFixed(4))
       })
     }
   }
 
-  const svcGroups = ((svcRes.ResultsByTime as CeResultItem[]) || [])[0]?.Groups || []
-  const byService = svcGroups
-    .map((g) => {
-      const gross = Math.max(0, num(g.Metrics?.UnblendedCost?.Amount))
-      const net = num(g.Metrics?.NetUnblendedCost?.Amount ?? g.Metrics?.UnblendedCost?.Amount)
+  const svcMap = new Map<string, { rawGross: number; rawCredit: number; rawRefund: number; rawNet: number }>()
+  for (const item of svcResults) {
+    for (const g of item.Groups || []) {
+      const svcName = g.Keys?.[0] || 'Other'
+      const recordType = g.Keys?.[1] || ''
+      const u = g.Metrics?.UnblendedCost
+      if (u?.Unit) currency = u.Unit.toUpperCase()
+      const amt = num(u?.Amount)
+      const entry = svcMap.get(svcName) || { rawGross: 0, rawCredit: 0, rawRefund: 0, rawNet: 0 }
+      entry.rawNet += amt
+      if (recordType === 'Credit') entry.rawCredit += amt
+      else if (recordType === 'Refund') entry.rawRefund += amt
+      else entry.rawGross += amt
+      svcMap.set(svcName, entry)
+    }
+  }
+
+  const byService = [...svcMap.entries()]
+    .map(([service, s]) => {
+      const gross = Math.max(0, s.rawGross)
+      const credits = Math.max(0, -s.rawCredit) + Math.max(0, -s.rawRefund)
+      const net = s.rawNet
       return {
-        service: g.Keys?.[0] || 'Other',
+        service,
         gross: Number(gross.toFixed(4)),
-        credits: Number(Math.max(0, gross - net).toFixed(4)),
+        credits: Number(credits.toFixed(4)),
         net: Number(net.toFixed(4))
       }
     })
     .filter((s) => s.gross > 0 || Math.abs(s.net) > 0)
     .sort((a, b) => b.gross - a.gross)
 
-  const monthPromo = Math.max(0, monthGross - monthNet)
   const last7 = dailyTrend.slice(-7)
   const dailyBurnRate7d = last7.length > 0 ? last7.reduce((s, d) => s + d.gross, 0) / last7.length : 0
-  const cred = computeManualGrants(acc, monthPromo)
+  const cred = computeManualGrants(acc, creditSlices, cal.today)
   const estimatedRunwayDays =
     dailyBurnRate7d > 0.005 && cred.totalCreditRemaining > 0
       ? Math.floor(cred.totalCreditRemaining / dailyBurnRate7d)
@@ -262,20 +352,49 @@ async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBi
     cashBalance: null,
     monthGrossCost: Number(monthGross.toFixed(2)),
     monthPromoDeduction: Number(monthPromo.toFixed(2)),
-    monthOtherDiscounts: 0,
+    monthOtherDiscounts: Number(monthRefund.toFixed(2)),
     monthNetCost: Number(monthNet.toFixed(2)),
     prevMonthGrossCost: Number(prevMonthGross.toFixed(2)),
     prevMonthNetCost: Number(prevMonthNet.toFixed(2)),
     ...cred,
     dailyBurnRate7d,
     estimatedRunwayDays,
-    discoveredCredits: monthPromo > 0 ? [{ name: 'AWS Credits / Discounts', type: 'PROMOTION', allTimeApplied: monthPromo, monthApplied: monthPromo }] : [],
+    discoveredCredits:
+      allTimeCreditApplied > 0 || monthPromo > 0
+        ? [{ name: 'AWS Credits / Discounts', type: 'PROMOTION', allTimeApplied: allTimeCreditApplied, monthApplied: monthPromo }]
+        : [],
     dailyTrend,
     byService,
     byProject: [],
     topSkus: [],
     warnings: ['AWS Cost Explorer API 每次调用约收费 $0.01，建议将自动刷新间隔保持在 720 分钟（12 小时）以上或手动按需刷新。']
   })
+}
+
+async function fetchAwsAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const cal = billingCalendar(new Date(), UTC_BILLING)
+  const queryStart = computeAwsDailyQueryStart(acc, cal)
+
+  // Minimize Cost Explorer API calls ($0.01/request): 2 query types (daily by RECORD_TYPE + monthly by SERVICE & RECORD_TYPE)
+  const [dailyResults, svcResults] = await Promise.all([
+    fetchAwsCeAllPages((p) => awsCeRequest(acc, 'GetCostAndUsage', p), {
+      TimePeriod: { Start: queryStart, End: cal.tomorrow },
+      Granularity: 'DAILY',
+      Metrics: ['UnblendedCost'],
+      GroupBy: [{ Type: 'DIMENSION', Key: 'RECORD_TYPE' }]
+    }),
+    fetchAwsCeAllPages((p) => awsCeRequest(acc, 'GetCostAndUsage', p), {
+      TimePeriod: { Start: cal.monthStart, End: cal.tomorrow },
+      Granularity: 'MONTHLY',
+      Metrics: ['UnblendedCost'],
+      GroupBy: [
+        { Type: 'DIMENSION', Key: 'SERVICE' },
+        { Type: 'DIMENSION', Key: 'RECORD_TYPE' }
+      ]
+    })
+  ])
+
+  return buildAwsSummaryFromCeResponses(acc, cal, dailyResults, svcResults)
 }
 
 // ---------- 3. Azure Cost Management Provider (OAuth2 Client Credentials) ----------
@@ -321,72 +440,130 @@ async function getAzureAccessToken(acc: CloudBillingAccount): Promise<string> {
   return json.access_token
 }
 
-async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
-  const subId = (acc.azureSubscriptionId || '').trim()
-  if (!subId) throw new Error('请填写 Azure Subscription ID')
-  const token = await getAzureAccessToken(acc)
+function addUtcDaysIso(dateIso: string, days: number): string {
+  const [y, m, d] = dateIso.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10)
+}
 
-  const cal = billingCalendar(new Date(), UTC_BILLING)
-  const queryUrl = `https://management.azure.com/subscriptions/${encodeURIComponent(subId)}/providers/Microsoft.CostManagement/query?api-version=2023-11-01`
+function addUtcMonthsIso(dateIso: string, months: number): string {
+  const [y, m, d] = dateIso.split('-').map(Number)
+  const targetFirst = new Date(Date.UTC(y, m - 1 + months, 1))
+  const lastDayOfTargetMonth = new Date(Date.UTC(targetFirst.getUTCFullYear(), targetFirst.getUTCMonth() + 1, 0)).getUTCDate()
+  return new Date(Date.UTC(targetFirst.getUTCFullYear(), targetFirst.getUTCMonth(), Math.min(d, lastDayOfTargetMonth)))
+    .toISOString()
+    .slice(0, 10)
+}
 
-  const runQuery = async (payload: Record<string, unknown>): Promise<{ columns: { name: string }[]; rows: unknown[][] }> => {
-    const res = await httpsWithFallback(queryUrl, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      timeoutMs: 25000
-    })
-    const json = (res.json || {}) as { properties?: { columns?: { name: string }[]; rows?: unknown[][] }; error?: { message?: string } }
-    if (res.status >= 400 || !json.properties) {
-      throw new Error(`Azure Cost Management 查询失败 (${res.status}): ${json.error?.message || res.text.slice(0, 220)}`)
+/**
+ * Split `[startIso, endIso]` into contiguous inclusive windows of at most `maxMonths` months each.
+ */
+export function splitDateRangeMonths(startIso: string, endIso: string, maxMonths = 12): { from: string; to: string }[] {
+  if (startIso > endIso) return [{ from: endIso, to: endIso }]
+  const chunks: { from: string; to: string }[] = []
+  let cur = startIso
+  while (cur <= endIso) {
+    const nextStart = addUtcMonthsIso(cur, maxMonths)
+    const chunkEnd = addUtcDaysIso(nextStart, -1)
+    if (chunkEnd >= endIso) {
+      chunks.push({ from: cur, to: endIso })
+      break
     }
-    return { columns: json.properties.columns || [], rows: json.properties.rows || [] }
+    chunks.push({ from: cur, to: chunkEnd })
+    cur = nextStart
   }
+  return chunks
+}
 
-  const [dailyData, svcData] = await Promise.all([
-    runQuery({
-      type: 'ActualCost',
-      timeframe: 'Custom',
-      timePeriod: { from: `${cal.thirtyDaysAgo}T00:00:00Z`, to: `${cal.today}T23:59:59Z` },
-      dataset: {
-        granularity: 'Daily',
-        aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } }
-      }
-    }),
-    runQuery({
-      type: 'ActualCost',
-      timeframe: 'Custom',
-      timePeriod: { from: `${cal.monthStart}T00:00:00Z`, to: `${cal.today}T23:59:59Z` },
-      dataset: {
-        granularity: 'None',
-        aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
-        grouping: [{ type: 'Dimension', name: 'ServiceName' }]
-      }
-    })
-  ])
+const AZURE_MAX_PAGES = 20
 
+function assertAzureNextLink(rawUrl: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error('Azure Cost Management nextLink URL 格式无效，已拒绝继续请求')
+  }
+  if (parsed.origin !== 'https://management.azure.com' || parsed.username || parsed.password) {
+    throw new Error(`Azure Cost Management nextLink 指向非授权主机 (${parsed.origin})，已拒绝发送访问令牌`)
+  }
+  return rawUrl
+}
+
+/**
+ * Execute an Azure Cost Management query and follow `properties.nextLink` across all pages.
+ */
+export async function fetchAzurePagedQuery(
+  runPage: (url: string, payload: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  firstUrl: string,
+  payload: Record<string, unknown>,
+  maxPages = AZURE_MAX_PAGES
+): Promise<{ columns: { name: string }[]; rows: unknown[][] }> {
+  let columns: { name: string }[] = []
+  const rows: unknown[][] = []
+  let nextUrl: string | undefined = firstUrl
+
+  for (let page = 1; page <= maxPages && nextUrl; page++) {
+    const json = await runPage(nextUrl, payload)
+    const props = (json.properties || {}) as {
+      columns?: { name: string }[]
+      rows?: unknown[][]
+      nextLink?: string
+    }
+    if (columns.length === 0 && Array.isArray(props.columns)) columns = props.columns
+    if (Array.isArray(props.rows)) rows.push(...props.rows)
+    nextUrl = typeof props.nextLink === 'string' && props.nextLink ? assertAzureNextLink(props.nextLink) : undefined
+    if (!nextUrl) return { columns, rows }
+  }
+  throw new Error(`Azure Cost Management 分页超过 ${maxPages} 页上限（仍有 nextLink），已中止以避免显示不完整账单`)
+}
+
+export function buildAzureSummaryFromRows(
+  acc: CloudBillingAccount,
+  cal: BillingCalendar,
+  dailyColumns: { name: string }[],
+  dailyRows: unknown[][],
+  svcColumns: { name: string }[],
+  svcRows: unknown[][]
+): CloudBillingSummary {
+  const subId = (acc.azureSubscriptionId || '').trim()
   let currency = (acc.currency || 'USD').toUpperCase()
   const curMonthPrefix = cal.month
-  let monthGross = 0
-  const dailyTrend: CloudBillingSummary['dailyTrend'] = []
+  const prevMonthPrefix = cal.prevMonth
+  const warnings: string[] = []
 
-  const dCostIdx = dailyData.columns.findIndex((c) => /cost/i.test(c.name))
-  const dDateIdx = dailyData.columns.findIndex((c) => /date/i.test(c.name))
-  const dCurIdx = dailyData.columns.findIndex((c) => /currency/i.test(c.name))
+  const dCostIdx = dailyColumns.findIndex((c) => /cost/i.test(c.name))
+  const dDateIdx = dailyColumns.findIndex((c) => /date/i.test(c.name))
+  const dCurIdx = dailyColumns.findIndex((c) => /currency/i.test(c.name))
 
-  for (const row of dailyData.rows) {
+  const dayCostMap = new Map<string, number>()
+  for (const row of dailyRows) {
     const cost = Math.max(0, num(row[dCostIdx >= 0 ? dCostIdx : 0]))
     const rawDate = String(row[dDateIdx >= 0 ? dDateIdx : 1] || '')
     const date = /^\d{8}$/.test(rawDate) ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}` : rawDate.slice(0, 10)
     if (dCurIdx >= 0 && row[dCurIdx]) currency = String(row[dCurIdx]).toUpperCase()
-    if (date.startsWith(curMonthPrefix)) monthGross += cost
-    if (date) dailyTrend.push({ date, gross: Number(cost.toFixed(4)), promo: 0, net: Number(cost.toFixed(4)) })
+    if (date) dayCostMap.set(date, (dayCostMap.get(date) || 0) + cost)
   }
-  dailyTrend.sort((a, b) => a.date.localeCompare(b.date))
 
-  const sCostIdx = svcData.columns.findIndex((c) => /cost/i.test(c.name))
-  const sNameIdx = svcData.columns.findIndex((c) => /service/i.test(c.name))
-  const byService = svcData.rows
+  let monthGross = 0
+  let prevMonthGross = 0
+  const dailyTrend: CloudBillingSummary['dailyTrend'] = []
+  const dailyCostSlices: PromoUsageSlice[] = []
+
+  for (const date of [...dayCostMap.keys()].sort()) {
+    const cost = dayCostMap.get(date)!
+    if (date.startsWith(curMonthPrefix)) monthGross += cost
+    else if (date.startsWith(prevMonthPrefix)) prevMonthGross += cost
+    if (cost > 0) {
+      dailyCostSlices.push({ creditName: 'Azure Estimated Credit', usageDate: date, appliedAmount: cost })
+    }
+    if (date >= cal.thirtyDaysAgo) {
+      dailyTrend.push({ date, gross: Number(cost.toFixed(4)), promo: 0, net: Number(cost.toFixed(4)) })
+    }
+  }
+
+  const sCostIdx = svcColumns.findIndex((c) => /cost/i.test(c.name))
+  const sNameIdx = svcColumns.findIndex((c) => /service/i.test(c.name))
+  const byService = svcRows
     .map((r) => {
       const cost = Math.max(0, num(r[sCostIdx >= 0 ? sCostIdx : 0]))
       return {
@@ -399,12 +576,45 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
     .filter((s) => s.gross > 0)
     .sort((a, b) => b.gross - a.gross)
 
+  // Azure Cost Management does not expose credit deductions directly:
+  // estimate deductions from daily spend for grants with baselineDate; do not deduct grants without baselineDate.
+  const allGrants = acc.creditGrants || []
+  const withBaseline = allGrants.filter((g) => Boolean(g.baselineDate?.trim()))
+  const withoutBaseline = allGrants.filter((g) => !g.baselineDate?.trim())
+  if (withBaseline.length > 0) {
+    warnings.push('Azure 赠金剩余额为估算值：按校准起始日以来的每日实际消费估算抵扣。')
+  }
+  if (withoutBaseline.length > 0) {
+    warnings.push('Azure 账单接口不返回赠金抵扣明细：请为赠金设置「校准起始日」，未设置起始日的赠金暂不自动扣减。')
+  }
+
+  const allocatedAnchored = allocateCreditsWaterfall(withBaseline, dailyCostSlices, cal.today)
+  const anchoredById = new Map(allocatedAnchored.map((g) => [g.id, g]))
+  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = allGrants.map((g) => {
+    const anchored = anchoredById.get(g.id)
+    if (anchored) return anchored
+    const total = Math.max(0, Number(g.totalAmount) || 0)
+    const expired = Boolean(g.expiresAt && g.expiresAt < cal.today)
+    return {
+      id: g.id,
+      name: g.name || '赠金',
+      total,
+      used: 0,
+      remaining: expired ? 0 : total,
+      expiresAt: g.expiresAt || undefined,
+      expired
+    }
+  })
+  const totalCreditGranted = Number(grantsBreakdown.reduce((s, g) => s + g.total, 0).toFixed(2))
+  const totalCreditUsed = Number(grantsBreakdown.reduce((s, g) => s + g.used, 0).toFixed(2))
+  const totalCreditRemaining = Number(grantsBreakdown.reduce((s, g) => s + g.remaining, 0).toFixed(2))
+  const earliestExpiry = computeEarliestActiveExpiry(grantsBreakdown, cal.today)
+
   const last7 = dailyTrend.slice(-7)
   const dailyBurnRate7d = last7.length > 0 ? last7.reduce((s, d) => s + d.gross, 0) / last7.length : 0
-  const cred = computeManualGrants(acc, 0)
   const estimatedRunwayDays =
-    dailyBurnRate7d > 0.005 && cred.totalCreditRemaining > 0
-      ? Math.floor(cred.totalCreditRemaining / dailyBurnRate7d)
+    dailyBurnRate7d > 0.005 && totalCreditRemaining > 0
+      ? Math.floor(totalCreditRemaining / dailyBurnRate7d)
       : null
 
   return finalizeSummary(acc, {
@@ -424,9 +634,13 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
     monthPromoDeduction: 0,
     monthOtherDiscounts: 0,
     monthNetCost: Number(monthGross.toFixed(2)),
-    prevMonthGrossCost: 0,
-    prevMonthNetCost: 0,
-    ...cred,
+    prevMonthGrossCost: Number(prevMonthGross.toFixed(2)),
+    prevMonthNetCost: Number(prevMonthGross.toFixed(2)),
+    grantsBreakdown,
+    totalCreditGranted,
+    totalCreditUsed,
+    totalCreditRemaining,
+    earliestExpiry,
     dailyBurnRate7d,
     estimatedRunwayDays,
     discoveredCredits: [],
@@ -434,8 +648,74 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
     byService,
     byProject: [],
     topSkus: [],
-    warnings: []
+    warnings
   })
+}
+
+export function computeAzureDailyQueryStart(cal: BillingCalendar, grants: CreditGrant[] = []): string {
+  let dailyStart = cal.prevMonthStart < cal.thirtyDaysAgo ? cal.prevMonthStart : cal.thirtyDaysAgo
+  for (const g of grants) {
+    const b = (g.baselineDate || '').trim()
+    if (b && b <= cal.today && b < dailyStart) dailyStart = b
+  }
+  return dailyStart
+}
+
+async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
+  const subId = (acc.azureSubscriptionId || '').trim()
+  if (!subId) throw new Error('请填写 Azure Subscription ID')
+  const token = await getAzureAccessToken(acc)
+
+  const cal = billingCalendar(new Date(), UTC_BILLING)
+  const queryUrl = `https://management.azure.com/subscriptions/${encodeURIComponent(subId)}/providers/Microsoft.CostManagement/query?api-version=2023-11-01`
+
+  const runPage = async (url: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const res = await httpsWithFallback(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs: 25000
+    })
+    const json = (res.json || {}) as { properties?: unknown; error?: { message?: string } }
+    if (res.status >= 400 || !json.properties) {
+      throw new Error(`Azure Cost Management 查询失败 (${res.status}): ${json.error?.message || res.text.slice(0, 220)}`)
+    }
+    return json as Record<string, unknown>
+  }
+
+  const dailyStart = computeAzureDailyQueryStart(cal, acc.creditGrants || [])
+  const chunks = splitDateRangeMonths(dailyStart, cal.today, 12)
+
+  const [dailyChunks, svcData] = await Promise.all([
+    Promise.all(
+      chunks.map((c) =>
+        fetchAzurePagedQuery(runPage, queryUrl, {
+          type: 'ActualCost',
+          timeframe: 'Custom',
+          timePeriod: { from: `${c.from}T00:00:00Z`, to: `${c.to}T23:59:59Z` },
+          dataset: {
+            granularity: 'Daily',
+            aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } }
+          }
+        })
+      )
+    ),
+    fetchAzurePagedQuery(runPage, queryUrl, {
+      type: 'ActualCost',
+      timeframe: 'Custom',
+      timePeriod: { from: `${cal.monthStart}T00:00:00Z`, to: `${cal.today}T23:59:59Z` },
+      dataset: {
+        granularity: 'None',
+        aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
+        grouping: [{ type: 'Dimension', name: 'ServiceName' }]
+      }
+    })
+  ])
+
+  const dailyColumns = dailyChunks.find((c) => c.columns.length > 0)?.columns || []
+  const dailyRows = dailyChunks.flatMap((c) => c.rows)
+
+  return buildAzureSummaryFromRows(acc, cal, dailyColumns, dailyRows, svcData.columns, svcData.rows)
 }
 
 // ---------- 4. Aliyun BSSOpenApi Provider (ACS3-HMAC-SHA256) ----------
@@ -653,6 +933,91 @@ async function tencentBillingCall(
   return json.Response
 }
 
+const TENCENT_VOUCHER_UNIT = 100_000_000
+const TENCENT_VOUCHER_PAGE_LIMIT = 100
+const TENCENT_VOUCHER_MAX_PAGES = 10
+
+export interface TencentVoucherRow {
+  VoucherId?: string
+  PolicyRemark?: string
+  ApplicableProducts?: { GoodsName?: string } | null
+  NominalValue?: number
+  Balance?: number
+  EndTime?: string
+}
+
+/**
+ * Pure mapper for Tencent Billing `DescribeVoucherInfo` rows (`billing/v20180709`).
+ * `NominalValue` and `Balance` are in micro-units (10^-8 CNY or 10^-8 USD).
+ */
+export function mapTencentVouchers(
+  rawVouchers: TencentVoucherRow[],
+  todayIso: string
+): CloudBillingSummary['grantsBreakdown'] {
+  return rawVouchers.map((v, idx) => {
+    const total = Math.max(0, num(v.NominalValue) / TENCENT_VOUCHER_UNIT)
+    const remaining = Math.max(0, num(v.Balance) / TENCENT_VOUCHER_UNIT)
+    const expiresAt = v.EndTime ? v.EndTime.slice(0, 10) : undefined
+    const expired = Boolean(expiresAt && expiresAt < todayIso)
+    const name =
+      (v.PolicyRemark && v.PolicyRemark.trim()) ||
+      (v.ApplicableProducts?.GoodsName && v.ApplicableProducts.GoodsName.trim()) ||
+      `腾讯云代金券 #${idx + 1}`
+    return {
+      id: v.VoucherId || `tc-v-${idx}`,
+      name,
+      total,
+      used: Math.max(0, total - remaining),
+      remaining: expired ? 0 : remaining,
+      expiresAt,
+      expired
+    }
+  })
+}
+
+/**
+ * Fetch all pages of Tencent `DescribeVoucherInfo`.
+ * `Offset` is a 1-based page number. Stops after 10 pages with a warning; throws if any page fails
+ * so partial results are never treated as complete.
+ */
+export async function fetchAllTencentVouchers(
+  fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: TencentVoucherRow[] }>
+): Promise<{ vouchers: TencentVoucherRow[]; warnings: string[] }> {
+  const vouchers: TencentVoucherRow[] = []
+  const seenIds = new Set<string>()
+  const warnings: string[] = []
+  let totalCount = 0
+
+  for (let page = 1; page <= TENCENT_VOUCHER_MAX_PAGES; page++) {
+    const res = await fetchPage(page, TENCENT_VOUCHER_PAGE_LIMIT)
+    if (res.TotalCount != null) totalCount = Math.max(totalCount, Math.floor(num(res.TotalCount)))
+    const rows = Array.isArray(res.VoucherInfos) ? res.VoucherInfos : []
+    for (const row of rows) {
+      if (row.VoucherId) {
+        if (seenIds.has(row.VoucherId)) continue
+        seenIds.add(row.VoucherId)
+      }
+      vouchers.push(row)
+    }
+    if (rows.length === 0) {
+      if (totalCount > vouchers.length) {
+        warnings.push(
+          `腾讯云代金券分页提前返回空页（已拉取 ${vouchers.length}/${totalCount} 张），剩余代金券未计入。`
+        )
+      }
+      break
+    }
+    if (totalCount > 0 && vouchers.length >= totalCount) break
+    if (totalCount === 0 && rows.length < TENCENT_VOUCHER_PAGE_LIMIT) break
+    if (page === TENCENT_VOUCHER_MAX_PAGES && (totalCount > vouchers.length || rows.length >= TENCENT_VOUCHER_PAGE_LIMIT)) {
+      warnings.push(
+        `腾讯云代金券超过 ${TENCENT_VOUCHER_MAX_PAGES} 页（已拉取 ${vouchers.length}${totalCount > 0 ? `/${totalCount}` : ''} 张），剩余代金券未计入。`
+      )
+    }
+  }
+  return { vouchers, warnings }
+}
+
 async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
   const cal = billingCalendar(new Date(), CHINA_BILLING)
   const monthStart = `${cal.monthStart} 00:00:00`
@@ -661,12 +1026,17 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
   const prevEnd = `${cal.prevMonthEnd} 23:59:59`
   const warnings: string[] = []
 
-  const [balRes, curBillRes, prevBillRes, voucherRes] = await Promise.all([
+  const [balRes, curBillRes, prevBillRes, voucherPageRes] = await Promise.all([
     tencentBillingCall(acc, 'DescribeAccountBalance', {}),
     tencentBillingCall(acc, 'DescribeBillSummaryByProduct', { BeginTime: monthStart, EndTime: monthEnd }),
     tencentBillingCall(acc, 'DescribeBillSummaryByProduct', { BeginTime: prevStart, EndTime: prevEnd }).catch(() => null),
-    tencentBillingCall(acc, 'DescribeVoucherInfo', { Limit: 100, Offset: 0, Status: 'unUsed' }).catch((e) => {
-      warnings.push(`未能拉取代金券明细（${(e as Error).message}）。`)
+    fetchAllTencentVouchers((offset, limit) =>
+      tencentBillingCall(acc, 'DescribeVoucherInfo', { Limit: limit, Offset: offset, Status: 'unUsed' }) as Promise<{
+        TotalCount?: number
+        VoucherInfos?: TencentVoucherRow[]
+      }>
+    ).catch((e) => {
+      warnings.push(`未能完整拉取代金券明细（${(e as Error).message}），本次不计入部分代金券余额。`)
       return null
     })
   ])
@@ -709,30 +1079,10 @@ async function fetchTencentAccountSummary(acc: CloudBillingAccount): Promise<Clo
   }
   byService.sort((a, b) => b.gross - a.gross)
 
-  const rawVouchers = ((voucherRes?.VoucherInfos || []) as {
-    VoucherId?: string
-    VoucherName?: string
-    VoucherValue?: number
-    VoucherBalance?: number
-    EndTime?: string
-  }[])
-
+  if (voucherPageRes?.warnings.length) warnings.push(...voucherPageRes.warnings)
+  const rawVouchers = voucherPageRes?.vouchers || []
   const todayIso = cal.today
-  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawVouchers.map((v, idx) => {
-    const total = num(v.VoucherValue) / 100
-    const remaining = num(v.VoucherBalance) / 100
-    const expiresAt = v.EndTime ? v.EndTime.slice(0, 10) : undefined
-    const expired = Boolean(expiresAt && expiresAt < todayIso)
-    return {
-      id: v.VoucherId || `tc-v-${idx}`,
-      name: v.VoucherName || `腾讯云代金券 #${idx + 1}`,
-      total,
-      used: Math.max(0, total - remaining),
-      remaining: expired ? 0 : remaining,
-      expiresAt,
-      expired
-    }
-  })
+  const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = mapTencentVouchers(rawVouchers, todayIso)
   if (presentBalance > 0) {
     grantsBreakdown.unshift({
       id: 'tc-present',
@@ -832,27 +1182,202 @@ function huaweiMeasureScale(measureId: unknown): number {
   return Number(measureId) === 3 ? 0.01 : 1
 }
 
+export interface HuaweiBillItem {
+  cloud_service_type_name?: string
+  service_type_name?: string
+  cloud_service_type_code?: string
+  official_amount?: number
+  discount_amount?: number
+  coupon_amount?: number
+  flexipurchase_coupon_amount?: number
+  cash_amount?: number
+  credit_amount?: number
+  consume_amount?: number
+  measure_id?: number
+}
+
+/**
+ * Shared monthly bill aggregator for Huawei Cloud `/v2/bills/customer-bills/monthly-sum`.
+ * Explicitly distinguishes missing fields from numeric `0` so current and previous cycles
+ * produce identical results for identical inputs.
+ */
+export function summarizeHuaweiMonthlyBill(
+  billRes: Record<string, unknown> | null | undefined,
+  overrideItems?: HuaweiBillItem[]
+): {
+  gross: number
+  coupon: number
+  discount: number
+  net: number
+  byService: { service: string; gross: number; credits: number; net: number }[]
+} {
+  if (!billRes) return { gross: 0, coupon: 0, discount: 0, net: 0, byService: [] }
+  const rootScale = huaweiMeasureScale(billRes.measure_id)
+  const items = overrideItems ?? ((billRes.bill_sums as HuaweiBillItem[]) || [])
+
+  let gross = 0
+  let coupon = 0
+  let discount = 0
+  let net = 0
+  const svcMap = new Map<string, { gross: number; credits: number; net: number }>()
+
+  if (items.length > 0) {
+    for (const it of items) {
+      const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : rootScale
+      const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
+      const official = Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
+      const itemCoupon = Math.max(0, (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
+      const itemDiscount = Math.max(0, num(it.discount_amount) * scale)
+      const hasExplicitNet = it.cash_amount != null || it.credit_amount != null
+      const itemNet = hasExplicitNet
+        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
+        : Math.max(0, consume - itemCoupon)
+      gross += official
+      coupon += itemCoupon
+      discount += itemDiscount
+      net += itemNet
+      const name = it.cloud_service_type_name || it.service_type_name || it.cloud_service_type_code || '其他云服务'
+      const entry = svcMap.get(name) || { gross: 0, credits: 0, net: 0 }
+      entry.gross += official
+      entry.credits += itemCoupon + itemDiscount
+      entry.net += itemNet
+      svcMap.set(name, entry)
+    }
+  } else if (billRes.total_amount != null && num(billRes.total_amount) > 0) {
+    gross = Math.max(0, num(billRes.total_amount) * rootScale)
+    coupon = Math.max(0, (num(billRes.coupon_amount) + num(billRes.cashcoupon_amount)) * rootScale)
+    discount = Math.max(0, num(billRes.discount_amount) * rootScale)
+    const hasExplicitRootNet = billRes.debit_amount != null || billRes.credit_amount != null
+    net = hasExplicitRootNet
+      ? (num(billRes.debit_amount) + num(billRes.credit_amount)) * rootScale
+      : Math.max(0, gross - coupon)
+  }
+
+  const byService = [...svcMap.entries()]
+    .map(([service, v]) => ({
+      service,
+      gross: Number(v.gross.toFixed(2)),
+      credits: Number(v.credits.toFixed(2)),
+      net: Number(v.net.toFixed(2))
+    }))
+    .sort((a, b) => b.gross - a.gross)
+
+  return { gross, coupon, discount, net, byService }
+}
+
+export async function fetchHuaweiOffsetPages<T>(
+  fetchPage: (offset: number, limit: number) => Promise<Record<string, unknown>>,
+  extractRows: (res: Record<string, unknown>) => T[],
+  opts: {
+    limit?: number
+    maxPages?: number
+    getKey?: (row: T) => string | undefined
+    throwOnTruncated?: boolean
+    label?: string
+  } = {}
+): Promise<{ firstRes: Record<string, unknown>; items: T[]; warnings: string[] }> {
+  const limit = opts.limit ?? 100
+  const maxPages = opts.maxPages ?? 20
+  const label = opts.label || '华为云分页数据'
+  const items: T[] = []
+  const seenKeys = new Set<string>()
+  const warnings: string[] = []
+  let firstRes: Record<string, unknown> = {}
+  let offset = 0
+  let totalCount: number | null = null
+
+  for (let page = 0; page < maxPages; page++) {
+    const res = await fetchPage(offset, limit)
+    if (page === 0) firstRes = res
+    const rawTotal = res.total_count ?? res.count
+    if (rawTotal !== undefined && rawTotal !== null && Number.isFinite(Number(rawTotal))) {
+      totalCount = Math.max(totalCount ?? 0, Math.floor(Number(rawTotal)))
+    }
+    const rows = extractRows(res)
+    for (const row of rows) {
+      const k = opts.getKey?.(row)
+      if (k) {
+        if (seenKeys.has(k)) continue
+        seenKeys.add(k)
+      }
+      items.push(row)
+    }
+    offset += rows.length
+    if (rows.length === 0) {
+      if (totalCount !== null && offset < totalCount) {
+        const msg = `${label}分页提前返回空页（已拉取 ${offset}/${totalCount} 条），数据不完整。`
+        if (opts.throwOnTruncated) throw new Error(msg)
+        warnings.push(msg)
+      }
+      break
+    }
+    if (totalCount !== null && offset >= totalCount) break
+    if (totalCount === null && rows.length < limit) break
+
+    if (page === maxPages - 1) {
+      const hasMore = (totalCount !== null && offset < totalCount) || (totalCount === null && rows.length >= limit)
+      if (hasMore) {
+        const msg = `${label}超过 ${maxPages} 页上限（已拉取 ${offset}${totalCount !== null ? `/${totalCount}` : ''} 条），数据不完整。`
+        if (opts.throwOnTruncated) throw new Error(msg)
+        warnings.push(msg)
+      }
+    }
+  }
+  return { firstRes, items, warnings }
+}
+
 async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
   const cal = billingCalendar(new Date(), CHINA_BILLING)
   const curCycle = cal.month
   const prevCycle = cal.prevMonth
   const warnings: string[] = []
 
-  const [balRes, curBillRes, prevBillRes, couponRes] = await Promise.all([
+  type HwCoupon = {
+    coupon_id?: string
+    coupon_name?: string
+    face_value?: number
+    balance?: number
+    expire_time?: string
+    expired_time?: string
+    measure_id?: number
+  }
+
+  const [balRes, curBillPaged, prevBillPaged, couponPaged] = await Promise.all([
     huaweiBssCall(acc, 'GET', '/v2/accounts/customer-accounts/balances'),
-    huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
-      query: { bill_cycle: curCycle, offset: '0', limit: '100' }
+    fetchHuaweiOffsetPages<HuaweiBillItem>(
+      (offset, limit) =>
+        huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
+          query: { bill_cycle: curCycle, offset: String(offset), limit: String(limit) }
+        }),
+      (r) => (Array.isArray(r.bill_sums) ? (r.bill_sums as HuaweiBillItem[]) : []),
+      { limit: 100, maxPages: 20, throwOnTruncated: true, label: '华为云本月账单汇总' }
+    ),
+    fetchHuaweiOffsetPages<HuaweiBillItem>(
+      (offset, limit) =>
+        huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
+          query: { bill_cycle: prevCycle, offset: String(offset), limit: String(limit) }
+        }),
+      (r) => (Array.isArray(r.bill_sums) ? (r.bill_sums as HuaweiBillItem[]) : []),
+      { limit: 100, maxPages: 20, throwOnTruncated: true, label: '华为云上月账单汇总' }
+    ).catch((e) => {
+      warnings.push(`未能完整拉取上月华为云账单（${(e as Error).message}），上月消费暂不计入部分页数据。`)
+      return null
     }),
-    huaweiBssCall(acc, 'GET', '/v2/bills/customer-bills/monthly-sum', {
-      query: { bill_cycle: prevCycle, offset: '0', limit: '100' }
-    }).catch(() => null),
-    huaweiBssCall(acc, 'GET', '/v2/promotions/benefits/coupons', {
-      query: { status: '2', offset: '0', limit: '100' }
-    }).catch((e) => {
-      warnings.push(`未能拉取华为云优惠券明细（${(e as Error).message}），可检查 IAM 是否授予 BSS 只读权限。`)
+    fetchHuaweiOffsetPages<HwCoupon>(
+      (offset, limit) =>
+        huaweiBssCall(acc, 'GET', '/v2/promotions/benefits/coupons', {
+          query: { status: '2', offset: String(offset), limit: String(limit) }
+        }),
+      (r) => (Array.isArray(r.user_coupons) ? (r.user_coupons as HwCoupon[]) : []),
+      { limit: 100, maxPages: 10, getKey: (c) => c.coupon_id, label: '华为云优惠券' }
+    ).catch((e) => {
+      warnings.push(`未能完整拉取华为云优惠券明细（${(e as Error).message}），本次不计入部分优惠券余额。`)
       return null
     })
   ])
+  const curBillRes = curBillPaged.firstRes
+  const prevBillRes = prevBillPaged?.firstRes ?? null
+  if (couponPaged?.warnings.length) warnings.push(...couponPaged.warnings)
 
   type HwBalance = { account_type?: number; amount?: number; currency?: string; measure_id?: number }
   const balances = (balRes.account_balances as HwBalance[]) || []
@@ -870,85 +1395,17 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     else if (b.account_type === 5 || b.account_type === 3) bonusBalance += amt
   }
 
-  type HwBillItem = {
-    cloud_service_type_name?: string
-    service_type_name?: string
-    cloud_service_type_code?: string
-    official_amount?: number
-    discount_amount?: number
-    coupon_amount?: number
-    flexipurchase_coupon_amount?: number
-    cash_amount?: number
-    credit_amount?: number
-    consume_amount?: number
-    measure_id?: number
-  }
-  const curItems = (curBillRes.bill_sums as HwBillItem[]) || []
-  const prevItems = (prevBillRes?.bill_sums as HwBillItem[]) || []
-  const curRootScale = huaweiMeasureScale(curBillRes.measure_id)
-  const prevRootScale = huaweiMeasureScale(prevBillRes?.measure_id)
+  const curSum = summarizeHuaweiMonthlyBill(curBillRes, curBillPaged.items)
+  const prevSum = summarizeHuaweiMonthlyBill(prevBillRes, prevBillPaged?.items)
+  const monthGross = curSum.gross
+  const monthCoupon = curSum.coupon
+  const monthDiscount = curSum.discount
+  const monthNet = curSum.net
+  const prevMonthGross = prevSum.gross
+  const prevMonthNet = prevSum.net
+  const byService = curSum.byService
 
-  let monthGross = 0
-  let monthCoupon = 0
-  let monthDiscount = 0
-  let monthNet = 0
-  const svcMap = new Map<string, { gross: number; credits: number; net: number }>()
-
-  for (const it of curItems) {
-    const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : curRootScale
-    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
-    const official = Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
-    const coupon = Math.max(0, (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
-    const discount = Math.max(0, num(it.discount_amount) * scale)
-    const net =
-      it.cash_amount != null || it.credit_amount != null
-        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
-        : Math.max(0, consume - coupon)
-    monthGross += official
-    monthCoupon += coupon
-    monthDiscount += discount
-    monthNet += net
-    const name = it.cloud_service_type_name || it.service_type_name || it.cloud_service_type_code || '其他云服务'
-    const entry = svcMap.get(name) || { gross: 0, credits: 0, net: 0 }
-    entry.gross += official
-    entry.credits += coupon + discount
-    entry.net += net
-    svcMap.set(name, entry)
-  }
-
-  // Fallback to root summary fields if bill_sums is empty while root total_amount is present
-  if (curItems.length === 0 && num(curBillRes.total_amount) > 0) {
-    monthGross = num(curBillRes.total_amount) * curRootScale
-    monthCoupon = (num(curBillRes.coupon_amount) + num(curBillRes.cashcoupon_amount)) * curRootScale
-    monthNet = (num(curBillRes.debit_amount) + num(curBillRes.credit_amount)) * curRootScale || Math.max(0, monthGross - monthCoupon)
-  }
-
-  let prevMonthGross = 0
-  let prevMonthNet = 0
-  for (const it of prevItems) {
-    const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : prevRootScale
-    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
-    prevMonthGross += Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
-    prevMonthNet +=
-      it.cash_amount != null || it.credit_amount != null
-        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
-        : Math.max(0, consume - (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
-  }
-  if (prevItems.length === 0 && prevBillRes && num(prevBillRes.total_amount) > 0) {
-    prevMonthGross = num(prevBillRes.total_amount) * prevRootScale
-    prevMonthNet = (num(prevBillRes.debit_amount) + num(prevBillRes.credit_amount)) * prevRootScale || prevMonthGross
-  }
-
-  type HwCoupon = {
-    coupon_id?: string
-    coupon_name?: string
-    face_value?: number
-    balance?: number
-    expire_time?: string
-    expired_time?: string
-    measure_id?: number
-  }
-  const rawCoupons = (couponRes?.user_coupons as HwCoupon[]) || []
+  const rawCoupons = couponPaged?.items || []
   const todayIso = cal.today
   const grantsBreakdown: CloudBillingSummary['grantsBreakdown'] = rawCoupons.map((c, idx) => {
     const scale = huaweiMeasureScale(c.measure_id)
@@ -987,15 +1444,6 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
   const dailyBurnRate7d = monthGross / dayOfMonth
   const availablePool = totalCreditRemaining + cashBalance
   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
-
-  const byService = [...svcMap.entries()]
-    .map(([service, v]) => ({
-      service,
-      gross: Number(v.gross.toFixed(2)),
-      credits: Number(v.credits.toFixed(2)),
-      net: Number(v.net.toFixed(2))
-    }))
-    .sort((a, b) => b.gross - a.gross)
 
   return finalizeSummary(acc, {
     fetchedAt: Date.now(),
@@ -1156,8 +1604,9 @@ async function fetchCustomBilling(rawAcc: CloudBillingAccount): Promise<CloudBil
   const monthGross = Number(fig.gross.toFixed(2))
   const monthNet = Number(fig.net.toFixed(2))
   const monthPromo = Number(Math.max(0, monthGross - monthNet).toFixed(2))
-
-  let cred = computeManualGrants(acc, monthPromo)
+  const todayIso = isoDate(now)
+  const customSlices = monthPromo > 0 ? [{ creditName: 'Promo Credit', usageDate: todayIso, appliedAmount: monthPromo }] : []
+  let cred = computeManualGrants(acc, customSlices, todayIso)
   if (fig.creditRemaining !== null) {
     // The API balance is authoritative; adding manual grants on top would double count
     if (acc.creditGrants?.length) warnings.push('赠金余额以 API 返回值为准，手动配置的赠金未计入。')
@@ -1355,8 +1804,128 @@ export function buildDemoCloudSummary(acc: CloudBillingAccount): CloudBillingSum
 
 // ---------- Unified Multi-Cloud Billing Manager ----------
 
+const NON_FETCH_ACCOUNT_FIELDS = new Set<string>([
+  'name',
+  'monthlyBudget',
+  'budgetAlertPct',
+  'creditLowThreshold',
+  'autoRefreshMinutes',
+  'customProviderColor',
+  'customConsoleUrl'
+])
+
+function hasBillingCredentials(acc: CloudBillingAccount): boolean {
+  if (acc.provider === 'gcp') return Boolean(acc.gcpServiceAccountJson)
+  if (acc.provider === 'aws') return Boolean(acc.awsAccessKeyId && acc.awsSecretAccessKey)
+  if (acc.provider === 'azure') {
+    return Boolean(acc.azureTenantId && acc.azureClientId && acc.azureClientSecret && acc.azureSubscriptionId)
+  }
+  if (acc.provider === 'aliyun') return Boolean(acc.aliyunAccessKeyId && acc.aliyunAccessKeySecret)
+  if (acc.provider === 'tencent') return Boolean(acc.tencentSecretId && acc.tencentSecretKey)
+  if (acc.provider === 'huawei') return Boolean(acc.huaweiAccessKey && acc.huaweiSecretKey)
+  if (acc.provider === 'custom') {
+    if (acc.customFetchMode !== 'api') return true
+    return Boolean(acc.customApiUrl && ((acc.customAuthType ?? 'none') === 'none' || acc.customApiSecret))
+  }
+  return false
+}
+
+function expectedBillingInvoiceMonth(provider: CloudProvider, nowMs: number): string {
+  const now = new Date(nowMs)
+  if (provider === 'gcp' || provider === 'aws' || provider === 'azure') {
+    return billingCalendar(now, UTC_BILLING).invoiceMonth
+  }
+  if (provider === 'aliyun' || provider === 'tencent' || provider === 'huawei') {
+    return billingCalendar(now, CHINA_BILLING).invoiceMonth
+  }
+  return currentYearMonth(now)
+}
+
+function canonicalizeValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonicalizeValue)
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+      const val = (v as Record<string, unknown>)[key]
+      if (val !== undefined) out[key] = canonicalizeValue(val)
+    }
+    return out
+  }
+  return v
+}
+
+function canonicalBillingFetchKey(acc: CloudBillingAccount): string {
+  let norm = acc
+  if (acc.provider === 'custom') {
+    try {
+      norm = normalizeCustomProvider(acc)
+    } catch {
+      norm = acc
+    }
+  }
+  const filtered: Record<string, unknown> = {}
+  for (const key of Object.keys(norm).sort()) {
+    if (NON_FETCH_ACCOUNT_FIELDS.has(key) || /^has[A-Z]/.test(key)) continue
+    const val = (norm as unknown as Record<string, unknown>)[key]
+    if (val !== undefined) filtered[key] = canonicalizeValue(val)
+  }
+  if (typeof filtered.currency === 'string') filtered.currency = filtered.currency.toUpperCase()
+  filtered.creditGrants = canonicalizeValue(Array.isArray(norm.creditGrants) ? norm.creditGrants : [])
+  return JSON.stringify(filtered)
+}
+
+export function shouldRefreshBillingOnInit(
+  acc: CloudBillingAccount,
+  summary?: CloudBillingSummary | null,
+  nowMs = Date.now()
+): boolean {
+  if (acc.mode !== 'api' || !hasBillingCredentials(acc)) return false
+  if (!summary) return true
+  const minMinutes = acc.provider === 'aws' ? 60 : 5
+  const intervalMin = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
+  if (intervalMin <= 0) return false
+  if (summary.invoiceMonth !== expectedBillingInvoiceMonth(acc.provider, nowMs)) return true
+  const fetchedAt = Number.isFinite(summary.fetchedAt) ? summary.fetchedAt : 0
+  const ageMs = Math.max(0, nowMs - fetchedAt)
+  return ageMs >= intervalMin * 60_000
+}
+
+const STALE_OFFLINE_REFRESH_DELAY_MS = 60_000
+
+export function computeInitialRefreshDelayMs(
+  acc: CloudBillingAccount,
+  summary?: CloudBillingSummary | null,
+  nowMs = Date.now(),
+  staleDelayMs?: number
+): number | null {
+  if (acc.mode !== 'api' || !hasBillingCredentials(acc)) return null
+  const minMinutes = acc.provider === 'aws' ? 60 : 5
+  const intervalMin = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
+  if (intervalMin <= 0) return null
+  const intervalMs = intervalMin * 60_000
+  if (summary && Number.isFinite(summary.fetchedAt) && summary.fetchedAt > 0) {
+    const isPrevMonth = Boolean(
+      summary.invoiceMonth && summary.invoiceMonth !== expectedBillingInvoiceMonth(acc.provider, nowMs)
+    )
+    const ageMs = Math.max(0, nowMs - summary.fetchedAt)
+    if (isPrevMonth || ageMs >= intervalMs) {
+      if (staleDelayMs != null && staleDelayMs > 0) {
+        return Math.min(intervalMs, staleDelayMs)
+      }
+      return intervalMs
+    }
+    return Math.max(1000, intervalMs - ageMs)
+  }
+  return intervalMs
+}
+
+interface AccountTimerHandle {
+  timeout?: NodeJS.Timeout
+  interval?: NodeJS.Timeout
+}
+
 export class CloudBillingManager extends EventEmitter {
-  private timers = new Map<string, NodeJS.Timeout>()
+  private timers = new Map<string, AccountTimerHandle>()
   private inflight = new Map<string, Promise<CloudBillingSummary | null>>()
   /** M-01: Committed store config version (bumped only on persisted commit/delete/import/sync). */
   private commitVersions = new Map<string, number>()
@@ -1365,9 +1934,11 @@ export class CloudBillingManager extends EventEmitter {
   private alertsByAccount = new Map<string, BudgetAlertItem[]>()
 
   init(): void {
+    const nowMs = Date.now()
     for (const acc of store.cloudBillingAccounts) {
-      this.scheduleAccountTimer(acc)
       const cached = store.cloudBillingSummaries[acc.id]
+      const refreshNow = shouldRefreshBillingOnInit(acc, cached, nowMs)
+      this.scheduleAccountTimer(acc, refreshNow ? null : cached, nowMs)
       if (cached) {
         this.updateAccountAlerts(acc, cached, false)
       }
@@ -1375,7 +1946,7 @@ export class CloudBillingManager extends EventEmitter {
         const s = buildDemoCloudSummary(acc)
         store.setCloudBillingSummary(acc.id, s)
         this.updateAccountAlerts(acc, s, false)
-      } else if (acc.mode === 'api' && this.hasCredentials(acc)) {
+      } else if (refreshNow) {
         void this.refreshAccount(acc.id).catch((e) =>
           console.warn(`[cloud-billing:${acc.provider}:${acc.name}] background refresh failed:`, (e as Error).message)
         )
@@ -1390,38 +1961,48 @@ export class CloudBillingManager extends EventEmitter {
   }
 
   private hasCredentials(acc: CloudBillingAccount): boolean {
-    if (acc.provider === 'gcp') return Boolean(acc.gcpServiceAccountJson)
-    if (acc.provider === 'aws') return Boolean(acc.awsAccessKeyId && acc.awsSecretAccessKey)
-    if (acc.provider === 'azure') return Boolean(acc.azureTenantId && acc.azureClientId && acc.azureClientSecret && acc.azureSubscriptionId)
-    if (acc.provider === 'aliyun') return Boolean(acc.aliyunAccessKeyId && acc.aliyunAccessKeySecret)
-    if (acc.provider === 'tencent') return Boolean(acc.tencentSecretId && acc.tencentSecretKey)
-    if (acc.provider === 'huawei') return Boolean(acc.huaweiAccessKey && acc.huaweiSecretKey)
-    if (acc.provider === 'custom') {
-      if (acc.customFetchMode !== 'api') return true
-      return Boolean(acc.customApiUrl && ((acc.customAuthType ?? 'none') === 'none' || acc.customApiSecret))
-    }
-    return false
+    return hasBillingCredentials(acc)
   }
 
-  private scheduleAccountTimer(acc: CloudBillingAccount): void {
-    const old = this.timers.get(acc.id)
-    if (old) {
-      clearInterval(old)
-      this.timers.delete(acc.id)
+  private clearAccountTimer(id: string): void {
+    const old = this.timers.get(id)
+    if (!old) return
+    if (old.timeout) clearTimeout(old.timeout)
+    if (old.interval) clearInterval(old.interval)
+    this.timers.delete(id)
+  }
+
+  private scheduleAccountTimer(
+    acc: CloudBillingAccount,
+    summary: CloudBillingSummary | null | undefined = store.cloudBillingSummaries[acc.id],
+    nowMs = Date.now(),
+    staleDelayMs?: number
+  ): void {
+    this.clearAccountTimer(acc.id)
+    const firstDelayMs = computeInitialRefreshDelayMs(acc, summary, nowMs, staleDelayMs)
+    if (firstDelayMs === null) return
+    const minMinutes = acc.provider === 'aws' ? 60 : 5
+    // M-12: Clamp to [minMinutes, 10080] so 32-bit Node timer delay can never overflow
+    const clampedMinutes = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
+    if (clampedMinutes <= 0) return
+    const intervalMs = clampedMinutes * 60_000
+    const handle: AccountTimerHandle = {}
+    const triggerRefresh = (): void => {
+      void this.refreshAccount(acc.id).catch((e) =>
+        console.warn(`[cloud-billing:${acc.name}] auto refresh failed:`, (e as Error).message)
+      )
     }
-    if (acc.mode === 'api' && acc.autoRefreshMinutes > 0 && this.hasCredentials(acc)) {
-      const minMinutes = acc.provider === 'aws' ? 60 : 5
-      // M-12: Clamp to [minMinutes, 10080] so 32-bit Node setInterval delay can never overflow
-      const clampedMinutes = clampBillingRefreshMinutes(acc.autoRefreshMinutes, minMinutes)
-      if (clampedMinutes <= 0) return
-      const ms = clampedMinutes * 60_000
-      const t = setInterval(() => {
-        void this.refreshAccount(acc.id).catch((e) =>
-          console.warn(`[cloud-billing:${acc.name}] auto refresh failed:`, (e as Error).message)
-        )
-      }, ms)
-      this.timers.set(acc.id, t)
+    if (firstDelayMs < intervalMs) {
+      handle.timeout = setTimeout(() => {
+        if (this.timers.get(acc.id) !== handle) return
+        handle.timeout = undefined
+        triggerRefresh()
+        handle.interval = setInterval(triggerRefresh, intervalMs)
+      }, firstDelayMs)
+    } else {
+      handle.interval = setInterval(triggerRefresh, intervalMs)
     }
+    this.timers.set(acc.id, handle)
   }
 
   private updateAccountAlerts(acc: CloudBillingAccount, summary: CloudBillingSummary, dispatchOsNotification: boolean): void {
@@ -1442,7 +2023,7 @@ export class CloudBillingManager extends EventEmitter {
     this.emit('alerts', this.getAlerts())
   }
 
-  async saveAccount(incoming: CloudBillingAccount): Promise<{ account: CloudBillingAccount; summary: CloudBillingSummary | null }> {
+  async saveAccount(incoming: CloudBillingAccount): Promise<CloudBillingSaveResult> {
     const id = incoming.id || randomUUID()
     const existing = store.getCloudBillingAccount(id)
     const merged = mergeCloudBillingSecrets({ ...incoming, id }, existing)
@@ -1498,7 +2079,32 @@ export class CloudBillingManager extends EventEmitter {
       this.alertsByAccount.delete(id)
       this.emit('alerts', this.getAlerts())
       this.emit('updated', id, null)
-      return { account: committed, summary: null }
+      return { account: committed, summary: null, refreshed: false }
+    }
+
+    // D5: If only non-fetch metadata/budget/timer fields changed and a summary already exists,
+    // save offline without making a network/paid API call.
+    const existingSummary = store.cloudBillingSummaries[id]
+    if (
+      existing &&
+      existingSummary &&
+      candidate.mode === existing.mode &&
+      canonicalBillingFetchKey(existing) === canonicalBillingFetchKey(candidate)
+    ) {
+      this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
+      this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)
+      this.inflight.delete(id)
+      const reusedSummary: CloudBillingSummary = {
+        ...existingSummary,
+        accountName: candidate.name,
+        budgetStatus: computeBudgetStatus(candidate, existingSummary.monthGrossCost)
+      }
+      const committed = store.commitCloudBillingAccount(candidate, reusedSummary)
+      this.scheduleAccountTimer(committed, reusedSummary, Date.now(), STALE_OFFLINE_REFRESH_DELAY_MS)
+      notificationHub.clearCooldown(`billing:${id}:`)
+      this.updateAccountAlerts(committed, reusedSummary, true)
+      this.emit('updated', id, reusedSummary)
+      return { account: committed, summary: reusedSummary, refreshed: false }
     }
 
     // H-06 & M-01: Fetch summary with the in-memory candidate BEFORE persisting; track save sequence
@@ -1522,11 +2128,11 @@ export class CloudBillingManager extends EventEmitter {
     this.inflight.delete(id)
     // H-01 & M-02: Single atomic disk write for pre-merged account + new summary
     const committed = store.commitCloudBillingAccount(candidate, summary)
-    this.scheduleAccountTimer(committed)
+    this.scheduleAccountTimer(committed, summary)
     notificationHub.clearCooldown(`billing:${id}:`)
     this.updateAccountAlerts(committed, summary, true)
     this.emit('updated', id, summary)
-    return { account: committed, summary }
+    return { account: committed, summary, refreshed: true }
   }
 
   /**
@@ -1560,9 +2166,7 @@ export class CloudBillingManager extends EventEmitter {
   }
 
   deleteAccount(id: string): void {
-    const t = this.timers.get(id)
-    if (t) clearInterval(t)
-    this.timers.delete(id)
+    this.clearAccountTimer(id)
     this.inflight.delete(id)
     this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
     this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)

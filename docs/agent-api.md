@@ -77,7 +77,7 @@ Unknown listener with HTTP response → `kind: "unknown"`, `category: "app"`, we
 - If `web` known: request `scheme://127.0.0.1:port/path` (ignore TLS errors, timeout 3 s, don't follow redirects; any HTTP status < 500 counts as reachable).
 - If no fingerprint web info and service has TCP ports: probe each port once with HTTP then HTTPS (cache result); if it answers HTTP, set `web`.
 - Non-web services (db/cache): TCP connect check.
-- `health`: stopped → `stopped`; failed/exited non-zero/check failing → `down`; latency > 1500 ms or container health `unhealthy`/restarting → `degraded`; running + check ok → `healthy`; otherwise `unknown`.
+- `health`: stopped → `stopped` (including exit codes 130/137/143 when `OOMKilled` is false); failed/exited non-zero (other than intentional stop signals)/OOM-killed/check failing → `down`; latency > 1500 ms or container health `unhealthy`/restarting → `degraded`; running + check ok → `healthy`; otherwise `unknown`.
 
 ## GET /api/v1/services/{id}/logs?lines=200
 `{ "id": "...", "lines": ["..."] }` — docker: `/containers/{id}/logs?stdout=1&stderr=1&tail=N&timestamps=1` (demultiplex the 8-byte frame headers); systemd: `journalctl -u <unit> -n N --no-pager -o short-iso`; process/manual: `[]`.

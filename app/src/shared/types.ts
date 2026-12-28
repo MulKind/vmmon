@@ -514,6 +514,12 @@ export interface CloudBillingRefreshAllResult {
   failures: { accountId: string; accountName: string; message: string }[]
 }
 
+export interface CloudBillingSaveResult {
+  account: CloudBillingAccount
+  summary: CloudBillingSummary | null
+  refreshed: boolean
+}
+
 export interface BudgetAlertItem {
   id: string
   accountId: string

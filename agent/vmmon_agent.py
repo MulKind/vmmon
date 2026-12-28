@@ -7,6 +7,7 @@ Python 3.7+ standard library only. Linux target (importable on Windows for unit 
 
 import argparse
 import concurrent.futures
+import hashlib
 import hmac
 import http.client
 import ipaddress
@@ -49,6 +50,24 @@ DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
 DEFAULT_CHECK_INTERVAL = 10
+ACTION_TIMEOUT_SEC = 50.0
+ACTION_TIMEOUT_MSG = "操作等待超时（50s），任务可能仍在后台执行，服务状态将在稍后自动更新"
+SYSTEMD_UNIT_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@\\:-]*$")
+
+
+def parse_check_interval(
+    config: Optional[Dict[str, Any]],
+    default: float = float(DEFAULT_CHECK_INTERVAL),
+) -> float:
+    """Safely parse check_interval from config, falling back to default on non-numeric/invalid values."""
+    raw = config.get("check_interval", default) if isinstance(config, dict) else default
+    try:
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            return float(default)
+        return val
+    except (TypeError, ValueError):
+        return float(default)
 WEB_PROBE_NEG_TTL = 60.0
 DOCKER_SOCK_PATH = "/var/run/docker.sock"
 
@@ -105,6 +124,11 @@ IGNORED_FS_TYPES = {
     "udf",
     "selinuxfs",
     "systemd-1",
+    "cifs",
+    "smb3",
+    "smbfs",
+    "nfs",
+    "nfs4",
 }
 
 IGNORED_MOUNT_PREFIXES = (
@@ -761,7 +785,7 @@ def parse_proc_mounts(text: str) -> List[Dict[str, str]]:
         mount = mount_raw.replace("\\040", " ").replace("\\011", "\t")
         fs_lower = fstype.lower()
 
-        if fs_lower in IGNORED_FS_TYPES or fs_lower.startswith("fuse."):
+        if fs_lower in IGNORED_FS_TYPES or fs_lower.startswith("fuse.") or fs_lower.startswith("nfs"):
             continue
         if not device.startswith("/") and fs_lower not in ("zfs", "btrfs"):
             continue
@@ -1094,6 +1118,55 @@ def demux_docker_logs(data: bytes) -> List[str]:
 #   generic: bool (True for generic runtimes like nodejs/python/java matched only if no specific app matched)
 
 FINGERPRINTS: List[Dict[str, Any]] = [
+    # Companion UIs, log shippers & runners (must precede their base DB/monitoring/git tokens)
+    {
+        "kind": "mongo-express",
+        "display_name": "Mongo Express",
+        "category": "app",
+        "tokens": ("mongo-express",),
+        "ports": (8081,),
+        "web": {"port": 8081, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "redis-commander",
+        "display_name": "Redis Commander",
+        "category": "app",
+        "tokens": ("redis-commander",),
+        "ports": (8081,),
+        "web": {"port": 8081, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "redisinsight",
+        "display_name": "RedisInsight",
+        "category": "app",
+        "tokens": ("redisinsight",),
+        "ports": (5540,),
+        "web": {"port": 5540, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "loki",
+        "display_name": "Loki",
+        "category": "monitoring",
+        "tokens": ("loki",),
+        "ports": (),
+        "web": None,
+    },
+    {
+        "kind": "promtail",
+        "display_name": "Promtail",
+        "category": "monitoring",
+        "tokens": ("promtail",),
+        "ports": (),
+        "web": None,
+    },
+    {
+        "kind": "gitea-runner",
+        "display_name": "Gitea Runner",
+        "category": "app",
+        "tokens": ("act_runner", "act-runner", "gitea-runner"),
+        "ports": (),
+        "web": None,
+    },
     # Panels
     {
         "kind": "portainer",
@@ -1657,19 +1730,21 @@ def _resolve_web_for_fingerprint(
     if not ports:
         return {"port": default_port, "scheme": scheme, "path": path}
 
-    # Normalize port items into (container_port, host_port)
+    # Normalize TCP port items into (container_port, host_port), ignoring UDP listeners
     port_pairs: List[Tuple[int, int]] = []
     for p in ports:
         if isinstance(p, int):
             port_pairs.append((p, p))
         elif isinstance(p, dict):
+            if str(p.get("proto") or "tcp").lower() != "tcp":
+                continue
             c_port = int(p.get("port") or p.get("host_port") or 0)
             h_port = int(p.get("host_port") or p.get("port") or 0)
             if c_port > 0 and h_port > 0:
                 port_pairs.append((c_port, h_port))
 
     if not port_pairs:
-        return {"port": default_port, "scheme": scheme, "path": path}
+        return None
 
     # Special handling for portainer (9443 https vs 9000 http)
     if fp["kind"] == "portainer":
@@ -1688,12 +1763,20 @@ def _resolve_web_for_fingerprint(
         if h_port == default_port:
             return {"port": h_port, "scheme": scheme, "path": path}
 
-    # If 443 is exposed on a web server, or single port is exposed
+    # If 443 is exposed on a web server
     for c_port, h_port in port_pairs:
         if c_port == 443 and scheme == "http":
             return {"port": h_port, "scheme": "https", "path": path}
 
-    return {"port": port_pairs[0][1], "scheme": scheme, "path": path}
+    if len(port_pairs) == 1:
+        return {"port": port_pairs[0][1], "scheme": scheme, "path": path}
+
+    # Probe skips database/cache categories (e.g. Elasticsearch/ClickHouse/InfluxDB), so keep first TCP port there
+    if fp.get("category") in ("database", "cache"):
+        return {"port": port_pairs[0][1], "scheme": scheme, "path": path}
+
+    # Multiple non-default TCP ports: defer to the HTTP/HTTPS probe to identify the actual web port
+    return None
 
 
 def strip_image_tag(image: str) -> str:
@@ -1745,7 +1828,24 @@ def match_fingerprint(
             unit_clean = unit_clean[:-8]
 
     proc_clean = (process or "").strip().lower()
-    cmd_clean = (cmdline or "").strip().lower()
+    cmd_clean = re.sub(r"[a-z][a-z0-9+.-]*://\S+", " ", (cmdline or "").strip().lower())
+
+    # Treat *-exporter / *_exporter images, units and processes (except node-exporter) as monitoring exporters
+    img_base = img_clean.split("/")[-1] if img_clean else ""
+    for candidate in (img_base, unit_clean, proc_clean):
+        if not candidate:
+            continue
+        if candidate.endswith("-exporter") or candidate.endswith("_exporter"):
+            if candidate in ("node-exporter", "node_exporter", "prometheus-node-exporter"):
+                break
+            fallback_name = unit_clean or proc_clean or img_base or "Exporter"
+            return {
+                "matched": False,
+                "kind": "exporter",
+                "display_name": prettify_service_name(fallback_name),
+                "category": "monitoring",
+                "web": None,
+            }
 
     specific_fps = [fp for fp in FINGERPRINTS if not fp.get("generic")]
     generic_fps = [fp for fp in FINGERPRINTS if fp.get("generic")]
@@ -1811,11 +1911,12 @@ def classify_health(
     check: Optional[Dict[str, Any]] = None,
     container_health: Optional[str] = None,
     exit_code: Optional[int] = None,
+    oom_killed: bool = False,
 ) -> str:
     """
     Classify service health according to agent-api.md:
-      - stopped -> 'stopped' (unless exited non-zero -> 'down')
-      - failed / exited non-zero / check failing -> 'down'
+      - stopped -> 'stopped' (exit code 0, or 130/137/143 without OOMKilled; other non-zero -> 'down')
+      - failed / crashed / OOM-killed / check failing -> 'down'
       - latency > 1500 ms or container health 'unhealthy' / restarting -> 'degraded'
       - running + check ok -> 'healthy'
       - otherwise 'unknown'
@@ -1826,6 +1927,8 @@ def classify_health(
     if st == "failed":
         return "down"
     if exit_code is not None and exit_code != 0 and st != "running":
+        if st == "stopped" and exit_code in (130, 137, 143) and not oom_killed:
+            return "stopped"
         return "down"
     if st == "stopped":
         return "stopped"
@@ -2137,7 +2240,7 @@ class DockerClient:
             return (False, "Invalid action")
         safe_id = urllib.parse.quote(container_id, safe="")
         status, _, data = self._request(
-            "POST", "/containers/{}/{}".format(safe_id, action), timeout=25.0
+            "POST", "/containers/{}/{}".format(safe_id, action), timeout=ACTION_TIMEOUT_SEC
         )
         # 204 = success, 304 = already in desired state
         if status in (200, 204, 304):
@@ -2377,6 +2480,8 @@ class AgentState:
         self._docker_fail_streak: int = 0
         self._cached_tcp_listen_count: int = 0
         self._known_systemd_units: Optional[set] = None
+        self._process_name_map: Dict[Tuple[str, int], str] = {}
+        self._logged_manual_conflicts: set = set()
         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
         # B6 & B7: Cache of HTTP probe results with monotonic timestamp (for negative TTL) and service instance fingerprints
         self._probed_web_cache: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
@@ -2881,7 +2986,7 @@ class AgentState:
     # Service Discovery Loop
     # -----------------------------------------------------------------
     def _discovery_loop(self) -> None:
-        interval = max(3.0, min(5.0, float(self.config.get("check_interval", 10))))
+        interval = max(3.0, min(5.0, parse_check_interval(self.config)))
         while not self.stop_event.is_set():
             self.refresh_event.wait(interval)
             self.refresh_event.clear()
@@ -3203,7 +3308,7 @@ class AgentState:
             lookup[svc["id"]] = svc
 
         # 4. Manual services from config
-        for svc in self._discover_manual_services():
+        for svc in self._discover_manual_services(existing_ids=set(lookup.keys())):
             if svc["id"] in hidden_set or svc["name"] in hidden_set:
                 continue
             services.append(svc)
@@ -3254,6 +3359,7 @@ class AgentState:
                     check=chk,
                     container_health=c_health,
                     exit_code=exit_code,
+                    oom_killed=bool(svc.get("_oom_killed")),
                 )
 
             self._services_cache = {"ts": now_ts, "services": services}
@@ -3314,6 +3420,7 @@ class AgentState:
                 state_obj = inspect_data.get("State") or {}
                 raw_state = (state_obj.get("Status") or list_state or "unknown").lower()
                 exit_code = state_obj.get("ExitCode")
+                oom_killed = bool(state_obj.get("OOMKilled"))
                 restarts = int(inspect_data.get("RestartCount") or 0)
                 health_obj = state_obj.get("Health") or {}
                 container_health = health_obj.get("Status")
@@ -3420,6 +3527,7 @@ class AgentState:
                         "systemd": None,
                         "process": proc_info,
                         "_exit_code": exit_code,
+                        "_oom_killed": oom_killed,
                         "_container_id": full_id or short_id,
                     }
                 )
@@ -3539,6 +3647,10 @@ class AgentState:
                 if is_system_systemd_unit(unit_name) and is_failed:
                     category = "system"
 
+                # Do not probe a fingerprint's default port when the systemd unit owns no TCP listener
+                has_tcp_port = any(str(p.get("proto") or "tcp").lower() == "tcp" for p in unit_ports)
+                web = fp["web"] if has_tcp_port else None
+
                 results.append(
                     {
                         "id": "systemd:{}".format(unit_name),
@@ -3550,7 +3662,7 @@ class AgentState:
                         "status": status,
                         "health": "unknown",
                         "ports": unit_ports,
-                        "web": fp["web"],
+                        "web": web,
                         "check": None,
                         "uptime": uptime,
                         "container": None,
@@ -3636,30 +3748,71 @@ class AgentState:
                 }
             )
 
-        results: List[Dict[str, Any]] = []
-        used_names: set = set()
-
+        candidates: List[Dict[str, Any]] = []
         for item in grouped.values():
             try:
-                pid = item["pid"]
-                comm = item["comm"]
-                cmdline = item["cmdline"]
                 ports = self._dedup_ports(item["ports"])
                 if not ports:
                     continue
-
+                lowest_port = min(int(p["host_port"]) for p in ports)
                 fp = match_fingerprint(
-                    process=comm,
-                    cmdline=cmdline,
+                    process=item["comm"],
+                    cmdline=item["cmdline"],
                     ports=ports,
                     bt_admin_path=bt_admin_path,
                 )
+                base_name = (
+                    fp["kind"]
+                    if (fp["matched"] and not FINGERPRINT_BY_KIND.get(fp["kind"], {}).get("generic"))
+                    else item["comm"]
+                )
+                candidates.append(
+                    {
+                        "pid": item["pid"],
+                        "comm": item["comm"],
+                        "cmdline": item["cmdline"],
+                        "ports": ports,
+                        "lowest_port": lowest_port,
+                        "fp": fp,
+                        "base_name": base_name,
+                    }
+                )
+            except Exception as exc:
+                logger.debug("Error preparing process service: %s", exc)
+                continue
 
-                base_name = fp["kind"] if (fp["matched"] and not FINGERPRINT_BY_KIND.get(fp["kind"], {}).get("generic")) else comm
-                name = base_name
-                if name in used_names:
-                    name = "{}-{}".format(base_name, ports[0]["host_port"])
-                used_names.add(name)
+        # Sort deterministically by lowest port so process IDs do not depend on /proc scan order
+        candidates.sort(key=lambda c: (c["lowest_port"], c["base_name"], c["pid"] or 0))
+
+        # Preserve previously assigned names for active (base_name, lowest_port) pairs while the agent runs
+        used_names: set = set()
+        for c in candidates:
+            remembered = self._process_name_map.get((c["base_name"], c["lowest_port"]))
+            if remembered and remembered not in used_names:
+                c["assigned_name"] = remembered
+                used_names.add(remembered)
+
+        results: List[Dict[str, Any]] = []
+        for c in candidates:
+            try:
+                pid = c["pid"]
+                comm = c["comm"]
+                ports = c["ports"]
+                lowest_port = c["lowest_port"]
+                fp = c["fp"]
+                base_name = c["base_name"]
+
+                name = c.get("assigned_name")
+                if not name:
+                    name = base_name
+                    if name in used_names:
+                        name = "{}-{}".format(base_name, lowest_port)
+                    n = 2
+                    while name in used_names:
+                        name = "{}-{}-{}".format(base_name, lowest_port, n)
+                        n += 1
+                    used_names.add(name)
+                    self._process_name_map[(base_name, lowest_port)] = name
 
                 uptime: Optional[float] = None
                 proc_info = self._get_proc_info_for_pid(pid, fallback_name=comm)
@@ -3695,11 +3848,16 @@ class AgentState:
 
         return results
 
-    def _discover_manual_services(self) -> List[Dict[str, Any]]:
+    def _discover_manual_services(self, existing_ids: Optional[set] = None) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         manual_list = self.config.get("manual_services") or []
         if not isinstance(manual_list, list):
             return results
+
+        parsed_entries: List[Dict[str, Any]] = []
+        auto_base_counts: Dict[str, int] = {}
+        auto_port_counts: Dict[str, int] = {}
+        reserved_for_auto: set = set(existing_ids or ())
 
         for item in manual_list:
             if not isinstance(item, dict):
@@ -3710,12 +3868,86 @@ class AgentState:
                 if port <= 0:
                     continue
                 slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", raw_name.lower()).strip("-") or str(port)
-                service_id = str(item.get("id") or "manual:{}".format(slug))
+                explicit_id = str(item.get("id") or "").strip()
+                base_id = "manual:{}".format(slug)
+                port_id = "{}-{}".format(base_id, port)
                 scheme = str(item.get("scheme") or "http").lower()
                 path = str(item.get("path") or "/")
                 kind = str(item.get("kind") or "custom")
                 category = str(item.get("category") or "app")
+                if explicit_id:
+                    reserved_for_auto.add(explicit_id)
+                else:
+                    auto_base_counts[base_id] = auto_base_counts.get(base_id, 0) + 1
+                    auto_port_counts[port_id] = auto_port_counts.get(port_id, 0) + 1
+                parsed_entries.append(
+                    {
+                        "raw_name": raw_name,
+                        "port": port,
+                        "slug": slug,
+                        "explicit_id": explicit_id,
+                        "base_id": base_id,
+                        "port_id": port_id,
+                        "scheme": scheme,
+                        "path": path,
+                        "kind": kind,
+                        "category": category,
+                    }
+                )
+            except Exception as exc:
+                logger.debug("Error parsing manual service: %s", exc)
+                continue
 
+        used_ids: set = set(existing_ids or ())
+        current_conflicts: set = set()
+        for entry in parsed_entries:
+            try:
+                raw_name = entry["raw_name"]
+                port = entry["port"]
+                slug = entry["slug"]
+                explicit_id = entry["explicit_id"]
+                base_id = entry["base_id"]
+                port_id = entry["port_id"]
+                scheme = entry["scheme"]
+                path = entry["path"]
+                kind = entry["kind"]
+                category = entry["category"]
+
+                if explicit_id:
+                    if explicit_id in used_ids:
+                        conflict_key = (explicit_id, raw_name, port)
+                        current_conflicts.add(conflict_key)
+                        if conflict_key not in self._logged_manual_conflicts:
+                            self._logged_manual_conflicts.add(conflict_key)
+                            logger.error(
+                                "Duplicate or conflicting explicit manual_services id %r (name=%r, port=%d); skipping",
+                                explicit_id,
+                                raw_name,
+                                port,
+                            )
+                        continue
+                    service_id = explicit_id
+                else:
+                    if auto_base_counts.get(base_id, 0) == 1 and base_id not in reserved_for_auto:
+                        service_id = base_id
+                    elif (
+                        auto_port_counts.get(port_id, 0) == 1
+                        and port_id not in reserved_for_auto
+                        and port_id not in used_ids
+                    ):
+                        service_id = port_id
+                    else:
+                        sig = hashlib.sha256(
+                            "{}|{}|{}|{}".format(raw_name, port, scheme, path).encode("utf-8")
+                        ).hexdigest()[:6]
+                        cand = "{}-{}".format(port_id, sig)
+                        n = 2
+                        while cand in used_ids or cand in reserved_for_auto:
+                            cand = "{}-{}-{}".format(port_id, sig, n)
+                            n += 1
+                        service_id = cand
+
+                used_ids.add(service_id)
                 ports = [
                     {
                         "port": port,
@@ -3751,13 +3983,14 @@ class AgentState:
                 logger.debug("Error building manual service: %s", exc)
                 continue
 
+        self._logged_manual_conflicts.intersection_update(current_conflicts)
         return results
 
     # -----------------------------------------------------------------
     # Health Check & Web Detection Background Worker
     # -----------------------------------------------------------------
     def _health_check_loop(self) -> None:
-        interval = max(2.0, float(self.config.get("check_interval", DEFAULT_CHECK_INTERVAL)))
+        interval = max(2.0, parse_check_interval(self.config))
         while not self.stop_event.is_set():
             try:
                 self.run_health_checks_once()
@@ -3940,6 +4173,7 @@ class AgentState:
                     check=chk,
                     container_health=c_health,
                     exit_code=svc.get("_exit_code"),
+                    oom_killed=bool(svc.get("_oom_killed")),
                 )
                 updated_services.append(svc)
                 updated_lookup[sid] = svc
@@ -4004,8 +4238,8 @@ class AgentState:
                 return (500, {"error": str(exc)})
 
         elif source == "systemd":
-            # #3: Reject leading '-' so unit names can never be parsed as CLI flags
-            if not re.match(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$", name):
+            # #3 & E10: Reject leading '-' so unit names can never be parsed as CLI flags; allow escaped '\' and ':'
+            if not SYSTEMD_UNIT_RE.match(name):
                 return (400, {"error": "invalid systemd unit name"})
             unit = name if name.endswith(".service") else name + ".service"
             try:
@@ -4065,12 +4299,15 @@ class AgentState:
                 if ok:
                     return (200, {"ok": True, "output": output})
                 return (500, {"error": output or "docker action failed"})
+            except (socket.timeout, TimeoutError):
+                self.refresh_event.set()
+                return (504, {"error": ACTION_TIMEOUT_MSG})
             except Exception as exc:
                 return (500, {"error": str(exc)})
 
         elif source == "systemd":
-            # #3: Reject leading '-', separate options with '--', and refuse to stop vmmon-agent itself
-            if not re.match(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$", name):
+            # #3 & E10: Reject leading '-', allow escaped '\' and ':', separate options with '--', refuse to stop vmmon-agent
+            if not SYSTEMD_UNIT_RE.match(name):
                 return (400, {"error": "invalid systemd unit name"})
             unit = name if name.endswith(".service") else name + ".service"
             if unit.lower() == "vmmon-agent.service" and action == "stop":
@@ -4081,7 +4318,7 @@ class AgentState:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     universal_newlines=True,
-                    timeout=25.0,
+                    timeout=ACTION_TIMEOUT_SEC,
                 )
                 self.refresh_event.set()
                 output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -4091,6 +4328,9 @@ class AgentState:
                     500,
                     {"error": output or "systemctl {} failed".format(action)},
                 )
+            except subprocess.TimeoutExpired:
+                self.refresh_event.set()
+                return (504, {"error": ACTION_TIMEOUT_MSG})
             except Exception as exc:
                 return (500, {"error": str(exc)})
 

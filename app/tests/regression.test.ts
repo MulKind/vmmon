@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ssh2 from 'ssh2'
+import type { CloudBillingSummary } from '@shared/types'
 
 const dir = mkdtempSync(join(tmpdir(), 'vmmon-'))
 process.env.VMMON_TEST_USERDATA = dir
@@ -137,6 +138,810 @@ describe('refreshAll', () => {
     assert.notEqual(k1, k2)
     assert.ok(!k1.includes('secret-old'))
     assert.ok(!k2.includes('secret-new'))
+  })
+
+  it('maps Tencent voucher NominalValue/Balance in 1e-8 units with PolicyRemark/GoodsName fallback (C2)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      mapTencentVouchers: (rows: unknown[], todayIso: string) => { id: string; name: string; total: number; used: number; remaining: number; expired?: boolean }[]
+      fetchAllTencentVouchers: (
+        fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: unknown[] }>
+      ) => Promise<{ vouchers: unknown[]; warnings: string[] }>
+    }
+    assert.equal(typeof mod.mapTencentVouchers, 'function')
+    const mapped = mod.mapTencentVouchers(
+      [
+        {
+          VoucherId: 'v1',
+          PolicyRemark: '新客代金券',
+          NominalValue: 10000000000,
+          Balance: 2500000000,
+          EndTime: '2027-06-30 23:59:59'
+        },
+        {
+          VoucherId: 'v2',
+          ApplicableProducts: { GoodsName: '云服务器 CVM' },
+          NominalValue: 5000000000,
+          Balance: 5000000000,
+          EndTime: '2027-06-30 23:59:59'
+        },
+        {
+          VoucherId: 'v3',
+          NominalValue: 1000000000,
+          Balance: 500000000,
+          EndTime: '2025-01-01 00:00:00'
+        }
+      ],
+      '2026-12-28'
+    )
+    assert.equal(mapped[0].name, '新客代金券')
+    assert.equal(mapped[0].total, 100)
+    assert.equal(mapped[0].remaining, 25)
+    assert.equal(mapped[0].used, 75)
+    assert.equal(mapped[1].name, '云服务器 CVM')
+    assert.equal(mapped[1].total, 50)
+    assert.equal(mapped[2].name, '腾讯云代金券 #3')
+    assert.equal(mapped[2].expired, true)
+    assert.equal(mapped[2].remaining, 0)
+
+    // Pagination starts at Offset: 1, fetches subsequent pages, and warns after 10 pages
+    const offsets: number[] = []
+    const paged = await mod.fetchAllTencentVouchers(async (offset) => {
+      offsets.push(offset)
+      if (offset === 1) return { TotalCount: 101, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `p1-${i}` })) }
+      return { TotalCount: 101, VoucherInfos: [{ VoucherId: 'p2-0' }] }
+    })
+    assert.deepEqual(offsets, [1, 2])
+    assert.equal(paged.vouchers.length, 101)
+    assert.equal(paged.warnings.length, 0)
+
+    const cappedOffsets: number[] = []
+    const capped = await mod.fetchAllTencentVouchers(async (offset) => {
+      cappedOffsets.push(offset)
+      return { TotalCount: 1500, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `c-${offset}-${i}` })) }
+    })
+    assert.equal(cappedOffsets.length, 10)
+    assert.equal(cappedOffsets[0], 1)
+    assert.equal(capped.vouchers.length, 1000)
+    assert.ok(capped.warnings.length >= 1)
+  })
+
+  it('treats explicit zero debit/credit in Huawei monthly summary consistently across cycles (R06)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      summarizeHuaweiMonthlyBill: (res: Record<string, unknown> | null | undefined, items?: unknown[]) => {
+        gross: number
+        coupon: number
+        discount: number
+        net: number
+      }
+    }
+    assert.equal(typeof mod.summarizeHuaweiMonthlyBill, 'function')
+
+    // Full credit deduction with explicit zero debit/credit (no bill_sums)
+    const fullCredit = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      coupon_amount: 100,
+      debit_amount: 0,
+      credit_amount: 0
+    })
+    assert.equal(fullCredit.gross, 100)
+    assert.equal(fullCredit.coupon, 100)
+    assert.equal(fullCredit.net, 0)
+
+    // Explicit zero net even when coupon_amount is omitted
+    const explicitZeroNoCoupon = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      debit_amount: 0,
+      credit_amount: 0
+    })
+    assert.equal(explicitZeroNoCoupon.net, 0)
+
+    // Partial credit
+    const partial = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      coupon_amount: 30,
+      debit_amount: 70,
+      credit_amount: 0
+    })
+    assert.equal(partial.gross, 100)
+    assert.equal(partial.coupon, 30)
+    assert.equal(partial.net, 70)
+
+    // Missing debit/credit falls back to max(0, gross - coupon)
+    const missingNet = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      coupon_amount: 40
+    })
+    assert.equal(missingNet.net, 60)
+
+    // Different measure unit (measure_id = 3 => fen / 100)
+    const inFen = mod.summarizeHuaweiMonthlyBill({
+      measure_id: 3,
+      total_amount: 10000,
+      coupon_amount: 2500,
+      debit_amount: 7500,
+      credit_amount: 0
+    })
+    assert.equal(inFen.gross, 100)
+    assert.equal(inFen.coupon, 25)
+    assert.equal(inFen.net, 75)
+  })
+
+  it('fetches all Huawei offset-paginated pages (101 records crossing budget) and rejects partial totals on page 2 failure (R07)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      fetchHuaweiOffsetPages: <T>(
+        fetchPage: (offset: number, limit: number) => Promise<Record<string, unknown>>,
+        extractRows: (res: Record<string, unknown>) => T[],
+        opts?: { limit?: number; maxPages?: number; getKey?: (row: T) => string | undefined; label?: string }
+      ) => Promise<{ firstRes: Record<string, unknown>; items: T[]; warnings: string[] }>
+      summarizeHuaweiMonthlyBill: (res: Record<string, unknown> | null | undefined, items?: unknown[]) => {
+        gross: number
+        net: number
+      }
+      fetchAllTencentVouchers: (
+        fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: unknown[] }>
+      ) => Promise<{ vouchers: unknown[]; warnings: string[] }>
+    }
+    const { computeBudgetStatus } = await import('../src/main/cloudSigners.ts')
+    assert.equal(typeof mod.fetchHuaweiOffsetPages, 'function')
+
+    // 1. 101 Huawei bill_sums records: page 1 has 100 items of $0.90 ($90), page 2 has 1 item of $20 => $110 > $100 budget
+    const billOffsets: number[] = []
+    const billRes = await mod.fetchHuaweiOffsetPages(
+      async (offset, limit) => {
+        billOffsets.push(offset)
+        assert.equal(limit, 100)
+        if (offset === 0) {
+          return {
+            total_count: 101,
+            currency: 'USD',
+            measure_id: 1,
+            bill_sums: Array.from({ length: 100 }, (_, i) => ({
+              cloud_service_type_name: `ECS-${i}`,
+              official_amount: 0.9,
+              consume_amount: 0.9,
+              cash_amount: 0.9
+            }))
+          }
+        }
+        return {
+          total_count: 101,
+          currency: 'USD',
+          measure_id: 1,
+          bill_sums: [{ cloud_service_type_name: 'RDS-101', official_amount: 20, consume_amount: 20, cash_amount: 20 }]
+        }
+      },
+      (r) => (r.bill_sums as unknown[]) || []
+    )
+    assert.deepEqual(billOffsets, [0, 100])
+    assert.equal(billRes.items.length, 101)
+    const sum = mod.summarizeHuaweiMonthlyBill(billRes.firstRes, billRes.items)
+    assert.equal(Number(sum.gross.toFixed(2)), 110)
+    const bStatus = computeBudgetStatus({ monthlyBudget: 100, budgetAlertPct: 80 } as never, sum.gross)
+    assert.equal(bStatus?.level, 'over')
+
+    // 2. Huawei coupons deduplicate across pages and advance offset by record count
+    const couponOffsets: number[] = []
+    const couponRes = await mod.fetchHuaweiOffsetPages(
+      async (offset) => {
+        couponOffsets.push(offset)
+        if (offset === 0) {
+          return {
+            total_count: 101,
+            user_coupons: Array.from({ length: 100 }, (_, i) => ({ coupon_id: `cp-${i}`, balance: 1 }))
+          }
+        }
+        return {
+          total_count: 101,
+          user_coupons: [
+            { coupon_id: 'cp-99', balance: 1 }, // overlapping duplicate
+            { coupon_id: 'cp-100', balance: 5 }
+          ]
+        }
+      },
+      (r) => (r.user_coupons as { coupon_id?: string }[]) || [],
+      { getKey: (c) => c.coupon_id }
+    )
+    assert.deepEqual(couponOffsets, [0, 100])
+    assert.equal(couponRes.items.length, 101)
+
+    // 3. Page 2 failure must reject rather than returning partial page 1 as complete (Huawei + Tencent)
+    await assert.rejects(
+      () =>
+        mod.fetchHuaweiOffsetPages(
+          async (offset) => {
+            if (offset === 0) return { total_count: 150, bill_sums: Array.from({ length: 100 }, () => ({ official_amount: 1 })) }
+            throw new Error('page 2 timeout')
+          },
+          (r) => (r.bill_sums as unknown[]) || []
+        ),
+      /page 2 timeout/
+    )
+    await assert.rejects(
+      () =>
+        mod.fetchAllTencentVouchers(async (offset) => {
+          if (offset === 1) return { TotalCount: 150, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `v-${i}` })) }
+          throw new Error('tencent page 2 failed')
+        }),
+      /tencent page 2 failed/
+    )
+  })
+
+  it('computes AWS RECORD_TYPE gross/credit/refund, multi-month credit waterfall, baselineDate, and NextPageToken cap (C3)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      computeAwsDailyQueryStart: (acc: unknown, cal: unknown) => string
+      fetchAwsCeAllPages: (
+        req: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>,
+        payload: Record<string, unknown>,
+        maxPages?: number
+      ) => Promise<unknown[]>
+      buildAwsSummaryFromCeResponses: (
+        acc: unknown,
+        cal: unknown,
+        dailyResults: unknown[],
+        svcResults: unknown[]
+      ) => CloudBillingSummary
+    }
+    assert.equal(typeof mod.buildAwsSummaryFromCeResponses, 'function')
+
+    const cal = (signers as never as { billingCalendar: (d: Date, o: number) => Record<string, unknown> }).billingCalendar(
+      new Date('2026-12-27T12:00:00Z'),
+      0
+    )
+
+    // Query start: grant without baselineDate goes back 13 months (2025-11-01)
+    assert.equal(
+      mod.computeAwsDailyQueryStart({ creditGrants: [{ id: 'g1', name: 'Promo', totalAmount: 100 }] }, cal),
+      '2025-11-01'
+    )
+    // Query start: grant with baselineDate uses earliest baselineDate
+    assert.equal(
+      mod.computeAwsDailyQueryStart(
+        { creditGrants: [{ id: 'g1', name: 'Promo', totalAmount: 100, baselineDate: '2026-06-15' }] },
+        cal
+      ),
+      '2026-06-15'
+    )
+
+    // Recorded-style CE response:
+    // - Nov 10: Usage 40, Credit -40 (net 0)
+    // - Dec 05: Usage 20, SavingsPlanNegation -5 (net gross 15), Credit -5, Refund -10 (net 0)
+    // - Dec 10: Usage 10, Credit -10 (net 0)
+    // - Dec 20: Usage 25, Credit -25 (net 0)
+    const dailyResults = [
+      {
+        TimePeriod: { Start: '2026-11-10' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '40', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-40', Unit: 'USD' } } }
+        ]
+      },
+      {
+        TimePeriod: { Start: '2026-12-05' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '20', Unit: 'USD' } } },
+          { Keys: ['SavingsPlanNegation'], Metrics: { UnblendedCost: { Amount: '-5', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-5', Unit: 'USD' } } },
+          { Keys: ['Refund'], Metrics: { UnblendedCost: { Amount: '-10', Unit: 'USD' } } }
+        ]
+      },
+      {
+        TimePeriod: { Start: '2026-12-10' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '10', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-10', Unit: 'USD' } } }
+        ]
+      },
+      {
+        TimePeriod: { Start: '2026-12-20' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '25', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-25', Unit: 'USD' } } }
+        ]
+      }
+    ]
+    const svcResults = [
+      {
+        TimePeriod: { Start: '2026-12-01' },
+        Groups: [
+          { Keys: ['Amazon EC2', 'Usage'], Metrics: { UnblendedCost: { Amount: '55', Unit: 'USD' } } },
+          { Keys: ['Amazon EC2', 'SavingsPlanNegation'], Metrics: { UnblendedCost: { Amount: '-5', Unit: 'USD' } } },
+          { Keys: ['Amazon EC2', 'Credit'], Metrics: { UnblendedCost: { Amount: '-40', Unit: 'USD' } } },
+          { Keys: ['Amazon EC2', 'Refund'], Metrics: { UnblendedCost: { Amount: '-10', Unit: 'USD' } } }
+        ]
+      }
+    ]
+
+    // 1. Month fully paid by credit + refund, SavingsPlanNegation netted before clamping
+    const acc40plus5 = {
+      id: 'aws-1',
+      name: 'AWS Test',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      awsAccessKeyId: 'AKIAEXAMPLE',
+      autoRefreshMinutes: 720,
+      creditGrants: [{ id: 'g1', name: 'AWS Credit', totalAmount: 100 }]
+    }
+    const summaryAll = mod.buildAwsSummaryFromCeResponses(acc40plus5, cal, dailyResults, svcResults)
+    assert.equal(summaryAll.monthGrossCost, 50) // 15 + 10 + 25
+    assert.equal(summaryAll.monthPromoDeduction, 40) // 5 + 10 + 25
+    assert.equal(summaryAll.monthOtherDiscounts, 10) // Refund
+    assert.equal(summaryAll.monthNetCost, 0)
+    assert.equal(summaryAll.prevMonthGrossCost, 40)
+    assert.equal(summaryAll.prevMonthNetCost, 0)
+    // Total credits across Nov (40) + Dec (40) = 80 used, 20 remaining
+    assert.equal(summaryAll.totalCreditUsed, 80)
+    assert.equal(summaryAll.totalCreditRemaining, 20)
+    // dailyTrend only contains dates within the 30-day window (not Nov 10)
+    assert.equal(summaryAll.dailyTrend.some((d) => d.date === '2026-11-10'), false)
+    assert.equal(summaryAll.byService[0].service, 'Amazon EC2')
+    assert.equal(summaryAll.byService[0].gross, 50)
+    assert.equal(summaryAll.byService[0].net, 0)
+
+    // 2. Exact 40 + 5 example => 55 remaining
+    const summary40and5 = mod.buildAwsSummaryFromCeResponses(acc40plus5, cal, dailyResults.slice(0, 2), svcResults)
+    assert.equal(summary40and5.totalCreditUsed, 45)
+    assert.equal(summary40and5.totalCreditRemaining, 55)
+
+    // 3. Baseline in the middle of December (2026-12-15) only deducts Dec 20 (25), leaving 75
+    const accMidMonth = {
+      ...acc40plus5,
+      creditGrants: [{ id: 'g1', name: 'Mid Dec', totalAmount: 100, baselineDate: '2026-12-15' }]
+    }
+    const summaryMid = mod.buildAwsSummaryFromCeResponses(accMidMonth, cal, dailyResults, svcResults)
+    assert.equal(summaryMid.totalCreditUsed, 25)
+    assert.equal(summaryMid.totalCreditRemaining, 75)
+
+    // 4. NextPageToken capped at 5 pages: throws if a 6th page is still signalled
+    let pageCalls = 0
+    await assert.rejects(
+      () =>
+        mod.fetchAwsCeAllPages(async () => {
+          pageCalls++
+          return { ResultsByTime: [], NextPageToken: `tok-${pageCalls}` }
+        }, {}),
+      /分页|5 页|NextPageToken/
+    )
+    assert.equal(pageCalls, 5)
+  })
+
+  it('estimates Azure credit usage from baselineDate, splits >12m ranges, and follows nextLink (C3)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      splitDateRangeMonths: (startIso: string, endIso: string, maxMonths?: number) => { from: string; to: string }[]
+      fetchAzurePagedQuery: (
+        runPage: (url: string, body?: Record<string, unknown>) => Promise<Record<string, unknown>>,
+        firstUrl: string,
+        payload: Record<string, unknown>
+      ) => Promise<{ columns: { name: string }[]; rows: unknown[][] }>
+      buildAzureSummaryFromRows: (
+        acc: unknown,
+        cal: unknown,
+        dailyColumns: { name: string }[],
+        dailyRows: unknown[][],
+        svcColumns: { name: string }[],
+        svcRows: unknown[][]
+      ) => CloudBillingSummary
+    }
+    assert.equal(typeof mod.splitDateRangeMonths, 'function')
+
+    // Split > 12-month period into <= 12-month chunks
+    const chunks = mod.splitDateRangeMonths('2025-06-15', '2026-12-27', 12)
+    assert.equal(chunks.length, 2)
+    assert.deepEqual(chunks[0], { from: '2025-06-15', to: '2026-06-14' })
+    assert.deepEqual(chunks[1], { from: '2026-06-15', to: '2026-12-27' })
+
+    // Follow nextLink across pages
+    const urls: string[] = []
+    const paged = await mod.fetchAzurePagedQuery(
+      async (url) => {
+        urls.push(url)
+        if (urls.length === 1) {
+          return {
+            properties: {
+              columns: [{ name: 'PreTaxCost' }, { name: 'UsageDate' }],
+              rows: [[10, 20261201]],
+              nextLink: 'https://management.azure.com/next-page-2'
+            }
+          }
+        }
+        return {
+          properties: {
+            columns: [{ name: 'PreTaxCost' }, { name: 'UsageDate' }],
+            rows: [[15, 20261202]]
+          }
+        }
+      },
+      'https://management.azure.com/query',
+      {}
+    )
+    assert.deepEqual(urls, ['https://management.azure.com/query', 'https://management.azure.com/next-page-2'])
+    assert.equal(paged.rows.length, 2)
+
+    // Azure credit deduction with vs without baselineDate
+    const cal = (signers as never as { billingCalendar: (d: Date, o: number) => Record<string, unknown> }).billingCalendar(
+      new Date('2026-12-27T12:00:00Z'),
+      0
+    )
+    const dailyCols = [{ name: 'PreTaxCost' }, { name: 'UsageDate' }, { name: 'Currency' }]
+    const dailyRows = [
+      [30, 20261110, 'USD'],
+      [40, 20261120, 'USD'],
+      [5, 20261205, 'USD']
+    ]
+    const accAzure = {
+      id: 'az-1',
+      name: 'Azure Test',
+      provider: 'azure',
+      mode: 'api',
+      currency: 'USD',
+      azureSubscriptionId: '00000000-0000-0000-0000-000000000000',
+      autoRefreshMinutes: 360,
+      creditGrants: [
+        { id: 'g-base', name: 'Student Credit', totalAmount: 100, baselineDate: '2026-11-15' },
+        { id: 'g-nobase', name: 'Unanchored Credit', totalAmount: 50 }
+      ]
+    }
+    const azSum = mod.buildAzureSummaryFromRows(accAzure, cal, dailyCols, dailyRows, [], [])
+    const gBase = azSum.grantsBreakdown.find((g) => g.id === 'g-base')!
+    const gNoBase = azSum.grantsBreakdown.find((g) => g.id === 'g-nobase')!
+    assert.equal(gBase.used, 45) // 40 (Nov 20) + 5 (Dec 05); Nov 10 ignored
+    assert.equal(gBase.remaining, 55)
+    assert.equal(gNoBase.used, 0) // no baselineDate -> no deduction
+    assert.equal(gNoBase.remaining, 50)
+    assert.ok(azSum.warnings.some((w) => w.includes('估算')))
+    assert.ok(azSum.warnings.some((w) => w.includes('校准起始日')))
+    // dailyTrend stays capped to 30-day window
+    assert.equal(azSum.dailyTrend.some((d) => d.date === '2026-11-10'), false)
+  })
+
+  it('starts Azure daily query at earlier of prevMonthStart and thirtyDaysAgo so previous month is complete (F1)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      computeAzureDailyQueryStart: (cal: unknown, grants?: unknown[]) => string
+    }
+    const signers = (await import('../src/main/cloudSigners.ts')) as unknown as {
+      billingCalendar: (d: Date, o: number) => { prevMonthStart: string; thirtyDaysAgo: string; today: string }
+    }
+    // On Dec 28, thirtyDaysAgo is 2026-11-29 while prevMonthStart is 2026-11-01
+    const dec28 = signers.billingCalendar(new Date('2026-12-28T12:00:00Z'), 0)
+    assert.equal(dec28.thirtyDaysAgo, '2026-11-29')
+    assert.equal(dec28.prevMonthStart, '2026-11-01')
+    assert.equal(mod.computeAzureDailyQueryStart(dec28, []), '2026-11-01')
+
+    // Earlier baselineDate still extends the range
+    assert.equal(
+      mod.computeAzureDailyQueryStart(dec28, [{ id: 'g1', name: 'G', totalAmount: 100, baselineDate: '2026-08-15' }]),
+      '2026-08-15'
+    )
+
+    // On March 1 (non-leap year), thirtyDaysAgo is 2026-01-31 which is earlier than prevMonthStart 2026-02-01
+    const mar1 = signers.billingCalendar(new Date('2026-03-01T12:00:00Z'), 0)
+    assert.equal(mod.computeAzureDailyQueryStart(mar1, []), mar1.thirtyDaysAgo)
+  })
+
+  it('rejects empty later pages for Huawei bills and warns for Huawei coupons and Tencent vouchers when total says more exist (F2)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      fetchHuaweiOffsetPages: <T>(
+        fetchPage: (offset: number, limit: number) => Promise<Record<string, unknown>>,
+        extractRows: (res: Record<string, unknown>) => T[],
+        opts?: { limit?: number; maxPages?: number; getKey?: (r: T) => string | undefined; throwOnTruncated?: boolean; label?: string }
+      ) => Promise<{ firstRes: Record<string, unknown>; items: T[]; warnings: string[] }>
+      fetchAllTencentVouchers: (
+        fetchPage: (offset: number, limit: number) => Promise<{ TotalCount?: number; VoucherInfos?: unknown[] }>
+      ) => Promise<{ vouchers: unknown[]; warnings: string[] }>
+    }
+
+    // Huawei bills (throwOnTruncated: true): 100 of 101 then empty page => throws
+    const make100 = () => Array.from({ length: 100 }, (_, i) => ({ id: `r-${i}` }))
+    await assert.rejects(
+      () =>
+        mod.fetchHuaweiOffsetPages(
+          async (offset) => (offset === 0 ? { total_count: 101, bill_sums: make100() } : { total_count: 101, bill_sums: [] }),
+          (r) => (r.bill_sums as { id: string }[]) || [],
+          { limit: 100, throwOnTruncated: true, label: '华为云本月账单汇总' }
+        ),
+      /100\/101/
+    )
+
+    // Huawei coupons (throwOnTruncated: false): 100 of 150 then empty page => returns partial with warning
+    const hwCoupons = await mod.fetchHuaweiOffsetPages(
+      async (offset) => (offset === 0 ? { total_count: 150, user_coupons: make100() } : { total_count: 150, user_coupons: [] }),
+      (r) => (r.user_coupons as { id: string }[]) || [],
+      { limit: 100, label: '华为云优惠券' }
+    )
+    assert.equal(hwCoupons.items.length, 100)
+    assert.ok(hwCoupons.warnings.some((w) => w.includes('100/150')))
+
+    // Tencent vouchers: 100 of 150 then empty page => returns partial with warning
+    const tcVouchers = await mod.fetchAllTencentVouchers(async (offset) =>
+      offset === 1
+        ? { TotalCount: 150, VoucherInfos: Array.from({ length: 100 }, (_, i) => ({ VoucherId: `v-${i}` })) }
+        : { TotalCount: 150, VoucherInfos: [] }
+    )
+    assert.equal(tcVouchers.vouchers.length, 100)
+    assert.ok(tcVouchers.warnings.some((w) => w.includes('100/150')))
+  })
+
+  it('rejects Azure nextLink pointing outside https://management.azure.com without sending the token (F3)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      fetchAzurePagedQuery: (
+        runPage: (url: string, payload: Record<string, unknown>) => Promise<Record<string, unknown>>,
+        firstUrl: string,
+        payload: Record<string, unknown>,
+        maxPages?: number
+      ) => Promise<{ columns: { name: string }[]; rows: unknown[][] }>
+    }
+
+    const badLinks = [
+      'https://evil.example/steal-token',
+      'http://management.azure.com/downgraded',
+      'https://management.azure.com.evil.com/spoof',
+      'https://management.azure.com:8443/alt-port',
+      'not-a-valid-url'
+    ]
+    for (const bad of badLinks) {
+      const visited: string[] = []
+      await assert.rejects(
+        () =>
+          mod.fetchAzurePagedQuery(
+            async (url) => {
+              visited.push(url)
+              return {
+                properties: {
+                  columns: [{ name: 'PreTaxCost' }],
+                  rows: [[1]],
+                  nextLink: bad
+                }
+              }
+            },
+            'https://management.azure.com/query',
+            {}
+          ),
+        /nextLink/
+      )
+      assert.deepEqual(visited, ['https://management.azure.com/query'], `must never request untrusted nextLink: ${bad}`)
+    }
+  })
+
+  it('schedules a refresh within a minute when saving offline with stale data (F4)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      computeInitialRefreshDelayMs: (
+        acc: unknown,
+        summary: unknown,
+        nowMs?: number,
+        staleDelayMs?: number
+      ) => number | null
+    }
+
+    const nowMs = Date.now()
+    const now = new Date(nowMs)
+    const currentYm = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}`
+    const awsAcc = {
+      id: 'f4-aws-stale',
+      name: 'AWS Prod',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      autoRefreshMinutes: 720, // 12h
+      creditGrants: [],
+      awsAccessKeyId: 'AKIAEXAMPLE',
+      awsSecretAccessKey: 'secret-example'
+    }
+    const staleSummary = {
+      accountId: awsAcc.id,
+      accountName: awsAcc.name,
+      provider: 'aws',
+      fetchedAt: nowMs - 13 * 3600_000, // 13h old (> 12h interval)
+      mode: 'bigquery',
+      currency: 'USD',
+      invoiceMonth: currentYm,
+      account: null,
+      accounts: [],
+      cashBalance: null,
+      monthGrossCost: 10,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 10,
+      prevMonthGrossCost: 0,
+      prevMonthNetCost: 0,
+      totalCreditGranted: 0,
+      totalCreditUsed: 0,
+      totalCreditRemaining: 0,
+      earliestExpiry: null,
+      dailyBurnRate7d: 1,
+      estimatedRunwayDays: null,
+      grantsBreakdown: [],
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: []
+    }
+
+    // With staleDelayMs = 60_000, stale data schedules within 60s instead of waiting a full 12h
+    const staleDelay = mod.computeInitialRefreshDelayMs(awsAcc, staleSummary, nowMs, 60_000)
+    assert.ok(staleDelay !== null && staleDelay <= 60_000, `expected <= 60_000 ms, got ${staleDelay}`)
+
+    // Previous month data also schedules within 60s even if fetched recently
+    const prevMonthDelay = mod.computeInitialRefreshDelayMs(
+      awsAcc,
+      { ...staleSummary, fetchedAt: nowMs - 30 * 60_000, invoiceMonth: '202001' },
+      nowMs,
+      60_000
+    )
+    assert.ok(prevMonthDelay !== null && prevMonthDelay <= 60_000, `expected <= 60_000 ms, got ${prevMonthDelay}`)
+
+    // Fresh data in current month still schedules at interval - age (10h)
+    const freshDelay = mod.computeInitialRefreshDelayMs(
+      awsAcc,
+      { ...staleSummary, fetchedAt: nowMs - 2 * 3600_000 },
+      nowMs,
+      60_000
+    )
+    assert.equal(freshDelay, 10 * 3600_000)
+
+    // Offline rename on stale account schedules a short one-shot timeout (not a full 12h interval)
+    store.load()
+    try {
+      store.commitCloudBillingAccount(awsAcc as never, staleSummary as never)
+      const saved = await cloudBillingManager.saveAccount({
+        ...awsAcc,
+        name: 'AWS Prod Renamed',
+        awsSecretAccessKey: undefined
+      } as never)
+      assert.equal(saved.refreshed, false)
+      const timers = (cloudBillingManager as unknown as { timers: Map<string, { timeout?: unknown; interval?: unknown }> }).timers
+      const handle = timers.get(awsAcc.id)
+      assert.ok(handle?.timeout, 'stale offline save must schedule a short one-shot timeout before the repeating interval')
+      assert.equal(handle?.interval, undefined)
+    } finally {
+      cloudBillingManager.deleteAccount(awsAcc.id)
+    }
+  })
+
+  it('allows offline rename without fetching, still fetches on secret change, and skips fresh startup refreshes (D5)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      shouldRefreshBillingOnInit: (acc: unknown, summary: unknown, nowMs?: number) => boolean
+      computeInitialRefreshDelayMs: (acc: unknown, summary: unknown, nowMs?: number) => number | null
+    }
+    assert.equal(typeof mod.shouldRefreshBillingOnInit, 'function')
+
+    const accId = 'd5-offline-custom'
+    const baseAcc = {
+      id: accId,
+      name: 'Old Name',
+      provider: 'custom',
+      mode: 'api',
+      currency: 'USD',
+      monthlyBudget: 100,
+      budgetAlertPct: 80,
+      autoRefreshMinutes: 720,
+      creditGrants: [],
+      customFetchMode: 'api',
+      customApiUrl: 'http://127.0.0.1:9/unreachable',
+      customAuthType: 'bearer',
+      customApiSecret: 'secret-1',
+      customFieldMap: { monthGrossPath: 'gross' }
+    }
+    const fixedFetchedAt = Date.now() - 2 * 3600_000 // 2h ago (fresh for 12h interval)
+    const now = new Date()
+    const currentYm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
+    const cachedSummary = {
+      accountId: accId,
+      accountName: 'Old Name',
+      provider: 'custom',
+      fetchedAt: fixedFetchedAt,
+      mode: 'bigquery',
+      currency: 'USD',
+      invoiceMonth: currentYm,
+      account: { name: 'custom/Old Name', displayName: 'Old Name', open: true, billingAccountId: 'custom' },
+      accounts: [],
+      cashBalance: null,
+      monthGrossCost: 90,
+      monthPromoDeduction: 0,
+      monthOtherDiscounts: 0,
+      monthNetCost: 90,
+      prevMonthGrossCost: 0,
+      prevMonthNetCost: 0,
+      totalCreditGranted: 0,
+      totalCreditUsed: 0,
+      totalCreditRemaining: 0,
+      earliestExpiry: null,
+      dailyBurnRate7d: 3,
+      estimatedRunwayDays: null,
+      grantsBreakdown: [],
+      discoveredCredits: [],
+      dailyTrend: [],
+      byService: [],
+      byProject: [],
+      topSkus: [],
+      warnings: []
+    }
+
+    try {
+      store.commitCloudBillingAccount(baseAcc as never, cachedSummary as never)
+
+      // 1. Offline rename + budget change succeeds without network, keeps fetchedAt, updates name & budgetStatus, returns refreshed: false
+      const saved = (await cloudBillingManager.saveAccount({
+        ...baseAcc,
+        name: 'Renamed Offline',
+        monthlyBudget: 80,
+        customApiSecret: undefined // omitted on edit -> preserved by merge
+      } as never)) as unknown as { account: { name: string }; summary: CloudBillingSummary | null; refreshed: boolean }
+      assert.equal(saved.refreshed, false)
+      assert.equal(saved.account.name, 'Renamed Offline')
+      assert.equal(saved.summary?.accountName, 'Renamed Offline')
+      assert.equal(saved.summary?.fetchedAt, fixedFetchedAt)
+      assert.equal(saved.summary?.budgetStatus?.level, 'over') // 90 / 80 > 100%
+
+      // 2. Changing secret, currency, or creditGrants with unreachable provider MUST still fetch and fail without saving
+      await assert.rejects(() =>
+        cloudBillingManager.saveAccount({
+          ...baseAcc,
+          name: 'Should Not Save',
+          customApiSecret: 'secret-2-changed'
+        } as never)
+      )
+      await assert.rejects(() =>
+        cloudBillingManager.saveAccount({
+          ...baseAcc,
+          name: 'Should Not Save Currency',
+          currency: 'EUR',
+          customApiSecret: undefined
+        } as never)
+      )
+      await assert.rejects(() =>
+        cloudBillingManager.saveAccount({
+          ...baseAcc,
+          name: 'Should Not Save Grant',
+          creditGrants: [{ id: 'g1', name: 'New Grant', totalAmount: 50 }],
+          customApiSecret: undefined
+        } as never)
+      )
+      assert.equal(store.getCloudBillingAccount(accId)?.name, 'Renamed Offline')
+      assert.equal(store.getCloudBillingAccount(accId)?.customApiSecret, 'secret-1')
+      assert.equal(store.getCloudBillingAccount(accId)?.currency, 'USD')
+      assert.equal(store.getCloudBillingAccount(accId)?.creditGrants.length, 0)
+
+      // 3. Startup check: fresh summary (< 12h) in current month => no fetch; initial timer delay is interval - age (~10h)
+      const nowMs = fixedFetchedAt + 2 * 3600_000
+      assert.equal(mod.shouldRefreshBillingOnInit(baseAcc, cachedSummary, nowMs), false)
+      const delay = mod.computeInitialRefreshDelayMs(baseAcc, cachedSummary, nowMs)
+      assert.equal(delay, 10 * 3600_000)
+
+      // Stale summary (>= 12h) => fetch on init
+      assert.equal(mod.shouldRefreshBillingOnInit(baseAcc, cachedSummary, fixedFetchedAt + 13 * 3600_000), true)
+
+      // Previous month summary => fetch on init even if < 12h old
+      assert.equal(
+        mod.shouldRefreshBillingOnInit(baseAcc, { ...cachedSummary, invoiceMonth: '202001' }, nowMs),
+        true
+      )
+
+      // Manual-only (autoRefreshMinutes: 0): fetch only if no summary exists
+      const manualAcc = { ...baseAcc, autoRefreshMinutes: 0 }
+      assert.equal(mod.shouldRefreshBillingOnInit(manualAcc, cachedSummary, fixedFetchedAt + 48 * 3600_000), false)
+      assert.equal(mod.shouldRefreshBillingOnInit(manualAcc, undefined, nowMs), true)
+      assert.equal(mod.computeInitialRefreshDelayMs(manualAcc, cachedSummary, nowMs), null)
+
+      // Calling init() with fresh summary triggers zero network calls (would reject if it tried)
+      let refreshCalled = false
+      const origRefresh = cloudBillingManager.refreshAccount.bind(cloudBillingManager)
+      ;(cloudBillingManager as unknown as { refreshAccount: (id: string) => Promise<unknown> }).refreshAccount = async (
+        id: string
+      ) => {
+        if (id === accId) refreshCalled = true
+        return origRefresh(id)
+      }
+      try {
+        cloudBillingManager.init()
+        assert.equal(refreshCalled, false)
+      } finally {
+        ;(cloudBillingManager as unknown as { refreshAccount: typeof origRefresh }).refreshAccount = origRefresh
+      }
+    } finally {
+      cloudBillingManager.deleteAccount(accId)
+    }
   })
 })
 
