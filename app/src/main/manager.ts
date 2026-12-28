@@ -667,7 +667,10 @@ export class VmManager extends EventEmitter {
       ...(rt?.services.map((s) => s.id) || []),
       ...Object.keys(rt?.vm.serviceOverrides || {})
     ])
-    for (const p of store.tunnelPortsForVm(id)) {
+    const tunnelPorts = store.tunnelPortsForVm(id)
+    // R03: Persist deletion first; if disk write fails, keep active runtime and tunnels intact
+    store.deleteVm(id)
+    for (const p of tunnelPorts) {
       this.trustedOrigins.delete(`127.0.0.1:${p}`)
     }
     for (const svcId of svcIds) {
@@ -676,7 +679,6 @@ export class VmManager extends EventEmitter {
     }
     rt?.stop()
     this.rts.delete(id)
-    store.deleteVm(id)
   }
 
   reconnect(id: string): void {

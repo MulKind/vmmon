@@ -1483,6 +1483,85 @@ describe('round 2 monitoring fixes', () => {
     assert.match(cmdDefault, /install\.sh' '\/tmp\/vmmon\.abc123\/vmmon_agent\.py' '9527'/)
     assert.throws(() => mod.buildAgentInstallCommand('/tmp/vmmon.abc123', 70000))
   })
+
+  it('persists deleteVm and deleteAccount before stopping runtimes/timers and keeps SshSession on a VM copy (R03)', async () => {
+    const { SshSession } = await import('../src/main/ssh.ts')
+    store.load()
+
+    // 1. deleteVm: if store.deleteVm throws, runtime must stay intact and not be stopped
+    manager.saveVm(vm({ id: 'r03-vm', name: 'r03-vm', kind: 'demo' }))
+    const rt = manager.rt('r03-vm') as unknown as { stopped: boolean }
+    const origDeleteVm = store.deleteVm.bind(store)
+    store.deleteVm = () => {
+      throw new Error('simulated disk full')
+    }
+    try {
+      assert.throws(() => manager.deleteVm('r03-vm'), /simulated disk full/)
+      assert.equal(rt.stopped, false, 'failed deleteVm must not stop the live runtime')
+      assert.doesNotThrow(() => manager.rt('r03-vm'), 'failed deleteVm must not remove runtime from manager')
+    } finally {
+      store.deleteVm = origDeleteVm
+      manager.deleteVm('r03-vm')
+    }
+
+    // 2. deleteAccount: if store.deleteCloudBillingAccount throws, timer must stay intact and deleted must not fire
+    const accId = 'r03-bill'
+    const acc = {
+      id: accId,
+      name: 'R03 Bill',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      autoRefreshMinutes: 720,
+      creditGrants: [],
+      awsAccessKeyId: 'AKIAEXAMPLE',
+      awsSecretAccessKey: 'secret-example'
+    }
+    store.commitCloudBillingAccount(acc as never, null)
+    const timers = (cloudBillingManager as unknown as { timers: Map<string, unknown> }).timers
+    const dummyTimer = setTimeout(() => {}, 600_000)
+    timers.set(accId, { timeout: dummyTimer })
+    let deletedEmitted = false
+    const onDeleted = (id: string): void => {
+      if (id === accId) deletedEmitted = true
+    }
+    cloudBillingManager.on('deleted', onDeleted)
+    const origDeleteAcc = store.deleteCloudBillingAccount.bind(store)
+    store.deleteCloudBillingAccount = () => {
+      throw new Error('simulated disk full')
+    }
+    try {
+      assert.throws(() => cloudBillingManager.deleteAccount(accId), /simulated disk full/)
+      assert.ok(timers.has(accId), 'failed deleteAccount must not clear active timer')
+      assert.equal(deletedEmitted, false, 'failed deleteAccount must not emit deleted')
+    } finally {
+      store.deleteCloudBillingAccount = origDeleteAcc
+      cloudBillingManager.off('deleted', onDeleted)
+      clearTimeout(dummyTimer)
+      cloudBillingManager.deleteAccount(accId)
+    }
+
+    // 3. SshSession works on a copy and does not mutate the caller's VM object when pinning fingerprint
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519')
+    const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (c) => {
+      c.on('error', () => {})
+      c.on('authentication', (ctx) => ctx.accept())
+      c.on('ready', () => {})
+    })
+    await new Promise<void>((r) => sshd.listen(0, '127.0.0.1', () => r()))
+    const sshPort = (sshd.address() as net.AddressInfo).port
+    const sharedVm = vm({ id: 'r03-ssh', kind: 'ssh', host: '127.0.0.1', port: sshPort, hostFingerprint: undefined })
+    const sess = new SshSession(sharedVm)
+    let pinned = ''
+    try {
+      await sess.connect({ type: 'none', host: '', port: 0 }, { onPinFingerprint: (fp) => (pinned = fp) })
+      assert.ok(pinned.startsWith('SHA256:'), 'should compute SHA256 fingerprint')
+      assert.equal(sharedVm.hostFingerprint, undefined, 'SshSession must not mutate shared VM object before save')
+    } finally {
+      sess.end()
+      sshd.close()
+    }
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

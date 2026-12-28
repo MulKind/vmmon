@@ -165,7 +165,8 @@ export class SshSession extends EventEmitter {
 
   constructor(vm: VmConfig) {
     super()
-    this.vm = vm
+    // R03: Work on a copy so internal updates (e.g. hostFingerprint) never mutate shared store objects
+    this.vm = { ...vm }
     this.forwardMode =
       vm.forwardMode === 'direct' ? 'direct-tcpip' : vm.forwardMode === 'exec-relay' ? 'exec-relay' : 'unknown'
   }
