@@ -52,6 +52,22 @@ DEFAULT_PORT = 9527
 DEFAULT_CHECK_INTERVAL = 10
 ACTION_TIMEOUT_SEC = 50.0
 ACTION_TIMEOUT_MSG = "操作等待超时（50s），任务可能仍在后台执行，服务状态将在稍后自动更新"
+SYSTEMD_UNIT_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@\\:-]*$")
+
+
+def parse_check_interval(
+    config: Optional[Dict[str, Any]],
+    default: float = float(DEFAULT_CHECK_INTERVAL),
+) -> float:
+    """Safely parse check_interval from config, falling back to default on non-numeric/invalid values."""
+    raw = config.get("check_interval", default) if isinstance(config, dict) else default
+    try:
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            return float(default)
+        return val
+    except (TypeError, ValueError):
+        return float(default)
 WEB_PROBE_NEG_TTL = 60.0
 DOCKER_SOCK_PATH = "/var/run/docker.sock"
 
@@ -108,6 +124,11 @@ IGNORED_FS_TYPES = {
     "udf",
     "selinuxfs",
     "systemd-1",
+    "cifs",
+    "smb3",
+    "smbfs",
+    "nfs",
+    "nfs4",
 }
 
 IGNORED_MOUNT_PREFIXES = (
@@ -764,7 +785,7 @@ def parse_proc_mounts(text: str) -> List[Dict[str, str]]:
         mount = mount_raw.replace("\\040", " ").replace("\\011", "\t")
         fs_lower = fstype.lower()
 
-        if fs_lower in IGNORED_FS_TYPES or fs_lower.startswith("fuse."):
+        if fs_lower in IGNORED_FS_TYPES or fs_lower.startswith("fuse.") or fs_lower.startswith("nfs"):
             continue
         if not device.startswith("/") and fs_lower not in ("zfs", "btrfs"):
             continue
@@ -2459,6 +2480,7 @@ class AgentState:
         self._docker_fail_streak: int = 0
         self._cached_tcp_listen_count: int = 0
         self._known_systemd_units: Optional[set] = None
+        self._process_name_map: Dict[Tuple[str, int], str] = {}
         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
         # B6 & B7: Cache of HTTP probe results with monotonic timestamp (for negative TTL) and service instance fingerprints
         self._probed_web_cache: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
@@ -2963,7 +2985,7 @@ class AgentState:
     # Service Discovery Loop
     # -----------------------------------------------------------------
     def _discovery_loop(self) -> None:
-        interval = max(3.0, min(5.0, float(self.config.get("check_interval", 10))))
+        interval = max(3.0, min(5.0, parse_check_interval(self.config)))
         while not self.stop_event.is_set():
             self.refresh_event.wait(interval)
             self.refresh_event.clear()
@@ -3725,30 +3747,71 @@ class AgentState:
                 }
             )
 
-        results: List[Dict[str, Any]] = []
-        used_names: set = set()
-
+        candidates: List[Dict[str, Any]] = []
         for item in grouped.values():
             try:
-                pid = item["pid"]
-                comm = item["comm"]
-                cmdline = item["cmdline"]
                 ports = self._dedup_ports(item["ports"])
                 if not ports:
                     continue
-
+                lowest_port = min(int(p["host_port"]) for p in ports)
                 fp = match_fingerprint(
-                    process=comm,
-                    cmdline=cmdline,
+                    process=item["comm"],
+                    cmdline=item["cmdline"],
                     ports=ports,
                     bt_admin_path=bt_admin_path,
                 )
+                base_name = (
+                    fp["kind"]
+                    if (fp["matched"] and not FINGERPRINT_BY_KIND.get(fp["kind"], {}).get("generic"))
+                    else item["comm"]
+                )
+                candidates.append(
+                    {
+                        "pid": item["pid"],
+                        "comm": item["comm"],
+                        "cmdline": item["cmdline"],
+                        "ports": ports,
+                        "lowest_port": lowest_port,
+                        "fp": fp,
+                        "base_name": base_name,
+                    }
+                )
+            except Exception as exc:
+                logger.debug("Error preparing process service: %s", exc)
+                continue
 
-                base_name = fp["kind"] if (fp["matched"] and not FINGERPRINT_BY_KIND.get(fp["kind"], {}).get("generic")) else comm
-                name = base_name
-                if name in used_names:
-                    name = "{}-{}".format(base_name, ports[0]["host_port"])
-                used_names.add(name)
+        # Sort deterministically by lowest port so process IDs do not depend on /proc scan order
+        candidates.sort(key=lambda c: (c["lowest_port"], c["base_name"], c["pid"] or 0))
+
+        # Preserve previously assigned names for active (base_name, lowest_port) pairs while the agent runs
+        used_names: set = set()
+        for c in candidates:
+            remembered = self._process_name_map.get((c["base_name"], c["lowest_port"]))
+            if remembered and remembered not in used_names:
+                c["assigned_name"] = remembered
+                used_names.add(remembered)
+
+        results: List[Dict[str, Any]] = []
+        for c in candidates:
+            try:
+                pid = c["pid"]
+                comm = c["comm"]
+                ports = c["ports"]
+                lowest_port = c["lowest_port"]
+                fp = c["fp"]
+                base_name = c["base_name"]
+
+                name = c.get("assigned_name")
+                if not name:
+                    name = base_name
+                    if name in used_names:
+                        name = "{}-{}".format(base_name, lowest_port)
+                    n = 2
+                    while name in used_names:
+                        name = "{}-{}-{}".format(base_name, lowest_port, n)
+                        n += 1
+                    used_names.add(name)
+                    self._process_name_map[(base_name, lowest_port)] = name
 
                 uptime: Optional[float] = None
                 proc_info = self._get_proc_info_for_pid(pid, fallback_name=comm)
@@ -3920,7 +3983,7 @@ class AgentState:
     # Health Check & Web Detection Background Worker
     # -----------------------------------------------------------------
     def _health_check_loop(self) -> None:
-        interval = max(2.0, float(self.config.get("check_interval", DEFAULT_CHECK_INTERVAL)))
+        interval = max(2.0, parse_check_interval(self.config))
         while not self.stop_event.is_set():
             try:
                 self.run_health_checks_once()
@@ -4168,8 +4231,8 @@ class AgentState:
                 return (500, {"error": str(exc)})
 
         elif source == "systemd":
-            # #3: Reject leading '-' so unit names can never be parsed as CLI flags
-            if not re.match(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$", name):
+            # #3 & E10: Reject leading '-' so unit names can never be parsed as CLI flags; allow escaped '\' and ':'
+            if not SYSTEMD_UNIT_RE.match(name):
                 return (400, {"error": "invalid systemd unit name"})
             unit = name if name.endswith(".service") else name + ".service"
             try:
@@ -4236,8 +4299,8 @@ class AgentState:
                 return (500, {"error": str(exc)})
 
         elif source == "systemd":
-            # #3: Reject leading '-', separate options with '--', and refuse to stop vmmon-agent itself
-            if not re.match(r"^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$", name):
+            # #3 & E10: Reject leading '-', allow escaped '\' and ':', separate options with '--', refuse to stop vmmon-agent
+            if not SYSTEMD_UNIT_RE.match(name):
                 return (400, {"error": "invalid systemd unit name"})
             unit = name if name.endswith(".service") else name + ".service"
             if unit.lower() == "vmmon-agent.service" and action == "stop":

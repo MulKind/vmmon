@@ -1348,6 +1348,67 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
             self.assertIn("仍在后台执行", body["error"])
             self.assertIn("状态", body["error"])
 
+    def test_e7_process_ids_sorted_by_lowest_port_and_remembered(self) -> None:
+        st = self._state()
+        l_high = {
+            "port": 4101, "host_port": 4101, "proto": "tcp", "bind": "0.0.0.0",
+            "inode": 1, "pid": 101, "comm": "worker", "cmdline": "worker --port 4101",
+            "docker_id": None, "systemd_unit": None,
+        }
+        l_low = {
+            "port": 4100, "host_port": 4100, "proto": "tcp", "bind": "0.0.0.0",
+            "inode": 2, "pid": 102, "comm": "worker", "cmdline": "worker --port 4100",
+            "docker_id": None, "systemd_unit": None,
+        }
+        # Even when port 4101 appears first in scan order, lowest port (4100) gets 'worker' and 4101 gets 'worker-4101'
+        svcs1 = st._discover_process_services([l_high, l_low], set(), None, 100.0)
+        by_port1 = {s["ports"][0]["host_port"]: s["id"] for s in svcs1}
+        self.assertEqual(by_port1, {4100: "process:worker", 4101: "process:worker-4101"})
+
+        # When port 4100 stops, port 4101 keeps its remembered ID 'process:worker-4101'
+        svcs2 = st._discover_process_services([l_high], set(), None, 105.0)
+        self.assertEqual([s["id"] for s in svcs2], ["process:worker-4101"])
+
+    def test_e8_invalid_check_interval_falls_back_to_default(self) -> None:
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": "not-a-number"}), 10.0)
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": None}), 10.0)
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": -5}), 10.0)
+        self.assertEqual(vmmon_agent.parse_check_interval({"check_interval": "15"}), 15.0)
+
+        st = vmmon_agent.AgentState({"port": 9527, "check_interval": "bad-text"})
+        st.stop_event.set()
+        # Neither loop should raise ValueError when check_interval is non-numeric
+        st._discovery_loop()
+        st._health_check_loop()
+
+    def test_e9_parse_proc_mounts_skips_network_drives(self) -> None:
+        sample = "\n".join([
+            "/dev/sda1 / ext4 rw,relatime 0 0",
+            "//10.0.0.2/share /mnt/smb cifs rw 0 0",
+            "//10.0.0.2/share3 /mnt/smb3 smb3 rw 0 0",
+            "//10.0.0.2/old /mnt/smbfs smbfs rw 0 0",
+            "10.0.0.3:/export /mnt/nfs nfs4 rw 0 0",
+            "10.0.0.3:/export2 /mnt/nfs3 nfs rw 0 0",
+        ])
+        mounts = vmmon_agent.parse_proc_mounts(sample)
+        self.assertEqual([m["mount"] for m in mounts], ["/"])
+
+    def test_e10_escaped_systemd_unit_names_allowed_for_logs_and_actions(self) -> None:
+        st = self._state()
+        ok_proc = mock.Mock(returncode=0, stdout="line1\n", stderr="")
+        for unit in (r"a\x2db", "app:v1", r"foo\x2dbar@1:2"):
+            with mock.patch("subprocess.run", return_value=ok_proc):
+                code_l, body_l = st.get_service_logs("systemd:" + unit, lines=10)
+                self.assertEqual(code_l, 200, f"logs failed for {unit}: {body_l}")
+                code_a, body_a = st.perform_service_action("systemd:" + unit, "restart")
+                self.assertEqual(code_a, 200, f"action failed for {unit}: {body_a}")
+        # Leading '-' or shell metacharacters still rejected
+        for bad in ("-evil", r"\x2dlead", "foo;bar"):
+            code_l, _ = st.get_service_logs("systemd:" + bad, lines=10)
+            self.assertEqual(code_l, 400)
+            code_a, _ = st.perform_service_action("systemd:" + bad, "restart")
+            self.assertEqual(code_a, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
