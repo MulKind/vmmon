@@ -964,7 +964,7 @@ export function normalizeSettings(
     startMinimized: flag(input.startMinimized, false),
     metricsIntervalMs: integer(input.metricsIntervalMs, 1000, 500, 3600000),
     servicesIntervalMs: integer(input.servicesIntervalMs, 5000, 2000, 3600000),
-    historyPoints: integer(input.historyPoints, 300, 60, 3600),
+    historyPoints: integer(input.historyPoints, 900, 60, 3600),
     notificationsEnabled: flag(input.notificationsEnabled, true),
     alertCooldownMinutes: integer(input.alertCooldownMinutes, 30, 1, 1440),
     vmAlertRules: {

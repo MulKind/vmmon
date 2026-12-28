@@ -152,3 +152,12 @@ it('E5: load, save and partial imports normalize the same way', () => {
   assert.deepEqual(partial.proxy, clean.proxy)
   assert.deepEqual(partial.vmAlertRules, clean.vmAlertRules)
 })
+
+it('E3: new installs keep 900 samples, existing preferences survive', () => {
+  process.env.VMMON_TEST_USERDATA = join(dir, 'fresh')
+  store.load()
+  assert.equal(store.settings.historyPoints, 900)
+  store.setSettings({ historyPoints: 300 })
+  store.load()
+  assert.equal(store.settings.historyPoints, 300)
+})
