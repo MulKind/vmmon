@@ -11,7 +11,8 @@ type TelemetryKey = 'cpu' | 'mem' | 'net' | 'disk'
 const props = defineProps<{
   metrics: Metrics
   samples: Sample[]
-  windowMin: 1 | 5 | 15
+  windowMin: 1 | 5 | 15 | null
+  capacityMinutes: number
   paused: boolean
 }>()
 
@@ -20,6 +21,7 @@ const emit = defineEmits<{
   togglePause: []
 }>()
 
+const windows = [1, 5, 15] as const
 const selected = ref<TelemetryKey>('cpu')
 
 function splitRate(bps: number | null | undefined): { num: string; unit: string } {
@@ -224,10 +226,14 @@ const activeConfig = computed<{
           </span>
         </div>
         <div class="full-controls">
-          <div class="seg">
-            <button :class="{ on: windowMin === 1 }" @click="emit('update:windowMin', 1)">1m</button>
-            <button :class="{ on: windowMin === 5 }" @click="emit('update:windowMin', 5)">5m</button>
-            <button :class="{ on: windowMin === 15 }" @click="emit('update:windowMin', 15)">15m</button>
+          <div class="seg" :title="capacityMinutes < 15 ? '要启用更长的时间窗口，请在设置中增加历史保留点数' : undefined">
+            <button
+              v-for="min in windows"
+              :key="min"
+              :disabled="min > capacityMinutes"
+              :class="{ on: windowMin === min }"
+              @click="emit('update:windowMin', min)"
+            >{{ min }}m</button>
           </div>
           <button class="sm" :class="{ primary: paused }" @click="emit('togglePause')">
             <Icon :name="paused ? 'play' : 'pause'" :size="12" />

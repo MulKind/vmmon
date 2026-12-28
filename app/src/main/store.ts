@@ -1,6 +1,7 @@
 import { app, safeStorage } from 'electron'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
 import { basename, dirname, join } from 'path'
+import { pruneAlertCooldowns } from './notifier'
 import type {
   CloudBillingAccount,
   CloudBillingSummary,
@@ -33,6 +34,8 @@ interface StoreData {
   version: 1
   /** Preserve the prior backup until a clean load and subsequent save. */
   recoveredLists?: boolean
+  /** Local notification state, deliberately outside exported settings. */
+  alertCooldowns?: Record<string, number>
   settings: Settings
   vms: VmConfig[]
   /** stable local tunnel ports per service key so browser origins (and logins) persist */
@@ -44,6 +47,15 @@ interface StoreData {
 }
 
 const SECRET_FIELDS = ['password', 'passphrase', 'agentToken'] as const
+
+function cleanAlertCooldowns(entries: StoreData['alertCooldowns']): Record<string, number> {
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return {}
+  const now = Date.now()
+  const valid = pruneAlertCooldowns(entries, now)
+  // A corrupt future timestamp could otherwise suppress an alert indefinitely.
+  for (const key of Object.keys(valid)) if (valid[key] > now) delete valid[key]
+  return valid
+}
 
 function defaultProxy(): Settings['proxy'] {
   const env = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy
@@ -206,6 +218,7 @@ class Store {
         }
         return out
       }),
+      alertCooldowns: cleanAlertCooldowns(raw.alertCooldowns),
       tunnelPorts: raw.tunnelPorts || {},
       billing: {
         ...d.billing,
@@ -397,6 +410,14 @@ class Store {
 
   get configFile(): string {
     return this.file || join(app.getPath('userData'), 'vmmon-config.json')
+  }
+
+  get alertCooldowns(): Record<string, number> {
+    return { ...this.data.alertCooldowns }
+  }
+
+  setAlertCooldowns(entries: Record<string, number>): void {
+    this.save({ ...this.data, alertCooldowns: { ...entries } })
   }
 
   get settings(): Settings {

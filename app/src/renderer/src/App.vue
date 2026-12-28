@@ -146,7 +146,7 @@ onBeforeUnmount(() => {
         <section v-show="state.activeTab === 'home'" class="home">
           <Overview v-if="state.view === 'overview'" />
           <BillingView v-else-if="state.view === 'billing'" />
-          <VmDetail v-else-if="state.selectedVm" :key="state.selectedVm" :vm-id="state.selectedVm" />
+          <VmDetail v-else-if="state.selectedVm" :key="`${state.selectedVm}:${state.targetRevision[state.selectedVm] ?? 0}`" :vm-id="state.selectedVm" />
         </section>
         <template v-for="t in state.tabs" :key="t.id">
           <TerminalTab v-if="t.tabType === 'terminal'" v-show="state.activeTab === t.id" :tab="t" :active="state.activeTab === t.id" />

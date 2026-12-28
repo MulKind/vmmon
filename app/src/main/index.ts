@@ -184,7 +184,12 @@ function updateTrayMenu(): void {
   }))
 
   const onlineCount = manager.statuses().filter((s) => s.state === 'connected').length
-  const summaries = Object.values(store.cloudBillingSummaries)
+  const accounts = store.cloudBillingAccounts
+  const hasReal = accounts.some((account) => account.mode !== 'demo')
+  const summaries = accounts
+    .filter((account) => !hasReal || account.mode !== 'demo')
+    .map((account) => store.cloudBillingSummaries[account.id])
+    .filter(Boolean)
   const currencyGroups = aggregateMultiCloudByCurrency(summaries)
   const alerts = cloudBillingManager.getAlerts()
   const alertPrefix = alerts.some((a) => a.level === 'critical')
@@ -575,7 +580,7 @@ function registerIpc(): void {
     const res = await cloudBillingManager.saveAccount(incoming)
     if (consumedToken) stagedServiceAccounts.delete(consumedToken)
     updateTrayMenu()
-    return { account: redactCloudBillingAccount(res.account), summary: res.summary }
+    return { account: redactCloudBillingAccount(res.account), summary: res.summary, refreshed: res.refreshed }
   })
 
   ipcMain.handle('cloudBilling:delete', (_e, id: string) => {
@@ -893,6 +898,7 @@ function registerIpc(): void {
     updateTrayMenu()
   })
   manager.on('vm-updated', (vm) => send('vm:config', vm))
+  manager.on('reset', (id: string) => send('vm:reset', id))
   manager.on('info', (id, info) => send('vm:info', id, info))
   manager.on('metrics', (id, m) => send('vm:metrics', id, m))
   manager.on('services', (id, list) => send('vm:services', id, list))
@@ -944,6 +950,8 @@ if (!gotLock) {
     Menu.setApplicationMenu(null)
     hardenSessionPermissions(session.defaultSession)
     store.load()
+    notificationHub.loadCooldowns(store.alertCooldowns)
+    notificationHub.setCooldownPersistence((entries) => store.setAlertCooldowns(entries))
     try {
       syncWindowsStartupLoginItem({
         platform: process.platform,

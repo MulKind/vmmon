@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Service, ServiceHealth, TopProc } from '@shared/types'
 import { EXPECTED_AGENT_VERSION, isAgentOutdated } from '@shared/agentVersion'
-import { state, vmById, goHome, openServiceTab, openTerminalTab, visibleServices, healthCounts, errMsg, toast, type Sample } from '../store'
+import { HISTORY, state, vmById, goHome, openServiceTab, openTerminalTab, visibleServices, healthCounts, errMsg, toast, type Sample } from '../store'
 import {
   CATEGORY_LABEL,
   CONN_COLOR,
@@ -60,6 +60,11 @@ function setSvcView(v: 'list' | 'tile'): void {
 
 // Chart time window (minutes) & pause toggle
 const chartWindowMin = ref<1 | 5 | 15>(5)
+const intervalMs = computed(() => Math.max(500, state.settings?.metricsIntervalMs || 1000))
+const capacityMinutes = computed(() => (state.settings?.historyPoints || HISTORY) * intervalMs.value / 60_000)
+const effectiveWindow = computed(() =>
+  ([15, 5, 1] as const).find((min) => min <= chartWindowMin.value && min <= capacityMinutes.value) ?? null
+)
 const chartPaused = ref(false)
 const frozenHist = ref<Sample[]>([])
 
@@ -74,8 +79,8 @@ function toggleChartPause(): void {
 
 const displayedHist = computed(() => {
   const src = chartPaused.value ? frozenHist.value : hist.value
-  const intervalMs = Math.max(500, state.settings?.metricsIntervalMs || 1000)
-  const maxPts = Math.max(30, Math.round((chartWindowMin.value * 60_000) / intervalMs))
+  if (!effectiveWindow.value) return src
+  const maxPts = Math.ceil((effectiveWindow.value * 60_000) / intervalMs.value)
   return src.length > maxPts ? src.slice(src.length - maxPts) : src
 })
 
@@ -164,6 +169,9 @@ const rawServices = computed(() => state.services[props.vmId] || [])
 const allVisible = computed(() => (showHidden.value ? rawServices.value : visibleServices(props.vmId)))
 const counts = computed(() => healthCounts(props.vmId))
 const issuesCount = computed(() => (counts.value.down || 0) + (counts.value.degraded || 0))
+watch(issuesCount, (count) => {
+  if (!count && healthFilter.value === 'issues') healthFilter.value = 'all'
+})
 
 const categories = computed(() => {
   const s = new Set<string>()
@@ -346,7 +354,8 @@ function toggleServiceDetails(s: Service): void {
           v-if="m"
           :metrics="m"
           :samples="displayedHist"
-          :window-min="chartWindowMin"
+          :window-min="effectiveWindow"
+          :capacity-minutes="capacityMinutes"
           :paused="chartPaused"
           @update:window-min="(v) => (chartWindowMin = v)"
           @toggle-pause="toggleChartPause"
@@ -425,6 +434,7 @@ function toggleServiceDetails(s: Service): void {
         >
           <div class="drawer-resizer" title="拖拽调整宽度" @mousedown="startResizeDrawer" />
           <ServicePanel
+            :active="state.activeTab === 'home'"
             :vm-id="vmId"
             :svc-id="activeSvcId"
             :show-pin="true"

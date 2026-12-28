@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { VmConfig } from '@shared/types'
-import { state, healthCounts, openBilling, refreshVms, errMsg, toast, askConfirm } from '../store'
+import { state, billingTotalAccounts, healthCounts, openBilling, refreshVms, errMsg, toast, askConfirm } from '../store'
 import { fmtMoney } from '../util'
 import VmCard from '../components/VmCard.vue'
 import VmTable from '../components/VmTable.vue'
@@ -77,7 +77,7 @@ const summary = computed(() => {
 
 const multiCloudByCurrency = computed(() => {
   const map = new Map<string, { currency: string; net: number }>()
-  for (const acc of state.cloudBillingAccounts) {
+  for (const acc of billingTotalAccounts.value) {
     const s = state.cloudBillingSummaries[acc.id]
     if (!s) continue
     const cur = (s.currency || acc.currency || 'USD').toUpperCase()
