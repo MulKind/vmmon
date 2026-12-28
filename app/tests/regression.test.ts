@@ -1471,6 +1471,18 @@ describe('round 2 monitoring fixes', () => {
       manager.deleteVm('r05-vm')
     }
   })
+
+  it('passes the chosen agent port to install.sh on first install (R08)', async () => {
+    const mod = (await import('../src/main/manager.ts')) as unknown as {
+      buildAgentInstallCommand: (tmpDir: string, agentPort?: number) => string
+    }
+    assert.equal(typeof mod.buildAgentInstallCommand, 'function')
+    const cmdCustom = mod.buildAgentInstallCommand('/tmp/vmmon.abc123', 19527)
+    assert.match(cmdCustom, /install\.sh' '\/tmp\/vmmon\.abc123\/vmmon_agent\.py' '19527'/)
+    const cmdDefault = mod.buildAgentInstallCommand('/tmp/vmmon.abc123')
+    assert.match(cmdDefault, /install\.sh' '\/tmp\/vmmon\.abc123\/vmmon_agent\.py' '9527'/)
+    assert.throws(() => mod.buildAgentInstallCommand('/tmp/vmmon.abc123', 70000))
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

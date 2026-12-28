@@ -27,6 +27,14 @@ const RECOVERY_CLEAR_COOLDOWN_MS = 5 * 60_000
 const AUTH_RETRY_DELAY_MS = 60_000
 const MAX_KEY_AUTH_RETRIES = 5
 
+export function buildAgentInstallCommand(tmpDir: string, agentPort?: number): string {
+  const port = agentPort === undefined ? 9527 : Math.floor(Number(agentPort))
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`无效的 Agent 端口: ${agentPort}`)
+  }
+  return `if [ "$(id -u)" -eq 0 ]; then sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py' '${port}'; else sudo -n sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py' '${port}'; fi 2>&1`
+}
+
 export function agentDir(): string {
   const candidates = [
     join(process.resourcesPath || '', 'agent'),
@@ -817,7 +825,7 @@ export class VmManager extends EventEmitter {
       }
       log('执行安装脚本…')
       let token = ''
-      const installCmd = `if [ "$(id -u)" -eq 0 ]; then sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py'; else sudo -n sh '${tmpDir}/install.sh' '${tmpDir}/vmmon_agent.py'; fi 2>&1`
+      const installCmd = buildAgentInstallCommand(tmpDir, rt.vm.agentPort)
       const r = await s.exec(installCmd, {
         timeoutMs: 180000,
         onLine: (l) => {

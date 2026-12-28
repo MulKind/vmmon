@@ -4346,10 +4346,13 @@ class AgentState:
 # =====================================================================
 
 
-def load_or_create_config(config_path: str) -> Dict[str, Any]:
+def load_or_create_config(
+    config_path: str, initial_port: Optional[int] = None
+) -> Dict[str, Any]:
     """
     Load config JSON from config_path. If missing, generate one with a random
-    32-byte hex token and mode 0600.
+    32-byte hex token and mode 0600. When creating a new config, an explicit
+    initial_port is validated and persisted; an existing config keeps its port.
     """
     cfg: Dict[str, Any] = {
         "listen": DEFAULT_LISTEN,
@@ -4371,6 +4374,11 @@ def load_or_create_config(config_path: str) -> Dict[str, Any]:
             logger.error("Failed to read config %s: %s", config_path, exc)
             raise
     else:
+        if initial_port is not None:
+            port_num = int(initial_port)
+            if port_num < 1 or port_num > 65535:
+                raise ValueError("Invalid initial port: {}".format(initial_port))
+            cfg["port"] = port_num
         needs_write = True
 
     if not cfg.get("token") or not isinstance(cfg.get("token"), str):
@@ -4607,7 +4615,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     try:
-        config = load_or_create_config(args.config)
+        config = load_or_create_config(args.config, initial_port=args.port)
     except Exception as exc:
         logger.error("Failed to load or create config at %s: %s", args.config, exc)
         return 1
