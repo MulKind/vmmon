@@ -329,3 +329,25 @@ it('E12: demo-only totals remain available until a real account exists, even bef
   overview.stop()
   billing.stop()
 })
+
+it('E13: only reset the issues filter when the last issue clears', async () => {
+  await setupStore()
+  const services = ui.state.services
+  const svc = (health: string) => ({ id: 'one', health }) as typeof services[string][number]
+  services.v = [svc('down')]
+  const { vm, stop } = setupView('views/VmDetail', { vmId: 'v' })
+  vm.healthFilter.value = 'issues'
+  services.v = [svc('degraded')]
+  await vue.nextTick()
+  assert.equal(vm.healthFilter.value, 'issues')
+  services.v = [svc('healthy')]
+  await vue.nextTick()
+  assert.equal(vm.healthFilter.value, 'all')
+  vm.healthFilter.value = 'stopped'
+  services.v = [svc('down')]
+  await vue.nextTick()
+  services.v = [svc('stopped')]
+  await vue.nextTick()
+  assert.equal(vm.healthFilter.value, 'stopped')
+  stop()
+})

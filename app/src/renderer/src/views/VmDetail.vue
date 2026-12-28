@@ -169,6 +169,9 @@ const rawServices = computed(() => state.services[props.vmId] || [])
 const allVisible = computed(() => (showHidden.value ? rawServices.value : visibleServices(props.vmId)))
 const counts = computed(() => healthCounts(props.vmId))
 const issuesCount = computed(() => (counts.value.down || 0) + (counts.value.degraded || 0))
+watch(issuesCount, (count) => {
+  if (!count && healthFilter.value === 'issues') healthFilter.value = 'all'
+})
 
 const categories = computed(() => {
   const s = new Set<string>()
