@@ -203,6 +203,67 @@ describe('refreshAll', () => {
     assert.equal(capped.vouchers.length, 1000)
     assert.ok(capped.warnings.length >= 1)
   })
+
+  it('treats explicit zero debit/credit in Huawei monthly summary consistently across cycles (R06)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      summarizeHuaweiMonthlyBill: (res: Record<string, unknown> | null | undefined, items?: unknown[]) => {
+        gross: number
+        coupon: number
+        discount: number
+        net: number
+      }
+    }
+    assert.equal(typeof mod.summarizeHuaweiMonthlyBill, 'function')
+
+    // Full credit deduction with explicit zero debit/credit (no bill_sums)
+    const fullCredit = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      coupon_amount: 100,
+      debit_amount: 0,
+      credit_amount: 0
+    })
+    assert.equal(fullCredit.gross, 100)
+    assert.equal(fullCredit.coupon, 100)
+    assert.equal(fullCredit.net, 0)
+
+    // Explicit zero net even when coupon_amount is omitted
+    const explicitZeroNoCoupon = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      debit_amount: 0,
+      credit_amount: 0
+    })
+    assert.equal(explicitZeroNoCoupon.net, 0)
+
+    // Partial credit
+    const partial = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      coupon_amount: 30,
+      debit_amount: 70,
+      credit_amount: 0
+    })
+    assert.equal(partial.gross, 100)
+    assert.equal(partial.coupon, 30)
+    assert.equal(partial.net, 70)
+
+    // Missing debit/credit falls back to max(0, gross - coupon)
+    const missingNet = mod.summarizeHuaweiMonthlyBill({
+      total_amount: 100,
+      coupon_amount: 40
+    })
+    assert.equal(missingNet.net, 60)
+
+    // Different measure unit (measure_id = 3 => fen / 100)
+    const inFen = mod.summarizeHuaweiMonthlyBill({
+      measure_id: 3,
+      total_amount: 10000,
+      coupon_amount: 2500,
+      debit_amount: 7500,
+      credit_amount: 0
+    })
+    assert.equal(inFen.gross, 100)
+    assert.equal(inFen.coupon, 25)
+    assert.equal(inFen.net, 75)
+  })
 })
 
 describe('vm and service alerts', () => {

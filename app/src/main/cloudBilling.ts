@@ -895,6 +895,89 @@ function huaweiMeasureScale(measureId: unknown): number {
   return Number(measureId) === 3 ? 0.01 : 1
 }
 
+export interface HuaweiBillItem {
+  cloud_service_type_name?: string
+  service_type_name?: string
+  cloud_service_type_code?: string
+  official_amount?: number
+  discount_amount?: number
+  coupon_amount?: number
+  flexipurchase_coupon_amount?: number
+  cash_amount?: number
+  credit_amount?: number
+  consume_amount?: number
+  measure_id?: number
+}
+
+/**
+ * Shared monthly bill aggregator for Huawei Cloud `/v2/bills/customer-bills/monthly-sum`.
+ * Explicitly distinguishes missing fields from numeric `0` so current and previous cycles
+ * produce identical results for identical inputs.
+ */
+export function summarizeHuaweiMonthlyBill(
+  billRes: Record<string, unknown> | null | undefined,
+  overrideItems?: HuaweiBillItem[]
+): {
+  gross: number
+  coupon: number
+  discount: number
+  net: number
+  byService: { service: string; gross: number; credits: number; net: number }[]
+} {
+  if (!billRes) return { gross: 0, coupon: 0, discount: 0, net: 0, byService: [] }
+  const rootScale = huaweiMeasureScale(billRes.measure_id)
+  const items = overrideItems ?? ((billRes.bill_sums as HuaweiBillItem[]) || [])
+
+  let gross = 0
+  let coupon = 0
+  let discount = 0
+  let net = 0
+  const svcMap = new Map<string, { gross: number; credits: number; net: number }>()
+
+  if (items.length > 0) {
+    for (const it of items) {
+      const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : rootScale
+      const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
+      const official = Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
+      const itemCoupon = Math.max(0, (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
+      const itemDiscount = Math.max(0, num(it.discount_amount) * scale)
+      const hasExplicitNet = it.cash_amount != null || it.credit_amount != null
+      const itemNet = hasExplicitNet
+        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
+        : Math.max(0, consume - itemCoupon)
+      gross += official
+      coupon += itemCoupon
+      discount += itemDiscount
+      net += itemNet
+      const name = it.cloud_service_type_name || it.service_type_name || it.cloud_service_type_code || '其他云服务'
+      const entry = svcMap.get(name) || { gross: 0, credits: 0, net: 0 }
+      entry.gross += official
+      entry.credits += itemCoupon + itemDiscount
+      entry.net += itemNet
+      svcMap.set(name, entry)
+    }
+  } else if (billRes.total_amount != null && num(billRes.total_amount) > 0) {
+    gross = Math.max(0, num(billRes.total_amount) * rootScale)
+    coupon = Math.max(0, (num(billRes.coupon_amount) + num(billRes.cashcoupon_amount)) * rootScale)
+    discount = Math.max(0, num(billRes.discount_amount) * rootScale)
+    const hasExplicitRootNet = billRes.debit_amount != null || billRes.credit_amount != null
+    net = hasExplicitRootNet
+      ? (num(billRes.debit_amount) + num(billRes.credit_amount)) * rootScale
+      : Math.max(0, gross - coupon)
+  }
+
+  const byService = [...svcMap.entries()]
+    .map(([service, v]) => ({
+      service,
+      gross: Number(v.gross.toFixed(2)),
+      credits: Number(v.credits.toFixed(2)),
+      net: Number(v.net.toFixed(2))
+    }))
+    .sort((a, b) => b.gross - a.gross)
+
+  return { gross, coupon, discount, net, byService }
+}
+
 async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
   const cal = billingCalendar(new Date(), CHINA_BILLING)
   const curCycle = cal.month
@@ -933,74 +1016,15 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
     else if (b.account_type === 5 || b.account_type === 3) bonusBalance += amt
   }
 
-  type HwBillItem = {
-    cloud_service_type_name?: string
-    service_type_name?: string
-    cloud_service_type_code?: string
-    official_amount?: number
-    discount_amount?: number
-    coupon_amount?: number
-    flexipurchase_coupon_amount?: number
-    cash_amount?: number
-    credit_amount?: number
-    consume_amount?: number
-    measure_id?: number
-  }
-  const curItems = (curBillRes.bill_sums as HwBillItem[]) || []
-  const prevItems = (prevBillRes?.bill_sums as HwBillItem[]) || []
-  const curRootScale = huaweiMeasureScale(curBillRes.measure_id)
-  const prevRootScale = huaweiMeasureScale(prevBillRes?.measure_id)
-
-  let monthGross = 0
-  let monthCoupon = 0
-  let monthDiscount = 0
-  let monthNet = 0
-  const svcMap = new Map<string, { gross: number; credits: number; net: number }>()
-
-  for (const it of curItems) {
-    const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : curRootScale
-    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
-    const official = Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
-    const coupon = Math.max(0, (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
-    const discount = Math.max(0, num(it.discount_amount) * scale)
-    const net =
-      it.cash_amount != null || it.credit_amount != null
-        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
-        : Math.max(0, consume - coupon)
-    monthGross += official
-    monthCoupon += coupon
-    monthDiscount += discount
-    monthNet += net
-    const name = it.cloud_service_type_name || it.service_type_name || it.cloud_service_type_code || '其他云服务'
-    const entry = svcMap.get(name) || { gross: 0, credits: 0, net: 0 }
-    entry.gross += official
-    entry.credits += coupon + discount
-    entry.net += net
-    svcMap.set(name, entry)
-  }
-
-  // Fallback to root summary fields if bill_sums is empty while root total_amount is present
-  if (curItems.length === 0 && num(curBillRes.total_amount) > 0) {
-    monthGross = num(curBillRes.total_amount) * curRootScale
-    monthCoupon = (num(curBillRes.coupon_amount) + num(curBillRes.cashcoupon_amount)) * curRootScale
-    monthNet = (num(curBillRes.debit_amount) + num(curBillRes.credit_amount)) * curRootScale || Math.max(0, monthGross - monthCoupon)
-  }
-
-  let prevMonthGross = 0
-  let prevMonthNet = 0
-  for (const it of prevItems) {
-    const scale = it.measure_id != null ? huaweiMeasureScale(it.measure_id) : prevRootScale
-    const consume = Math.max(0, num(it.consume_amount ?? it.official_amount) * scale)
-    prevMonthGross += Math.max(consume, num(it.official_amount ?? it.consume_amount) * scale)
-    prevMonthNet +=
-      it.cash_amount != null || it.credit_amount != null
-        ? (num(it.cash_amount) + num(it.credit_amount)) * scale
-        : Math.max(0, consume - (num(it.coupon_amount) + num(it.flexipurchase_coupon_amount)) * scale)
-  }
-  if (prevItems.length === 0 && prevBillRes && num(prevBillRes.total_amount) > 0) {
-    prevMonthGross = num(prevBillRes.total_amount) * prevRootScale
-    prevMonthNet = (num(prevBillRes.debit_amount) + num(prevBillRes.credit_amount)) * prevRootScale || prevMonthGross
-  }
+  const curSum = summarizeHuaweiMonthlyBill(curBillRes)
+  const prevSum = summarizeHuaweiMonthlyBill(prevBillRes)
+  const monthGross = curSum.gross
+  const monthCoupon = curSum.coupon
+  const monthDiscount = curSum.discount
+  const monthNet = curSum.net
+  const prevMonthGross = prevSum.gross
+  const prevMonthNet = prevSum.net
+  const byService = curSum.byService
 
   type HwCoupon = {
     coupon_id?: string
@@ -1050,15 +1074,6 @@ async function fetchHuaweiAccountSummary(acc: CloudBillingAccount): Promise<Clou
   const dailyBurnRate7d = monthGross / dayOfMonth
   const availablePool = totalCreditRemaining + cashBalance
   const estimatedRunwayDays = dailyBurnRate7d > 0.01 && availablePool > 0 ? Math.floor(availablePool / dailyBurnRate7d) : null
-
-  const byService = [...svcMap.entries()]
-    .map(([service, v]) => ({
-      service,
-      gross: Number(v.gross.toFixed(2)),
-      credits: Number(v.credits.toFixed(2)),
-      net: Number(v.net.toFixed(2))
-    }))
-    .sort((a, b) => b.gross - a.gross)
 
   return finalizeSummary(acc, {
     fetchedAt: Date.now(),
