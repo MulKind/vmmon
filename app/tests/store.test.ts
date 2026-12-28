@@ -85,3 +85,39 @@ it('R01: do not restore a locked key after explicit clear or account change', ()
     assert.equal(disk().cloudBillingAccounts[0].gcpServiceAccountJson, undefined)
   }
 })
+
+it('R02: wrong collection types restore the backup instead of running migration', () => {
+  for (const bad of [{ vms: {} }, { cloudBillingAccounts: null }, { cloudBillingAccounts: {} }]) {
+    load({ ...legacy, ...bad })
+    assert.equal(store.vms[0]?.id, 'v')
+    assert.equal(store.cloudBillingAccounts.length, 0)
+    assert.equal(disk(file + '.bak').vms[0].id, 'v')
+  }
+})
+
+it('C4: salvage newer entries, deduplicate damaged copies and keep the backup after save/reload', () => {
+  const before = disk(file + '.bak')
+  load({ vms: [null, { ...vm, name: 'new' }, { id: 0 }], cloudBillingAccounts: [false, { id: 'good' }] })
+  store.load()
+  assert.deepEqual(store.vms.map(v => v.name), ['new'])
+  assert.deepEqual(store.cloudBillingAccounts.map(a => a.id), ['good'])
+  assert.match(store.configWarnings.join(' '), /3/)
+  assert.equal(readdirSync(dir).filter(f => f.includes('.corrupt-')).length, 1)
+  assert.deepEqual(disk(file + '.bak'), before)
+  store.setTunnelPort('v|s', 21000)
+  store.load()
+  assert.equal(store.vms[0].name, 'new')
+  assert.deepEqual(disk(file + '.bak'), before)
+  store.setSettings(store.settings)
+  store.load()
+  assert.equal(disk(file + '.bak').vms[0].name, 'new')
+})
+
+it('C4: construction failure retries the backup without carrying locked secrets across attempts', () => {
+  stub.__decryptFails = true
+  load({ vms: [{ ...vm, password: 'enc:RXRlc3Q=' }], billing: { creditGrants: {} } })
+  assert.equal(store.vms[0]?.name, 'A')
+  store.setSettings(store.settings)
+  assert.equal(disk().vms[0].password, undefined)
+  assert.match(store.configWarnings.join(' '), /恢复/)
+})
