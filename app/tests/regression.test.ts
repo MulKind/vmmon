@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ssh2 from 'ssh2'
+import type { CloudBillingSummary } from '@shared/types'
 
 const dir = mkdtempSync(join(tmpdir(), 'vmmon-'))
 process.env.VMMON_TEST_USERDATA = dir
@@ -363,6 +364,234 @@ describe('refreshAll', () => {
         }),
       /tencent page 2 failed/
     )
+  })
+
+  it('computes AWS RECORD_TYPE gross/credit/refund, multi-month credit waterfall, baselineDate, and NextPageToken cap (C3)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      computeAwsDailyQueryStart: (acc: unknown, cal: unknown) => string
+      fetchAwsCeAllPages: (
+        req: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>,
+        payload: Record<string, unknown>,
+        maxPages?: number
+      ) => Promise<unknown[]>
+      buildAwsSummaryFromCeResponses: (
+        acc: unknown,
+        cal: unknown,
+        dailyResults: unknown[],
+        svcResults: unknown[]
+      ) => CloudBillingSummary
+    }
+    assert.equal(typeof mod.buildAwsSummaryFromCeResponses, 'function')
+
+    const cal = (signers as never as { billingCalendar: (d: Date, o: number) => Record<string, unknown> }).billingCalendar(
+      new Date('2026-12-27T12:00:00Z'),
+      0
+    )
+
+    // Query start: grant without baselineDate goes back 13 months (2025-11-01)
+    assert.equal(
+      mod.computeAwsDailyQueryStart({ creditGrants: [{ id: 'g1', name: 'Promo', totalAmount: 100 }] }, cal),
+      '2025-11-01'
+    )
+    // Query start: grant with baselineDate uses earliest baselineDate
+    assert.equal(
+      mod.computeAwsDailyQueryStart(
+        { creditGrants: [{ id: 'g1', name: 'Promo', totalAmount: 100, baselineDate: '2026-06-15' }] },
+        cal
+      ),
+      '2026-06-15'
+    )
+
+    // Recorded-style CE response:
+    // - Nov 10: Usage 40, Credit -40 (net 0)
+    // - Dec 05: Usage 20, SavingsPlanNegation -5 (net gross 15), Credit -5, Refund -10 (net 0)
+    // - Dec 10: Usage 10, Credit -10 (net 0)
+    // - Dec 20: Usage 25, Credit -25 (net 0)
+    const dailyResults = [
+      {
+        TimePeriod: { Start: '2026-11-10' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '40', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-40', Unit: 'USD' } } }
+        ]
+      },
+      {
+        TimePeriod: { Start: '2026-12-05' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '20', Unit: 'USD' } } },
+          { Keys: ['SavingsPlanNegation'], Metrics: { UnblendedCost: { Amount: '-5', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-5', Unit: 'USD' } } },
+          { Keys: ['Refund'], Metrics: { UnblendedCost: { Amount: '-10', Unit: 'USD' } } }
+        ]
+      },
+      {
+        TimePeriod: { Start: '2026-12-10' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '10', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-10', Unit: 'USD' } } }
+        ]
+      },
+      {
+        TimePeriod: { Start: '2026-12-20' },
+        Groups: [
+          { Keys: ['Usage'], Metrics: { UnblendedCost: { Amount: '25', Unit: 'USD' } } },
+          { Keys: ['Credit'], Metrics: { UnblendedCost: { Amount: '-25', Unit: 'USD' } } }
+        ]
+      }
+    ]
+    const svcResults = [
+      {
+        TimePeriod: { Start: '2026-12-01' },
+        Groups: [
+          { Keys: ['Amazon EC2', 'Usage'], Metrics: { UnblendedCost: { Amount: '55', Unit: 'USD' } } },
+          { Keys: ['Amazon EC2', 'SavingsPlanNegation'], Metrics: { UnblendedCost: { Amount: '-5', Unit: 'USD' } } },
+          { Keys: ['Amazon EC2', 'Credit'], Metrics: { UnblendedCost: { Amount: '-40', Unit: 'USD' } } },
+          { Keys: ['Amazon EC2', 'Refund'], Metrics: { UnblendedCost: { Amount: '-10', Unit: 'USD' } } }
+        ]
+      }
+    ]
+
+    // 1. Month fully paid by credit + refund, SavingsPlanNegation netted before clamping
+    const acc40plus5 = {
+      id: 'aws-1',
+      name: 'AWS Test',
+      provider: 'aws',
+      mode: 'api',
+      currency: 'USD',
+      awsAccessKeyId: 'AKIAEXAMPLE',
+      autoRefreshMinutes: 720,
+      creditGrants: [{ id: 'g1', name: 'AWS Credit', totalAmount: 100 }]
+    }
+    const summaryAll = mod.buildAwsSummaryFromCeResponses(acc40plus5, cal, dailyResults, svcResults)
+    assert.equal(summaryAll.monthGrossCost, 50) // 15 + 10 + 25
+    assert.equal(summaryAll.monthPromoDeduction, 40) // 5 + 10 + 25
+    assert.equal(summaryAll.monthOtherDiscounts, 10) // Refund
+    assert.equal(summaryAll.monthNetCost, 0)
+    assert.equal(summaryAll.prevMonthGrossCost, 40)
+    assert.equal(summaryAll.prevMonthNetCost, 0)
+    // Total credits across Nov (40) + Dec (40) = 80 used, 20 remaining
+    assert.equal(summaryAll.totalCreditUsed, 80)
+    assert.equal(summaryAll.totalCreditRemaining, 20)
+    // dailyTrend only contains dates within the 30-day window (not Nov 10)
+    assert.equal(summaryAll.dailyTrend.some((d) => d.date === '2026-11-10'), false)
+    assert.equal(summaryAll.byService[0].service, 'Amazon EC2')
+    assert.equal(summaryAll.byService[0].gross, 50)
+    assert.equal(summaryAll.byService[0].net, 0)
+
+    // 2. Exact 40 + 5 example => 55 remaining
+    const summary40and5 = mod.buildAwsSummaryFromCeResponses(acc40plus5, cal, dailyResults.slice(0, 2), svcResults)
+    assert.equal(summary40and5.totalCreditUsed, 45)
+    assert.equal(summary40and5.totalCreditRemaining, 55)
+
+    // 3. Baseline in the middle of December (2026-12-15) only deducts Dec 20 (25), leaving 75
+    const accMidMonth = {
+      ...acc40plus5,
+      creditGrants: [{ id: 'g1', name: 'Mid Dec', totalAmount: 100, baselineDate: '2026-12-15' }]
+    }
+    const summaryMid = mod.buildAwsSummaryFromCeResponses(accMidMonth, cal, dailyResults, svcResults)
+    assert.equal(summaryMid.totalCreditUsed, 25)
+    assert.equal(summaryMid.totalCreditRemaining, 75)
+
+    // 4. NextPageToken capped at 5 pages: throws if a 6th page is still signalled
+    let pageCalls = 0
+    await assert.rejects(
+      () =>
+        mod.fetchAwsCeAllPages(async () => {
+          pageCalls++
+          return { ResultsByTime: [], NextPageToken: `tok-${pageCalls}` }
+        }, {}),
+      /分页|5 页|NextPageToken/
+    )
+    assert.equal(pageCalls, 5)
+  })
+
+  it('estimates Azure credit usage from baselineDate, splits >12m ranges, and follows nextLink (C3)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      splitDateRangeMonths: (startIso: string, endIso: string, maxMonths?: number) => { from: string; to: string }[]
+      fetchAzurePagedQuery: (
+        runPage: (url: string, body?: Record<string, unknown>) => Promise<Record<string, unknown>>,
+        firstUrl: string,
+        payload: Record<string, unknown>
+      ) => Promise<{ columns: { name: string }[]; rows: unknown[][] }>
+      buildAzureSummaryFromRows: (
+        acc: unknown,
+        cal: unknown,
+        dailyColumns: { name: string }[],
+        dailyRows: unknown[][],
+        svcColumns: { name: string }[],
+        svcRows: unknown[][]
+      ) => CloudBillingSummary
+    }
+    assert.equal(typeof mod.splitDateRangeMonths, 'function')
+
+    // Split > 12-month period into <= 12-month chunks
+    const chunks = mod.splitDateRangeMonths('2025-06-15', '2026-12-27', 12)
+    assert.equal(chunks.length, 2)
+    assert.deepEqual(chunks[0], { from: '2025-06-15', to: '2026-06-14' })
+    assert.deepEqual(chunks[1], { from: '2026-06-15', to: '2026-12-27' })
+
+    // Follow nextLink across pages
+    const urls: string[] = []
+    const paged = await mod.fetchAzurePagedQuery(
+      async (url) => {
+        urls.push(url)
+        if (urls.length === 1) {
+          return {
+            properties: {
+              columns: [{ name: 'PreTaxCost' }, { name: 'UsageDate' }],
+              rows: [[10, 20261201]],
+              nextLink: 'https://management.azure.com/next-page-2'
+            }
+          }
+        }
+        return {
+          properties: {
+            columns: [{ name: 'PreTaxCost' }, { name: 'UsageDate' }],
+            rows: [[15, 20261202]]
+          }
+        }
+      },
+      'https://management.azure.com/query',
+      {}
+    )
+    assert.deepEqual(urls, ['https://management.azure.com/query', 'https://management.azure.com/next-page-2'])
+    assert.equal(paged.rows.length, 2)
+
+    // Azure credit deduction with vs without baselineDate
+    const cal = (signers as never as { billingCalendar: (d: Date, o: number) => Record<string, unknown> }).billingCalendar(
+      new Date('2026-12-27T12:00:00Z'),
+      0
+    )
+    const dailyCols = [{ name: 'PreTaxCost' }, { name: 'UsageDate' }, { name: 'Currency' }]
+    const dailyRows = [
+      [30, 20261110, 'USD'],
+      [40, 20261120, 'USD'],
+      [5, 20261205, 'USD']
+    ]
+    const accAzure = {
+      id: 'az-1',
+      name: 'Azure Test',
+      provider: 'azure',
+      mode: 'api',
+      currency: 'USD',
+      azureSubscriptionId: '00000000-0000-0000-0000-000000000000',
+      autoRefreshMinutes: 360,
+      creditGrants: [
+        { id: 'g-base', name: 'Student Credit', totalAmount: 100, baselineDate: '2026-11-15' },
+        { id: 'g-nobase', name: 'Unanchored Credit', totalAmount: 50 }
+      ]
+    }
+    const azSum = mod.buildAzureSummaryFromRows(accAzure, cal, dailyCols, dailyRows, [], [])
+    const gBase = azSum.grantsBreakdown.find((g) => g.id === 'g-base')!
+    const gNoBase = azSum.grantsBreakdown.find((g) => g.id === 'g-nobase')!
+    assert.equal(gBase.used, 45) // 40 (Nov 20) + 5 (Dec 05); Nov 10 ignored
+    assert.equal(gBase.remaining, 55)
+    assert.equal(gNoBase.used, 0) // no baselineDate -> no deduction
+    assert.equal(gNoBase.remaining, 50)
+    assert.ok(azSum.warnings.some((w) => w.includes('估算')))
+    assert.ok(azSum.warnings.some((w) => w.includes('校准起始日')))
+    // dailyTrend stays capped to 30-day window
+    assert.equal(azSum.dailyTrend.some((d) => d.date === '2026-11-10'), false)
   })
 })
 
