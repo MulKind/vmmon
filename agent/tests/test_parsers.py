@@ -1312,6 +1312,42 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
         self.assertEqual([s["id"] for s in dup_svcs], ["manual:shared"])
         self.assertTrue(any("manual:shared" in m for m in logs2.output))
 
+    def test_d3_agent_action_timeout_is_50s_with_clear_timeout_message(self) -> None:
+        import socket as _sock
+        import subprocess as _sub
+
+        st = self._state()
+        # 1. Docker action uses 50s timeout and returns clear message on timeout
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "_request", return_value=(204, {}, b"")
+        ) as req_ok:
+            code, body = st.perform_service_action("docker:web", "restart")
+            self.assertEqual(code, 200)
+            self.assertTrue(body["ok"])
+            self.assertEqual(req_ok.call_args[1]["timeout"], 50.0)
+
+        with mock.patch.object(st.docker, "is_available", return_value=True), mock.patch.object(
+            st.docker, "_request", side_effect=_sock.timeout("timed out")
+        ):
+            code, body = st.perform_service_action("docker:web", "restart")
+            self.assertGreaterEqual(code, 500)
+            self.assertIn("仍在后台执行", body["error"])
+            self.assertIn("状态", body["error"])
+
+        # 2. systemd action uses 50s timeout and returns clear message on TimeoutExpired
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run_ok:
+            code, body = st.perform_service_action("systemd:nginx", "restart")
+            self.assertEqual(code, 200)
+            self.assertEqual(run_ok.call_args[1]["timeout"], 50.0)
+
+        with mock.patch(
+            "subprocess.run", side_effect=_sub.TimeoutExpired(cmd=["systemctl"], timeout=50.0)
+        ):
+            code, body = st.perform_service_action("systemd:nginx", "restart")
+            self.assertGreaterEqual(code, 500)
+            self.assertIn("仍在后台执行", body["error"])
+            self.assertIn("状态", body["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

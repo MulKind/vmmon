@@ -50,6 +50,8 @@ DEFAULT_CONFIG_PATH = "/etc/vmmon-agent/config.json"
 DEFAULT_LISTEN = "127.0.0.1"
 DEFAULT_PORT = 9527
 DEFAULT_CHECK_INTERVAL = 10
+ACTION_TIMEOUT_SEC = 50.0
+ACTION_TIMEOUT_MSG = "操作等待超时（50s），任务可能仍在后台执行，服务状态将在稍后自动更新"
 WEB_PROBE_NEG_TTL = 60.0
 DOCKER_SOCK_PATH = "/var/run/docker.sock"
 
@@ -2217,7 +2219,7 @@ class DockerClient:
             return (False, "Invalid action")
         safe_id = urllib.parse.quote(container_id, safe="")
         status, _, data = self._request(
-            "POST", "/containers/{}/{}".format(safe_id, action), timeout=25.0
+            "POST", "/containers/{}/{}".format(safe_id, action), timeout=ACTION_TIMEOUT_SEC
         )
         # 204 = success, 304 = already in desired state
         if status in (200, 204, 304):
@@ -4227,6 +4229,9 @@ class AgentState:
                 if ok:
                     return (200, {"ok": True, "output": output})
                 return (500, {"error": output or "docker action failed"})
+            except (socket.timeout, TimeoutError):
+                self.refresh_event.set()
+                return (504, {"error": ACTION_TIMEOUT_MSG})
             except Exception as exc:
                 return (500, {"error": str(exc)})
 
@@ -4243,7 +4248,7 @@ class AgentState:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     universal_newlines=True,
-                    timeout=25.0,
+                    timeout=ACTION_TIMEOUT_SEC,
                 )
                 self.refresh_event.set()
                 output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -4253,6 +4258,9 @@ class AgentState:
                     500,
                     {"error": output or "systemctl {} failed".format(action)},
                 )
+            except subprocess.TimeoutExpired:
+                self.refresh_event.set()
+                return (504, {"error": ACTION_TIMEOUT_MSG})
             except Exception as exc:
                 return (500, {"error": str(exc)})
 
