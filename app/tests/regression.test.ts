@@ -1611,6 +1611,66 @@ describe('round 2 monitoring fixes', () => {
       sshd.close()
     }
   })
+
+  it('persists alert cooldowns across restarts and prunes entries older than 24h (E6)', async () => {
+    const mod = (await import('../src/main/notifier.ts')) as unknown as {
+      NotificationHub: new () => {
+        notify: (ev: unknown, opts?: { force?: boolean; now?: number }) => boolean
+        loadCooldowns: (entries: Record<string, number> | null | undefined, now?: number) => void
+        exportCooldowns: (now?: number) => Record<string, number>
+        setCooldownPersistence: (fn: ((m: Record<string, number>) => void) | null) => void
+        clearCooldownKey: (key: string) => void
+      }
+      pruneAlertCooldowns: (entries: Record<string, number>, now?: number) => Record<string, number>
+    }
+    assert.equal(typeof mod.pruneAlertCooldowns, 'function')
+
+    const t0 = 1_700_000_000_000
+    const DAY = 24 * 3600_000
+    let persisted: Record<string, number> = {}
+
+    // Session 1: send a billing alert and persist cooldowns
+    const hub1 = new mod.NotificationHub()
+    hub1.setCooldownPersistence((m) => {
+      persisted = { ...m }
+    })
+    const alertEv = {
+      key: 'billing:acc1:202612:budget-over',
+      level: 'critical',
+      source: 'billing',
+      title: 'Over budget',
+      body: 'Over budget',
+      cooldownMs: DAY
+    }
+    assert.equal(hub1.notify(alertEv, { now: t0 }), true)
+    assert.equal(persisted[alertEv.key], t0)
+
+    // Session 2 (simulated app restart 2h later): loads persisted map + an expired (>24h) entry
+    const hub2 = new mod.NotificationHub()
+    hub2.setCooldownPersistence((m) => {
+      persisted = { ...m }
+    })
+    hub2.loadCooldowns(
+      {
+        ...persisted,
+        'billing:old:202611:budget-warn': t0 - DAY - 1000 // older than 24h -> must be pruned
+      },
+      t0 + 2 * 3600_000
+    )
+    const exported = hub2.exportCooldowns(t0 + 2 * 3600_000)
+    assert.equal(exported[alertEv.key], t0)
+    assert.equal(exported['billing:old:202611:budget-warn'], undefined)
+
+    // Active alert within 24h stays suppressed after restart
+    assert.equal(hub2.notify(alertEv, { now: t0 + 2 * 3600_000 }), false)
+    // After 24h elapses, it notifies again and updates persisted timestamp
+    assert.equal(hub2.notify(alertEv, { now: t0 + DAY + 1000 }), true)
+    assert.equal(persisted[alertEv.key], t0 + DAY + 1000)
+
+    // Clearing exact key also updates persisted map
+    hub2.clearCooldownKey(alertEv.key)
+    assert.equal(persisted[alertEv.key], undefined)
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {
