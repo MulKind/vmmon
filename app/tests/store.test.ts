@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { parseImportBundle } from '../src/main/coreLogic.ts'
 import { store } from '../src/main/store.ts'
 
 const stub = globalThis as { __decryptFails?: boolean }
@@ -120,4 +121,34 @@ it('C4: construction failure retries the backup without carrying locked secrets 
   store.setSettings(store.settings)
   assert.equal(disk().vms[0].password, undefined)
   assert.match(store.configWarnings.join(' '), /恢复/)
+})
+
+it('E5: load, save and partial imports normalize the same way', () => {
+  const malformed = {
+    metricsIntervalMs: '', servicesIntervalMs: -1, historyPoints: 99999, alertCooldownMinutes: ' ',
+    proxy: { type: 'bad', host: '  example.invalid ', port: 70000 },
+    vmAlertRules: { cpuThreshold: '', memThreshold: 4, diskThreshold: 110, enabled: 'false' }
+  }
+  load({ settings: malformed })
+  const clean = store.settings
+  assert.equal(clean.metricsIntervalMs, 1000)
+  assert.equal(clean.servicesIntervalMs, 2000)
+  assert.equal(clean.historyPoints, 3600)
+  assert.equal(clean.alertCooldownMinutes, 30)
+  assert.equal(clean.proxy.host, 'example.invalid')
+  assert.equal(clean.proxy.port, 65535)
+  assert.notEqual(clean.proxy.type, 'bad')
+  assert.deepEqual(clean.vmAlertRules, {
+    enabled: false, cpuThreshold: 90, memThreshold: 10, diskThreshold: 100,
+    alertOnOffline: true, alertOnServiceDown: true
+  })
+  load({})
+  const imported = parseImportBundle(JSON.stringify({ schema: 'vmmon-export-v1', settings: malformed }))
+  assert.deepEqual(store.setSettings(imported.settings!), clean)
+  assert.deepEqual(disk().settings, clean)
+  const partial = store.setSettings({ metricsIntervalMs: Infinity, alertCooldownMinutes: 2000 })
+  assert.equal(partial.alertCooldownMinutes, 1440)
+  assert.equal(partial.metricsIntervalMs, 1000)
+  assert.deepEqual(partial.proxy, clean.proxy)
+  assert.deepEqual(partial.vmAlertRules, clean.vmAlertRules)
 })

@@ -10,7 +10,7 @@ import type {
   VmConfig
 } from '@shared/types'
 import {
-  DEFAULT_VM_ALERT_RULES,
+  normalizeSettings,
   mergeBillingSecrets,
   mergeVmSecrets,
   redactBilling,
@@ -62,20 +62,7 @@ function defaultProxy(): Settings['proxy'] {
 function defaults(): StoreData {
   return {
     version: 1,
-    settings: {
-      proxy: defaultProxy(),
-      allowDirectFallback: false,
-      browserUseProxy: true,
-      closeToTray: true,
-      launchAtLogin: false,
-      startMinimized: false,
-      metricsIntervalMs: 1000,
-      servicesIntervalMs: 5000,
-      historyPoints: 300,
-      notificationsEnabled: true,
-      alertCooldownMinutes: 30,
-      vmAlertRules: { ...DEFAULT_VM_ALERT_RULES }
-    },
+    settings: normalizeSettings({}, defaultProxy()),
     vms: [],
     tunnelPorts: {},
     billing: {
@@ -208,12 +195,7 @@ class Store {
     const data: StoreData = {
       ...d,
       ...raw,
-      settings: {
-        ...d.settings,
-        ...raw.settings,
-        proxy: { ...d.settings.proxy, ...raw.settings?.proxy },
-        vmAlertRules: { ...DEFAULT_VM_ALERT_RULES, ...raw.settings?.vmAlertRules }
-      },
+      settings: normalizeSettings(raw.settings ?? {}, d.settings.proxy),
       vms: (raw.vms || []).map((vm) => {
         const out: VmConfig = sanitizeVmHost({ ...vm })
         for (const f of SECRET_FIELDS) {
@@ -421,8 +403,16 @@ class Store {
     return this.data.settings
   }
 
-  setSettings(s: Settings): void {
-    this.save({ ...this.data, settings: s })
+  setSettings(s: Partial<Settings>): Settings {
+    const old = this.data.settings
+    const settings = normalizeSettings({
+      ...old,
+      ...s,
+      proxy: { ...old.proxy, ...s.proxy },
+      vmAlertRules: { ...old.vmAlertRules!, ...s.vmAlertRules }
+    }, defaultProxy())
+    this.save({ ...this.data, settings })
+    return settings
   }
 
   get vms(): VmConfig[] {

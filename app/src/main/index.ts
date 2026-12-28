@@ -28,7 +28,6 @@ import {
   buildRedactedExportBundle,
   buildSafeKeyFilename,
   compareSemver,
-  DEFAULT_VM_ALERT_RULES,
   EXPECTED_AGENT_VERSION,
   isAllowedGcpConsoleSessionUrl,
   isSafeHttpUrl,
@@ -689,9 +688,9 @@ function registerIpc(): void {
 
   ipcMain.handle('settings:save', async (_e, s: Settings) => {
     const old = store.settings
-    store.setSettings(s)
-    await applySettingsSideEffects(old, s)
-    return s
+    const cleaned = store.setSettings(s)
+    await applySettingsSideEffects(old, cleaned)
+    return cleaned
   })
 
   ipcMain.handle('settings:testNotify', () => {
@@ -763,17 +762,7 @@ function registerIpc(): void {
 
     if (bundle.settings) {
       const oldSettings = store.settings
-      const mergedSettings: Settings = {
-        ...oldSettings,
-        ...bundle.settings,
-        proxy: { ...oldSettings.proxy, ...(bundle.settings.proxy || {}) },
-        vmAlertRules: {
-          ...DEFAULT_VM_ALERT_RULES,
-          ...(oldSettings.vmAlertRules || {}),
-          ...(bundle.settings.vmAlertRules || {})
-        }
-      }
-      store.setSettings(mergedSettings)
+      const mergedSettings = store.setSettings(bundle.settings)
       await applySettingsSideEffects(oldSettings, mergedSettings)
     }
 
