@@ -1193,3 +1193,57 @@ export function parseImportBundle(rawJson: string): {
   const settings = obj.settings && typeof obj.settings === 'object' ? (obj.settings as Partial<Settings>) : undefined
   return { settings, vms, cloudBillingAccounts }
 }
+
+// ---------- Windows Login Item Migration (B7/B8) ----------
+
+export interface LoginItemCall {
+  openAtLogin: boolean
+  name?: string
+  path?: string
+  args?: string[]
+}
+
+/**
+ * Resolve the executable path to register in Windows Run key, preferring the real
+ * portable wrapper exe over Electron's temporary extraction directory.
+ */
+export function resolveLoginItemPath(execPath: string, portableExecPath?: string): string {
+  return portableExecPath || execPath
+}
+
+/**
+ * Migrate Windows login-item registry entry after B8 changed the AppUserModelId to
+ * `com.klind.vmmon`. Only runs for packaged builds on Windows:
+ * 1. Removes the legacy `electron.app.<name>` entry (case-insensitive in HKCU\...\Run).
+ * 2. If `launchAtLogin` is enabled, re-registers under the current AppUserModelId and path.
+ */
+export function syncWindowsStartupLoginItem(opts: {
+  platform: string
+  isPackaged: boolean
+  appName: string
+  execPath: string
+  portableExecPath?: string
+  settings: Pick<Settings, 'launchAtLogin' | 'startMinimized'>
+  setLoginItemSettings: (s: LoginItemCall) => void
+}): void {
+  if (opts.platform !== 'win32' || !opts.isPackaged) return
+  const legacyNames: string[] = []
+  const addLegacy = (name: string): void => {
+    if (!name) return
+    if (!legacyNames.some((n) => n.toLowerCase() === name.toLowerCase())) {
+      legacyNames.push(name)
+    }
+  }
+  addLegacy(`electron.app.${opts.appName}`)
+  addLegacy('electron.app.vmmon')
+  for (const name of legacyNames) {
+    opts.setLoginItemSettings({ openAtLogin: false, name })
+  }
+  if (opts.settings.launchAtLogin) {
+    opts.setLoginItemSettings({
+      openAtLogin: true,
+      path: resolveLoginItemPath(opts.execPath, opts.portableExecPath),
+      args: opts.settings.startMinimized ? ['--minimized'] : []
+    })
+  }
+}

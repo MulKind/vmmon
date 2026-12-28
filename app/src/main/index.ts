@@ -32,7 +32,9 @@ import {
   EXPECTED_AGENT_VERSION,
   isAllowedGcpConsoleSessionUrl,
   isSafeHttpUrl,
-  parseImportBundle
+  parseImportBundle,
+  resolveLoginItemPath,
+  syncWindowsStartupLoginItem
 } from './coreLogic'
 import { aggregateMultiCloudByCurrency } from './cloudSigners'
 import { manager } from './manager'
@@ -516,7 +518,7 @@ async function applySettingsSideEffects(old: Settings, next: Settings): Promise<
     try {
       app.setLoginItemSettings({
         openAtLogin: Boolean(next.launchAtLogin),
-        path: process.env.PORTABLE_EXECUTABLE_FILE ?? process.execPath,
+        path: resolveLoginItemPath(process.execPath, process.env.PORTABLE_EXECUTABLE_FILE),
         args: next.startMinimized ? ['--minimized'] : []
       })
     } catch (err) {
@@ -953,6 +955,19 @@ if (!gotLock) {
     Menu.setApplicationMenu(null)
     hardenSessionPermissions(session.defaultSession)
     store.load()
+    try {
+      syncWindowsStartupLoginItem({
+        platform: process.platform,
+        isPackaged: app.isPackaged,
+        appName: app.getName(),
+        execPath: process.execPath,
+        portableExecPath: process.env.PORTABLE_EXECUTABLE_FILE,
+        settings: store.settings,
+        setLoginItemSettings: (s) => app.setLoginItemSettings(s)
+      })
+    } catch (err) {
+      console.warn('[settings] startup login item sync failed:', (err as Error).message)
+    }
     notificationHub.setConfigProvider(() => ({
       enabled: store.settings.notificationsEnabled !== false,
       defaultCooldownMs: Math.max(1, store.settings.alertCooldownMinutes ?? 30) * 60_000

@@ -14,6 +14,7 @@ const { store } = await import('../src/main/store.ts')
 const { manager } = await import('../src/main/manager.ts')
 const { azureTokenCacheKey, cloudBillingManager } = await import('../src/main/cloudBilling.ts')
 const { notificationHub } = await import('../src/main/notifier.ts')
+const { syncWindowsStartupLoginItem } = await import('../src/main/coreLogic.ts')
 const signers = await import('../src/main/cloudSigners.ts')
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -377,6 +378,75 @@ describe('ssh auth failure handling (B5)', () => {
       manager.deleteVm('b5-key')
       sshd.close()
     }
+  })
+})
+
+describe('windows startup login item migration (B7/B8)', () => {
+  it('does nothing when unpackaged or not on Windows', () => {
+    const calls: unknown[] = []
+    const setLoginItemSettings = (s: unknown): void => {
+      calls.push(s)
+    }
+    syncWindowsStartupLoginItem({
+      platform: 'win32',
+      isPackaged: false,
+      appName: 'vmmon',
+      execPath: 'C:\\dev\\electron.exe',
+      settings: { launchAtLogin: true, startMinimized: false },
+      setLoginItemSettings
+    })
+    syncWindowsStartupLoginItem({
+      platform: 'darwin',
+      isPackaged: true,
+      appName: 'vmmon',
+      execPath: '/Applications/VMMon.app',
+      settings: { launchAtLogin: true, startMinimized: false },
+      setLoginItemSettings
+    })
+    assert.equal(calls.length, 0)
+  })
+
+  it('removes the legacy Run entry and re-registers with portable/current path only when launchAtLogin is on', () => {
+    const offCalls: unknown[] = []
+    syncWindowsStartupLoginItem({
+      platform: 'win32',
+      isPackaged: true,
+      appName: 'vmmon',
+      execPath: 'C:\\Temp\\VMMon.exe',
+      portableExecPath: 'D:\\Tools\\VMMon-Portable.exe',
+      settings: { launchAtLogin: false, startMinimized: true },
+      setLoginItemSettings: (s) => offCalls.push(s)
+    })
+    assert.deepEqual(offCalls, [{ openAtLogin: false, name: 'electron.app.vmmon' }])
+
+    const portableCalls: unknown[] = []
+    syncWindowsStartupLoginItem({
+      platform: 'win32',
+      isPackaged: true,
+      appName: 'VMMon',
+      execPath: 'C:\\Temp\\VMMon.exe',
+      portableExecPath: 'D:\\Tools\\VMMon-Portable.exe',
+      settings: { launchAtLogin: true, startMinimized: true },
+      setLoginItemSettings: (s) => portableCalls.push(s)
+    })
+    assert.deepEqual(portableCalls, [
+      { openAtLogin: false, name: 'electron.app.VMMon' },
+      { openAtLogin: true, path: 'D:\\Tools\\VMMon-Portable.exe', args: ['--minimized'] }
+    ])
+
+    const installedCalls: unknown[] = []
+    syncWindowsStartupLoginItem({
+      platform: 'win32',
+      isPackaged: true,
+      appName: 'vmmon',
+      execPath: 'C:\\Program Files\\VMMon\\VMMon.exe',
+      settings: { launchAtLogin: true, startMinimized: false },
+      setLoginItemSettings: (s) => installedCalls.push(s)
+    })
+    assert.deepEqual(installedCalls, [
+      { openAtLogin: false, name: 'electron.app.vmmon' },
+      { openAtLogin: true, path: 'C:\\Program Files\\VMMon\\VMMon.exe', args: [] }
+    ])
   })
 })
 
