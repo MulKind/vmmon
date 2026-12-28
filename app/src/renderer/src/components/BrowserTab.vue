@@ -435,7 +435,7 @@ onBeforeUnmount(() => {
       </div>
 
       <aside v-if="tab.svcId && showSide" class="side">
-        <ServicePanel :vm-id="tab.vmId" :svc-id="tab.svcId" compact hide-open @override-saved="reopenFromSettings" />
+        <ServicePanel :active="active" :vm-id="tab.vmId" :svc-id="tab.svcId" compact hide-open @override-saved="reopenFromSettings" />
       </aside>
     </div>
   </div>

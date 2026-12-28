@@ -425,6 +425,7 @@ function toggleServiceDetails(s: Service): void {
         >
           <div class="drawer-resizer" title="拖拽调整宽度" @mousedown="startResizeDrawer" />
           <ServicePanel
+            :active="state.activeTab === 'home'"
             :vm-id="vmId"
             :svc-id="activeSvcId"
             :show-pin="true"

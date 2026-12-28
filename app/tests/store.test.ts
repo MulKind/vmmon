@@ -161,3 +161,67 @@ it('E3: new installs keep 900 samples, existing preferences survive', () => {
   store.load()
   assert.equal(store.settings.historyPoints, 300)
 })
+
+// Run actual Vue setup functions with reactive props and controlled IPC, without mounting an Electron window.
+import * as vue from 'vue'
+import { parse, compileScript } from 'vue/compiler-sfc'
+import ts from 'typescript'
+import * as ui from '../src/renderer/src/store.ts'
+
+function setupView(name: string, props: Record<string, unknown>, api = {}, overrides = {}) {
+  const file = new URL('../src/renderer/src/' + name + '.vue', import.meta.url)
+  const { descriptor } = parse(readFileSync(file, 'utf8'), { filename: file.pathname })
+  const script = compileScript(descriptor, { id: 'test' })
+  const js = ts.transpileModule(script.content, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+  }).outputText
+  const scope = vue.effectScope()
+  const modules: Record<string, unknown> = {
+    vue: { ...vue, onMounted() {}, onBeforeUnmount: vue.onScopeDispose },
+    '../store': { ...ui, ...overrides },
+    'echarts/core': { use() {} }
+  }
+  const exports: Record<string, any> = {}
+  const run = new Function('exports', 'require', 'window', 'localStorage', js)
+  run(exports, (id: string) => modules[id] ?? {}, { api }, { getItem: () => null })
+  const vm = scope.run(() => exports.default.setup(props, { expose() {}, emit() {} }))
+  return { vm, stop: () => scope.stop(), template: descriptor.template!.content }
+}
+
+it('R09: ignore late successes and errors, skip busy and hidden automatic log requests', async (ctx) => {
+  ctx.mock.timers.enable({ apis: ['setInterval'] })
+  const props = vue.reactive({ vmId: 'v', svcId: 'a', active: true })
+  const calls: ReturnType<typeof Promise.withResolvers<string[]>>[] = []
+  const { vm, stop } = setupView('components/ServicePanel', props, {
+    logs() {
+      const call = Promise.withResolvers<string[]>()
+      calls.push(call)
+      return call.promise
+    }
+  })
+  ctx.after(stop)
+  vm.tab.value = 'logs'
+  vm.autoLogs.value = true
+  await vue.nextTick()
+  props.svcId = 'b'
+  await vue.nextTick()
+  props.vmId = 'other'
+  await vue.nextTick()
+  assert.equal(calls.length, 3)
+  ctx.mock.timers.tick(3000)
+  assert.equal(calls.length, 3)
+  calls[2].resolve(['current'])
+  await vue.nextTick()
+  calls[1].reject(new Error('stale'))
+  calls[0].resolve(['old'])
+  await vue.nextTick()
+  assert.deepEqual(vm.logs.value, ['current'])
+  ctx.mock.timers.tick(3000)
+  assert.equal(calls.length, 4)
+  vm.tab.value = 'settings'
+  await vue.nextTick()
+  calls[3].resolve(['hidden'])
+  ctx.mock.timers.tick(6000)
+  assert.equal(calls.length, 4)
+  assert.deepEqual(vm.logs.value, ['current'])
+})

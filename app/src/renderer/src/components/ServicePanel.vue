@@ -7,7 +7,7 @@ import Icon from './Icon.vue'
 import { CATEGORY_LABEL, HEALTH_COLOR, HEALTH_LABEL, SOURCE_LABEL, fmtBytes, fmtDuration, fmtPct } from '../util'
 
 const props = withDefaults(
-  defineProps<{ vmId: string; svcId: string; compact?: boolean; hideOpen?: boolean; showPin?: boolean; pinned?: boolean }>(),
+  defineProps<{ vmId: string; svcId: string; active: boolean; compact?: boolean; hideOpen?: boolean; showPin?: boolean; pinned?: boolean }>(),
   { compact: false, hideOpen: false, showPin: false, pinned: false }
 )
 const emit = defineEmits<{ close: []; togglePin: []; overrideSaved: [] }>()
@@ -21,7 +21,9 @@ const logBox = ref<HTMLDivElement>()
 const autoLogs = ref(false)
 const logQuery = ref('')
 const logErrorsOnly = ref(false)
-let logTimer: ReturnType<typeof setInterval> | null = null
+const logsVisible = computed(() => props.active && tab.value === 'logs')
+let logRequest = 0
+let loadingLogs = false
 
 const filteredLogs = computed(() => {
   const q = logQuery.value.trim().toLowerCase()
@@ -39,10 +41,9 @@ function resetOv(): void {
   Object.assign(ov, { openMode: 'tunnel', ...o })
 }
 resetOv()
-watch(() => props.svcId, () => {
+watch([() => props.vmId, () => props.svcId], () => {
   resetOv()
   logs.value = []
-  if (tab.value === 'logs') void loadLogs()
 })
 
 async function act(a: 'start' | 'stop' | 'restart'): Promise<void> {
@@ -68,27 +69,39 @@ async function act(a: 'start' | 'stop' | 'restart'): Promise<void> {
 }
 
 async function loadLogs(forceScroll = false): Promise<void> {
+  if (!logsVisible.value || (!forceScroll && loadingLogs)) return
+  const { vmId, svcId } = props
+  const request = ++logRequest
+  const current = () => request === logRequest && logsVisible.value && props.vmId === vmId && props.svcId === svcId
+  loadingLogs = true
   const box = logBox.value
   const wasNearBottom = forceScroll || !box || box.scrollHeight - box.scrollTop - box.clientHeight < 40
   try {
-    logs.value = await window.api.logs(props.vmId, props.svcId, 300)
+    const lines = await window.api.logs(vmId, svcId, 300)
+    if (!current()) return
+    logs.value = lines
     await nextTick()
-    if (wasNearBottom && logBox.value) {
+    if (current() && wasNearBottom && logBox.value) {
       logBox.value.scrollTop = logBox.value.scrollHeight
     }
   } catch (e) {
-    logs.value = ['加载日志失败: ' + errMsg(e)]
+    if (current()) logs.value = ['加载日志失败: ' + errMsg(e)]
+  } finally {
+    if (request === logRequest) loadingLogs = false
   }
 }
 
-watch(tab, (t) => {
-  if (t === 'logs') void loadLogs(true)
+watch([logsVisible, () => props.vmId, () => props.svcId], () => {
+  logRequest++
+  loadingLogs = false
+  if (logsVisible.value) void loadLogs(true)
 })
-watch(autoLogs, (on) => {
-  if (logTimer) clearInterval(logTimer)
-  logTimer = on ? setInterval(() => void loadLogs(), 3000) : null
+watch([logsVisible, autoLogs], ([visible, auto], _, onCleanup) => {
+  if (!visible || !auto) return
+  const timer = setInterval(() => void loadLogs(), 3000)
+  onCleanup(() => clearInterval(timer))
 })
-onBeforeUnmount(() => logTimer && clearInterval(logTimer))
+onBeforeUnmount(() => { logRequest++ })
 
 async function saveOv(): Promise<void> {
   const clean: ServiceOverride = {}
