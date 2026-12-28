@@ -1657,19 +1657,21 @@ def _resolve_web_for_fingerprint(
     if not ports:
         return {"port": default_port, "scheme": scheme, "path": path}
 
-    # Normalize port items into (container_port, host_port)
+    # Normalize TCP port items into (container_port, host_port), ignoring UDP listeners
     port_pairs: List[Tuple[int, int]] = []
     for p in ports:
         if isinstance(p, int):
             port_pairs.append((p, p))
         elif isinstance(p, dict):
+            if str(p.get("proto") or "tcp").lower() != "tcp":
+                continue
             c_port = int(p.get("port") or p.get("host_port") or 0)
             h_port = int(p.get("host_port") or p.get("port") or 0)
             if c_port > 0 and h_port > 0:
                 port_pairs.append((c_port, h_port))
 
     if not port_pairs:
-        return {"port": default_port, "scheme": scheme, "path": path}
+        return None
 
     # Special handling for portainer (9443 https vs 9000 http)
     if fp["kind"] == "portainer":
@@ -1688,12 +1690,20 @@ def _resolve_web_for_fingerprint(
         if h_port == default_port:
             return {"port": h_port, "scheme": scheme, "path": path}
 
-    # If 443 is exposed on a web server, or single port is exposed
+    # If 443 is exposed on a web server
     for c_port, h_port in port_pairs:
         if c_port == 443 and scheme == "http":
             return {"port": h_port, "scheme": "https", "path": path}
 
-    return {"port": port_pairs[0][1], "scheme": scheme, "path": path}
+    if len(port_pairs) == 1:
+        return {"port": port_pairs[0][1], "scheme": scheme, "path": path}
+
+    # Probe skips database/cache categories (e.g. Elasticsearch/ClickHouse/InfluxDB), so keep first TCP port there
+    if fp.get("category") in ("database", "cache"):
+        return {"port": port_pairs[0][1], "scheme": scheme, "path": path}
+
+    # Multiple non-default TCP ports: defer to the HTTP/HTTPS probe to identify the actual web port
+    return None
 
 
 def strip_image_tag(image: str) -> str:
@@ -3545,6 +3555,10 @@ class AgentState:
                 if is_system_systemd_unit(unit_name) and is_failed:
                     category = "system"
 
+                # Do not probe a fingerprint's default port when the systemd unit owns no TCP listener
+                has_tcp_port = any(str(p.get("proto") or "tcp").lower() == "tcp" for p in unit_ports)
+                web = fp["web"] if has_tcp_port else None
+
                 results.append(
                     {
                         "id": "systemd:{}".format(unit_name),
@@ -3556,7 +3570,7 @@ class AgentState:
                         "status": status,
                         "health": "unknown",
                         "ports": unit_ports,
-                        "web": fp["web"],
+                        "web": web,
                         "check": None,
                         "uptime": uptime,
                         "container": None,

@@ -1124,6 +1124,84 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
             after = {s["name"]: s["health"] for s in st.get_services()["services"]}
             self.assertEqual(after, svcs)
 
+    def test_systemd_without_tcp_port_has_no_web_endpoint_and_is_not_down(self) -> None:
+        st = self._state()
+        list_res = mock.Mock(returncode=0, stdout="1panel-agent.service loaded active running 1Panel Agent\n", stderr="")
+        show_res = mock.Mock(
+            returncode=0,
+            stdout="Id=1panel-agent.service\nMainPID=0\nActiveState=active\nSubState=running\nActiveEnterTimestampMonotonic=0\n",
+            stderr="",
+        )
+        with mock.patch.object(st.docker, "is_available", return_value=False), mock.patch.object(
+            st, "_scan_listening_sockets", return_value=[]
+        ), mock.patch("os.path.isdir", return_value=True), mock.patch(
+            "subprocess.run", side_effect=[list_res, show_res]
+        ):
+            svcs = st.discover_services_once()
+            self.assertEqual(len(svcs), 1)
+            self.assertEqual(svcs[0]["id"], "systemd:1panel-agent")
+            self.assertIsNone(svcs[0]["web"])
+            st.run_health_checks_once()
+            after = st.get_services()["services"][0]
+            self.assertEqual(after["health"], "healthy")
+
+    def test_resolve_web_ignores_udp_and_defers_ambiguous_multi_port_to_probe(self) -> None:
+        # Only UDP ports -> None
+        fp_udp_only = vmmon_agent.match_fingerprint(
+            image="lscr.io/linuxserver/qbittorrent:latest",
+            ports=[{"port": 6881, "host_port": 6881, "proto": "udp", "bind": "0.0.0.0"}],
+        )
+        self.assertIsNone(fp_udp_only["web"])
+
+        # UDP peer port + single TCP web port -> uses the single TCP port
+        fp_udp_and_one_tcp = vmmon_agent.match_fingerprint(
+            image="lscr.io/linuxserver/qbittorrent:latest",
+            ports=[
+                {"port": 6881, "host_port": 6881, "proto": "udp", "bind": "0.0.0.0"},
+                {"port": 8090, "host_port": 8090, "proto": "tcp", "bind": "0.0.0.0"},
+            ],
+        )
+        self.assertEqual(fp_udp_and_one_tcp["web"]["port"], 8090)
+
+        # Multiple non-default TCP ports -> None so probe finds the real HTTP port (8090)
+        ports_multi = [
+            {"port": 6881, "host_port": 6881, "proto": "tcp", "bind": "0.0.0.0"},
+            {"port": 8090, "host_port": 8090, "proto": "tcp", "bind": "0.0.0.0"},
+        ]
+        fp_multi = vmmon_agent.match_fingerprint(
+            image="lscr.io/linuxserver/qbittorrent:latest",
+            ports=ports_multi,
+        )
+        self.assertIsNone(fp_multi["web"])
+
+        st = self._state()
+        svc = {
+            "id": "docker:qb",
+            "category": "app",
+            "source": "docker",
+            "web": None,
+            "ports": ports_multi,
+        }
+        def fake_http(scheme, port, path="/", host="127.0.0.1", timeout=3.0):
+            if scheme == "http" and port == 8090:
+                return {"ok": True, "code": 200, "latency_ms": 5.0}
+            return {"ok": False, "code": None, "latency_ms": 1.0}
+
+        with mock.patch.object(vmmon_agent, "probe_http_endpoint", side_effect=fake_http):
+            _, chk, probed = st._probe_single_service(svc)
+        self.assertTrue(chk["ok"])
+        self.assertEqual(probed[("docker:qb", 8090)][0]["port"], 8090)
+
+        # Database with multiple non-default TCP ports keeps first TCP port (probe skips database/cache)
+        fp_es = vmmon_agent.match_fingerprint(
+            image="elasticsearch:8",
+            ports=[
+                {"port": 19200, "host_port": 19200, "proto": "tcp", "bind": "127.0.0.1"},
+                {"port": 19300, "host_port": 19300, "proto": "tcp", "bind": "127.0.0.1"},
+            ],
+        )
+        self.assertEqual(fp_es["web"]["port"], 19200)
+
 
 if __name__ == "__main__":
     unittest.main()
