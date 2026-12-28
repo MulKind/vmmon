@@ -1233,6 +1233,79 @@ describe('round 2 monitoring fixes', () => {
       manager.deleteVm('r04-vm')
     }
   })
+
+  it('keeps metrics fast (< 1.5s) while two 4s actions run sequentially without starving sockets (D3)', async () => {
+    const { AgentClient } = await import('../src/main/agent.ts')
+    let inFlightActions = 0
+    let maxConcurrentActions = 0
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url?.includes('/action')) {
+        inFlightActions++
+        maxConcurrentActions = Math.max(maxConcurrentActions, inFlightActions)
+        setTimeout(() => {
+          inFlightActions--
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, output: 'done' }))
+        }, 4000)
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ts: 123, cpu: { percent: 10 } }))
+    })
+    await listen(server)
+    store.load()
+    const client = new AgentClient(port(server), 'tok')
+    try {
+      // 1. Direct AgentClient check: two 4s POSTs must NOT block GET /api/v1/metrics
+      const p1 = client.post('/api/v1/services/a/action', { action: 'restart' }, 10000)
+      const p2 = client.post('/api/v1/services/b/action', { action: 'restart' }, 10000)
+      await sleep(100)
+      const t0 = Date.now()
+      const m = await client.get<{ ts: number }>('/api/v1/metrics', 1500)
+      const elapsed = Date.now() - t0
+      assert.equal(m.ts, 123)
+      assert.ok(elapsed < 1500, `metrics took ${elapsed}ms while actions ran`)
+      assert.equal(maxConcurrentActions, 1, 'POST action agent must keep maxSockets = 1')
+
+      // 2. VmManager.action serialization check (using a fast stub agent on a runtime)
+      manager.saveVm(vm({ id: 'd3-vm', name: 'd3-vm', kind: 'ssh', host: '127.0.0.1', port: 9 }))
+      const rt = manager.rt('d3-vm') as unknown as { stop: () => void; agent: unknown }
+      rt.stop()
+      const order: string[] = []
+      let activeMgrActions = 0
+      let maxMgrActions = 0
+      rt.agent = {
+        destroy: () => {},
+        post: async (path: string) => {
+          activeMgrActions++
+          maxMgrActions = Math.max(maxMgrActions, activeMgrActions)
+          order.push('start:' + path)
+          await sleep(60)
+          order.push('end:' + path)
+          activeMgrActions--
+          return { ok: true, output: '' }
+        }
+      }
+      await Promise.all([
+        manager.action('d3-vm', 'svc1', 'restart'),
+        manager.action('d3-vm', 'svc2', 'stop')
+      ])
+      assert.equal(maxMgrActions, 1, 'VmManager.action must run actions for one VM sequentially')
+      assert.deepEqual(order, [
+        'start:/api/v1/services/svc1/action',
+        'end:/api/v1/services/svc1/action',
+        'start:/api/v1/services/svc2/action',
+        'end:/api/v1/services/svc2/action'
+      ])
+      manager.deleteVm('d3-vm')
+
+      client.destroy()
+      await Promise.allSettled([p1, p2])
+    } finally {
+      client.destroy()
+      server.close()
+    }
+  })
 })
 
 describe('windows startup login item migration (B7/B8)', () => {

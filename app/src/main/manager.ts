@@ -504,6 +504,7 @@ class VmRuntime {
 
 export class VmManager extends EventEmitter {
   private rts = new Map<string, VmRuntime>()
+  private actionQueues = new Map<string, Promise<unknown>>()
   /** origins (host:port) for which TLS errors are accepted (our own tunnels to self-signed panels) */
   trustedOrigins = new Set<string>()
 
@@ -626,17 +627,26 @@ export class VmManager extends EventEmitter {
   }
 
   async action(vmId: string, svcId: string, action: 'start' | 'stop' | 'restart'): Promise<{ ok: boolean; output: string }> {
-    const rt = this.rt(vmId)
-    let res: { ok: boolean; output: string }
-    if (rt.vm.kind === 'demo') {
-      demo.demoAction(vmId, svcId, action)
-      res = { ok: true, output: '' }
-    } else {
-      if (!rt.agent) throw new Error('Agent 未连接')
-      res = await rt.agent.post(`/api/v1/services/${encodeURIComponent(svcId)}/action`, { action }, 60000)
+    const prev = this.actionQueues.get(vmId) || Promise.resolve()
+    const run = async (): Promise<{ ok: boolean; output: string }> => {
+      const rt = this.rt(vmId)
+      let res: { ok: boolean; output: string }
+      if (rt.vm.kind === 'demo') {
+        demo.demoAction(vmId, svcId, action)
+        res = { ok: true, output: '' }
+      } else {
+        if (!rt.agent) throw new Error('Agent 未连接')
+        res = await rt.agent.post(`/api/v1/services/${encodeURIComponent(svcId)}/action`, { action }, 60000)
+      }
+      setTimeout(() => void rt.pollServices(), 800)
+      return res
     }
-    setTimeout(() => void rt.pollServices(), 800)
-    return res
+    const next = prev.catch(() => {}).then(run)
+    const tail = next.finally(() => {
+      if (this.actionQueues.get(vmId) === tail) this.actionQueues.delete(vmId)
+    })
+    this.actionQueues.set(vmId, tail)
+    return next
   }
 
   async top(vmId: string): Promise<TopProc[]> {
