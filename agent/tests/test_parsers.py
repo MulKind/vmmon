@@ -1312,6 +1312,20 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
         self.assertEqual([s["id"] for s in dup_svcs], ["manual:shared"])
         self.assertTrue(any("manual:shared" in m for m in logs2.output))
 
+    def test_f5_manual_service_conflict_logged_once_across_cycles(self) -> None:
+        st_dup = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"id": "manual:shared", "name": "One", "port": 8080},
+                {"id": "manual:shared", "name": "Two", "port": 8081},
+            ],
+        })
+        with mock.patch.object(vmmon_agent.logger, "error") as mock_err:
+            st_dup._discover_manual_services()
+            st_dup._discover_manual_services()
+            st_dup._discover_manual_services()
+        self.assertEqual(mock_err.call_count, 1)
+
     def test_d3_agent_action_timeout_is_50s_with_clear_timeout_message(self) -> None:
         import socket as _sock
         import subprocess as _sub

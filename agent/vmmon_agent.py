@@ -2481,6 +2481,7 @@ class AgentState:
         self._cached_tcp_listen_count: int = 0
         self._known_systemd_units: Optional[set] = None
         self._process_name_map: Dict[Tuple[str, int], str] = {}
+        self._logged_manual_conflicts: set = set()
         self._health_check_cache: Dict[str, Dict[str, Any]] = {}
         # B6 & B7: Cache of HTTP probe results with monotonic timestamp (for negative TTL) and service instance fingerprints
         self._probed_web_cache: Dict[Tuple[str, int], Tuple[Optional[Dict[str, Any]], float]] = {}
@@ -3898,6 +3899,7 @@ class AgentState:
                 continue
 
         used_ids: set = set(existing_ids or ())
+        current_conflicts: set = set()
         for entry in parsed_entries:
             try:
                 raw_name = entry["raw_name"]
@@ -3913,12 +3915,16 @@ class AgentState:
 
                 if explicit_id:
                     if explicit_id in used_ids:
-                        logger.error(
-                            "Duplicate or conflicting explicit manual_services id %r (name=%r, port=%d); skipping",
-                            explicit_id,
-                            raw_name,
-                            port,
-                        )
+                        conflict_key = (explicit_id, raw_name, port)
+                        current_conflicts.add(conflict_key)
+                        if conflict_key not in self._logged_manual_conflicts:
+                            self._logged_manual_conflicts.add(conflict_key)
+                            logger.error(
+                                "Duplicate or conflicting explicit manual_services id %r (name=%r, port=%d); skipping",
+                                explicit_id,
+                                raw_name,
+                                port,
+                            )
                         continue
                     service_id = explicit_id
                 else:
@@ -3977,6 +3983,7 @@ class AgentState:
                 logger.debug("Error building manual service: %s", exc)
                 continue
 
+        self._logged_manual_conflicts.intersection_update(current_conflicts)
         return results
 
     # -----------------------------------------------------------------
