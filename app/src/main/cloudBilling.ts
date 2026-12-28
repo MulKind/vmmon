@@ -2166,12 +2166,13 @@ export class CloudBillingManager extends EventEmitter {
   }
 
   deleteAccount(id: string): void {
+    // R03: Persist deletion first; if disk write fails, keep timers, alerts, and inflight state intact
+    store.deleteCloudBillingAccount(id)
     this.clearAccountTimer(id)
     this.inflight.delete(id)
     this.saveSeqs.set(id, (this.saveSeqs.get(id) || 0) + 1)
     this.commitVersions.set(id, (this.commitVersions.get(id) || 0) + 1)
     this.alertsByAccount.delete(id)
-    store.deleteCloudBillingAccount(id)
     notificationHub.clearCooldown(`billing:${id}:`)
     this.emit('alerts', this.getAlerts())
     this.emit('deleted', id)

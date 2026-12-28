@@ -4,6 +4,8 @@ Unit tests for VMMon Agent pure parsers, fingerprint engine, health classificati
 and HTTP API handler. Runnable on Windows & Linux with Python 3.7+.
 """
 
+import contextlib
+import io
 import json
 import os
 import struct
@@ -1325,6 +1327,41 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
             st_dup._discover_manual_services()
             st_dup._discover_manual_services()
         self.assertEqual(mock_err.call_count, 1)
+
+    def test_r08_initial_port_used_on_first_create_and_preserved_on_existing_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Default install without --port uses 9527
+            cfg_default = os.path.join(td, "default.json")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = vmmon_agent.main(["--config", cfg_default, "--print-token"])
+            self.assertEqual(rc, 0)
+            with open(cfg_default, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["port"], 9527)
+
+            # 2. First install with custom --port 19527 persists 19527 in config.json
+            cfg_custom = os.path.join(td, "custom.json")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = vmmon_agent.main(["--config", cfg_custom, "--port", "19527", "--print-token"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(len(buf2.getvalue().strip()) >= 32)
+            with open(cfg_custom, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["port"], 19527)
+
+            # 3. Existing config keeps its port even if --port is passed on upgrade
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                rc3 = vmmon_agent.main(["--config", cfg_custom, "--port", "20000", "--print-token"])
+            self.assertEqual(rc3, 0)
+            with open(cfg_custom, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["port"], 19527)
+
+            # 4. Out-of-range port on first install fails cleanly
+            cfg_bad = os.path.join(td, "bad.json")
+            rc4 = vmmon_agent.main(["--config", cfg_bad, "--port", "70000", "--print-token"])
+            self.assertNotEqual(rc4, 0)
+            self.assertFalse(os.path.exists(cfg_bad))
 
     def test_d3_agent_action_timeout_is_50s_with_clear_timeout_message(self) -> None:
         import socket as _sock

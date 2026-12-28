@@ -66,9 +66,25 @@ fi
 chmod 0755 "${INSTALL_DIR}/vmmon_agent.py"
 
 # 4. Create or validate config (/etc/vmmon-agent/config.json, mode 0600)
+# Optional 2nd arg (or VMMON_PORT) sets the initial port on first install; existing config keeps its port.
+AGENT_PORT="${2:-${VMMON_PORT:-}}"
 mkdir -p "${CONFIG_DIR}"
 chmod 0700 "${CONFIG_DIR}"
-TOKEN="$("${PYTHON_BIN}" "${INSTALL_DIR}/vmmon_agent.py" --config "${CONFIG_FILE}" --print-token)"
+if [ -n "${AGENT_PORT}" ]; then
+    case "${AGENT_PORT}" in
+        *[!0-9]*|"")
+            echo "Error: invalid agent port '${AGENT_PORT}' (must be 1..65535)." >&2
+            exit 1
+            ;;
+    esac
+    if [ "${AGENT_PORT}" -lt 1 ] || [ "${AGENT_PORT}" -gt 65535 ]; then
+        echo "Error: invalid agent port '${AGENT_PORT}' (must be 1..65535)." >&2
+        exit 1
+    fi
+    TOKEN="$("${PYTHON_BIN}" "${INSTALL_DIR}/vmmon_agent.py" --config "${CONFIG_FILE}" --port "${AGENT_PORT}" --print-token)"
+else
+    TOKEN="$("${PYTHON_BIN}" "${INSTALL_DIR}/vmmon_agent.py" --config "${CONFIG_FILE}" --print-token)"
+fi
 chmod 0600 "${CONFIG_FILE}"
 
 # 5. Install systemd unit (use detected PYTHON_BIN instead of hardcoding /usr/bin/python3)

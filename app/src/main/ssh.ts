@@ -165,7 +165,8 @@ export class SshSession extends EventEmitter {
 
   constructor(vm: VmConfig) {
     super()
-    this.vm = vm
+    // R03: Work on a copy so internal updates (e.g. hostFingerprint) never mutate shared store objects
+    this.vm = { ...vm }
     this.forwardMode =
       vm.forwardMode === 'direct' ? 'direct-tcpip' : vm.forwardMode === 'exec-relay' ? 'exec-relay' : 'unknown'
   }
@@ -311,7 +312,7 @@ export class SshSession extends EventEmitter {
         // Never retry direct vs proxy on authentication failure or SSH host key mismatch
         if (
           (lastErr as { level?: string })?.level === 'client-authentication' ||
-          /authentication methods failed|主机公钥指纹不匹配/i.test(lastErr.message)
+          /authentication methods failed|主机公钥指纹不匹配|二次验证/i.test(lastErr.message)
         ) {
           break
         }
@@ -333,7 +334,15 @@ export class SshSession extends EventEmitter {
     }
     this.rawSock = sock
     let mismatchError: Error | null = null
+    let secondFactorError: Error | null = null
     let pendingPin: string | null = null
+
+    const mark2faUnsupported = (): void => {
+      secondFactorError = Object.assign(new Error('该服务器要求二次验证，暂不支持'), {
+        level: 'client-authentication',
+        code: 'SSH_2FA_UNSUPPORTED'
+      })
+    }
 
     const cfg: ConnectConfig = {
       sock,
@@ -361,6 +370,20 @@ export class SshSession extends EventEmitter {
         if (!vm.privateKeyPath) throw new Error('未设置私钥文件')
         cfg.privateKey = readFileSync(vm.privateKeyPath)
         if (vm.passphrase) cfg.passphrase = vm.passphrase
+        let keyTried = false
+        cfg.authHandler = (_authsLeft, partialSuccess, next) => {
+          if (partialSuccess) {
+            mark2faUnsupported()
+            next(false as never)
+            return
+          }
+          if (keyTried) {
+            next(false as never)
+            return
+          }
+          keyTried = true
+          next('publickey')
+        }
       } else if (vm.authType === 'password') {
         cfg.password = vm.password
         cfg.tryKeyboard = true
@@ -368,7 +391,12 @@ export class SshSession extends EventEmitter {
         // (prefer 'password', else 'keyboard-interactive') so a wrong password is never sent twice.
         let queriedNone = false
         let passwordMethodTried = false
-        cfg.authHandler = (authsLeft, _partialSuccess, next) => {
+        cfg.authHandler = (authsLeft, partialSuccess, next) => {
+          if (partialSuccess) {
+            mark2faUnsupported()
+            next(false as never)
+            return
+          }
           if (!queriedNone) {
             queriedNone = true
             next('none')
@@ -395,6 +423,20 @@ export class SshSession extends EventEmitter {
         }
       } else {
         cfg.agent = process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : process.env.SSH_AUTH_SOCK
+        let agentTried = false
+        cfg.authHandler = (_authsLeft, partialSuccess, next) => {
+          if (partialSuccess) {
+            mark2faUnsupported()
+            next(false as never)
+            return
+          }
+          if (agentTried) {
+            next(false as never)
+            return
+          }
+          agentTried = true
+          next('agent')
+        }
       }
     } catch (e) {
       sock.destroy()
@@ -409,7 +451,7 @@ export class SshSession extends EventEmitter {
         if (!settled) {
           settled = true
           sock.destroy()
-          reject(mismatchError || e)
+          reject(mismatchError || secondFactorError || e)
         } else {
           console.warn(`[ssh ${vm.name}]`, e.message)
         }
@@ -418,7 +460,7 @@ export class SshSession extends EventEmitter {
         if (!settled) {
           settled = true
           sock.destroy()
-          reject(mismatchError || new Error('SSH 连接在握手完成前已关闭'))
+          reject(mismatchError || secondFactorError || new Error('SSH 连接在握手完成前已关闭'))
         }
       })
       client.once('ready', () => {
