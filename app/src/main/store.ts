@@ -340,22 +340,22 @@ class Store {
   }
 
   /** Encrypt a live secret, or write the preserved ciphertext back if it still belongs to the same endpoint. */
-  private secretForDisk(plain: string | undefined, key: string, binding: string): string | undefined {
-    if (plain) {
-      this.undecrypted.delete(key)
-      return encrypt(plain)
-    }
+  private secretForDisk(retained: typeof this.undecrypted, plain: string | undefined, key: string, binding: string): string | undefined {
+    if (plain) return encrypt(plain)
     const kept = this.undecrypted.get(key)
-    return kept && kept.binding === binding ? kept.raw : undefined
+    if (!kept || kept.binding !== binding) return undefined
+    retained.set(key, kept)
+    return kept.raw
   }
 
-  private save(data: StoreData = this.data): void {
+  private save(data: StoreData): void {
     if (this.saveBlockedReason) throw new Error(this.saveBlockedReason)
+    const retained: typeof this.undecrypted = new Map()
     const out: StoreData = {
       ...data,
       vms: data.vms.map((vm) => {
         const c: VmConfig = { ...vm }
-        for (const f of SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `vm:${vm.id}:${f}`, vmBinding(vm))
+        for (const f of SECRET_FIELDS) c[f] = this.secretForDisk(retained, c[f], `vm:${vm.id}:${f}`, vmBinding(vm))
         return c
       }),
       billing: {
@@ -366,13 +366,15 @@ class Store {
       },
       cloudBillingAccounts: (data.cloudBillingAccounts || []).map((acc) => {
         const c: CloudBillingAccount = { ...acc }
-        for (const f of CLOUD_SECRET_FIELDS) c[f] = this.secretForDisk(c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
+        for (const f of CLOUD_SECRET_FIELDS) c[f] = this.secretForDisk(retained, c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
         return c
       })
     }
     const tmp = this.file + '.tmp'
     writeFileSync(tmp, JSON.stringify(out, null, 2), { encoding: 'utf8', mode: 0o600 })
     renameSync(tmp, this.file)
+    this.data = data
+    this.undecrypted = retained
     try {
       chmodSync(this.file, 0o600)
     } catch {
@@ -393,8 +395,7 @@ class Store {
   }
 
   setSettings(s: Settings): void {
-    this.data.settings = s
-    this.save()
+    this.save({ ...this.data, settings: s })
   }
 
   get vms(): VmConfig[] {
@@ -413,18 +414,19 @@ class Store {
     const existing = this.getVm(vm.id)
     const merged = mergeVmSecrets(vm, existing)
     const i = this.data.vms.findIndex((v) => v.id === merged.id)
-    if (i >= 0) this.data.vms[i] = merged
-    else this.data.vms.push(merged)
-    this.save()
+    const vms = [...this.data.vms]
+    if (i >= 0) vms[i] = merged
+    else vms.push(merged)
+    this.save({ ...this.data, vms })
     return merged
   }
 
   patchVm(id: string, patch: Partial<VmConfig>): VmConfig | undefined {
     const vm = this.getVm(id)
     if (!vm) return undefined
-    Object.assign(vm, patch)
-    this.save()
-    return vm
+    const updated = { ...vm, ...patch }
+    this.save({ ...this.data, vms: this.data.vms.map((v) => v === vm ? updated : v) })
+    return updated
   }
 
   tunnelPortsForVm(id: string): number[] {
@@ -436,10 +438,9 @@ class Store {
   }
 
   deleteVm(id: string): void {
-    this.data.vms = this.data.vms.filter((v) => v.id !== id)
-    for (const k of Object.keys(this.data.tunnelPorts)) if (k.startsWith(id + '|')) delete this.data.tunnelPorts[k]
-    for (const f of SECRET_FIELDS) this.undecrypted.delete(`vm:${id}:${f}`)
-    this.save()
+    const tunnelPorts = { ...this.data.tunnelPorts }
+    for (const k of Object.keys(tunnelPorts)) if (k.startsWith(id + '|')) delete tunnelPorts[k]
+    this.save({ ...this.data, vms: this.data.vms.filter((v) => v.id !== id), tunnelPorts })
   }
 
   getTunnelPort(key: string): number | undefined {
@@ -447,8 +448,7 @@ class Store {
   }
 
   setTunnelPort(key: string, port: number): void {
-    this.data.tunnelPorts[key] = port
-    this.save()
+    this.save({ ...this.data, tunnelPorts: { ...this.data.tunnelPorts, [key]: port } })
   }
 
   usedTunnelPorts(): Set<number> {
@@ -465,8 +465,7 @@ class Store {
 
   setBilling(cfg: GcpBillingConfig): GcpBillingConfig {
     const merged = mergeBillingSecrets(cfg, this.data.billing)
-    this.data.billing = merged
-    this.save()
+    this.save({ ...this.data, billing: merged })
     return merged
   }
 
@@ -475,8 +474,7 @@ class Store {
   }
 
   setBillingSummary(summary: GcpBillingSummary | null): void {
-    this.data.billingSummary = summary
-    this.save()
+    this.save({ ...this.data, billingSummary: summary })
   }
 
   get cloudBillingAccounts(): CloudBillingAccount[] {
@@ -539,7 +537,6 @@ class Store {
       cloudBillingSummaries: nextSummaries
     }
     this.save(nextData)
-    this.data = nextData
     return cleaned
   }
 
@@ -559,8 +556,6 @@ class Store {
       cloudBillingSummaries: nextSummaries
     }
     this.save(nextData)
-    this.data = nextData
-    for (const f of CLOUD_SECRET_FIELDS) this.undecrypted.delete(`cloud:${id}:${f}`)
   }
 
   get cloudBillingSummaries(): Record<string, CloudBillingSummary> {
@@ -574,7 +569,6 @@ class Store {
     }
     const nextData: StoreData = { ...this.data, cloudBillingSummaries: nextSummaries }
     this.save(nextData)
-    this.data = nextData
   }
 
   deleteCloudBillingSummary(id: string): void {
@@ -583,7 +577,6 @@ class Store {
     delete nextSummaries[id]
     const nextData: StoreData = { ...this.data, cloudBillingSummaries: nextSummaries }
     this.save(nextData)
-    this.data = nextData
   }
 }
 
