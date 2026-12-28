@@ -7,6 +7,7 @@ Python 3.7+ standard library only. Linux target (importable on Windows for unit 
 
 import argparse
 import concurrent.futures
+import hashlib
 import hmac
 import http.client
 import ipaddress
@@ -3282,7 +3283,7 @@ class AgentState:
             lookup[svc["id"]] = svc
 
         # 4. Manual services from config
-        for svc in self._discover_manual_services():
+        for svc in self._discover_manual_services(existing_ids=set(lookup.keys())):
             if svc["id"] in hidden_set or svc["name"] in hidden_set:
                 continue
             services.append(svc)
@@ -3781,11 +3782,16 @@ class AgentState:
 
         return results
 
-    def _discover_manual_services(self) -> List[Dict[str, Any]]:
+    def _discover_manual_services(self, existing_ids: Optional[set] = None) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         manual_list = self.config.get("manual_services") or []
         if not isinstance(manual_list, list):
             return results
+
+        parsed_entries: List[Dict[str, Any]] = []
+        auto_base_counts: Dict[str, int] = {}
+        auto_port_counts: Dict[str, int] = {}
+        reserved_for_auto: set = set(existing_ids or ())
 
         for item in manual_list:
             if not isinstance(item, dict):
@@ -3796,12 +3802,81 @@ class AgentState:
                 if port <= 0:
                     continue
                 slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", raw_name.lower()).strip("-") or str(port)
-                service_id = str(item.get("id") or "manual:{}".format(slug))
+                explicit_id = str(item.get("id") or "").strip()
+                base_id = "manual:{}".format(slug)
+                port_id = "{}-{}".format(base_id, port)
                 scheme = str(item.get("scheme") or "http").lower()
                 path = str(item.get("path") or "/")
                 kind = str(item.get("kind") or "custom")
                 category = str(item.get("category") or "app")
+                if explicit_id:
+                    reserved_for_auto.add(explicit_id)
+                else:
+                    auto_base_counts[base_id] = auto_base_counts.get(base_id, 0) + 1
+                    auto_port_counts[port_id] = auto_port_counts.get(port_id, 0) + 1
+                parsed_entries.append(
+                    {
+                        "raw_name": raw_name,
+                        "port": port,
+                        "slug": slug,
+                        "explicit_id": explicit_id,
+                        "base_id": base_id,
+                        "port_id": port_id,
+                        "scheme": scheme,
+                        "path": path,
+                        "kind": kind,
+                        "category": category,
+                    }
+                )
+            except Exception as exc:
+                logger.debug("Error parsing manual service: %s", exc)
+                continue
 
+        used_ids: set = set(existing_ids or ())
+        for entry in parsed_entries:
+            try:
+                raw_name = entry["raw_name"]
+                port = entry["port"]
+                slug = entry["slug"]
+                explicit_id = entry["explicit_id"]
+                base_id = entry["base_id"]
+                port_id = entry["port_id"]
+                scheme = entry["scheme"]
+                path = entry["path"]
+                kind = entry["kind"]
+                category = entry["category"]
+
+                if explicit_id:
+                    if explicit_id in used_ids:
+                        logger.error(
+                            "Duplicate or conflicting explicit manual_services id %r (name=%r, port=%d); skipping",
+                            explicit_id,
+                            raw_name,
+                            port,
+                        )
+                        continue
+                    service_id = explicit_id
+                else:
+                    if auto_base_counts.get(base_id, 0) == 1 and base_id not in reserved_for_auto:
+                        service_id = base_id
+                    elif (
+                        auto_port_counts.get(port_id, 0) == 1
+                        and port_id not in reserved_for_auto
+                        and port_id not in used_ids
+                    ):
+                        service_id = port_id
+                    else:
+                        sig = hashlib.sha256(
+                            "{}|{}|{}|{}".format(raw_name, port, scheme, path).encode("utf-8")
+                        ).hexdigest()[:6]
+                        cand = "{}-{}".format(port_id, sig)
+                        n = 2
+                        while cand in used_ids or cand in reserved_for_auto:
+                            cand = "{}-{}-{}".format(port_id, sig, n)
+                            n += 1
+                        service_id = cand
+
+                used_ids.add(service_id)
                 ports = [
                     {
                         "port": port,

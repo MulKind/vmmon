@@ -1246,6 +1246,72 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
         ne = vmmon_agent.match_fingerprint(image="prom/node-exporter:v1.8")
         self.assertEqual((ne["matched"], ne["kind"], ne["category"]), (True, "node-exporter", "monitoring"))
 
+    def test_r10_manual_service_ids_unique_stable_and_validate_explicit_duplicates(self) -> None:
+        # 1. Single unique manual service keeps legacy ID 'manual:api'
+        st_single = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [{"name": "API", "port": 8080}],
+        })
+        svcs = st_single._discover_manual_services()
+        self.assertEqual([s["id"] for s in svcs], ["manual:api"])
+
+        # 2. Same name on different ports -> unique, order-independent IDs
+        st_ab = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "API", "port": 8080},
+                {"name": "API", "port": 8081},
+            ],
+        })
+        st_ba = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "API", "port": 8081},
+                {"name": "API", "port": 8080},
+            ],
+        })
+        by_port_ab = {s["ports"][0]["port"]: s["id"] for s in st_ab._discover_manual_services()}
+        by_port_ba = {s["ports"][0]["port"]: s["id"] for s in st_ba._discover_manual_services()}
+        self.assertEqual(len(set(by_port_ab.values())), 2)
+        self.assertEqual(by_port_ab, by_port_ba)
+
+        # 3. Normalized slug collisions ('My API' vs 'my-api') -> unique IDs
+        st_norm = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "My API", "port": 9001},
+                {"name": "my-api", "port": 9002},
+            ],
+        })
+        norm_ids = [s["id"] for s in st_norm._discover_manual_services()]
+        self.assertEqual(len(set(norm_ids)), 2)
+
+        # 4. Collision with already-discovered service ID
+        st_auto_col = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"name": "api", "port": 8080},
+                {"id": "docker:nginx", "name": "Nginx Manual", "port": 8088},
+            ],
+        })
+        with self.assertLogs(vmmon_agent.logger, level="ERROR") as logs:
+            col_svcs = st_auto_col._discover_manual_services(existing_ids={"manual:api", "docker:nginx"})
+        self.assertEqual([s["id"] for s in col_svcs], ["manual:api-8080"])
+        self.assertTrue(any("docker:nginx" in m for m in logs.output))
+
+        # 5. Explicit duplicate manual IDs emit a clear configuration error and do not emit duplicates
+        st_dup = vmmon_agent.AgentState({
+            "port": 9527,
+            "manual_services": [
+                {"id": "manual:shared", "name": "One", "port": 8080},
+                {"id": "manual:shared", "name": "Two", "port": 8081},
+            ],
+        })
+        with self.assertLogs(vmmon_agent.logger, level="ERROR") as logs2:
+            dup_svcs = st_dup._discover_manual_services()
+        self.assertEqual([s["id"] for s in dup_svcs], ["manual:shared"])
+        self.assertTrue(any("manual:shared" in m for m in logs2.output))
+
 
 if __name__ == "__main__":
     unittest.main()
