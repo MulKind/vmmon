@@ -123,20 +123,20 @@ Optional, low priority:
 
 ---
 
-## Round 2: open
+## Round 2: merged
 
 ### Gemini: monitoring
 
 | ID | Task | Status |
 |---|---|---|
-| D3, parts 1 and 2 | Actions must not block metrics | todo |
-| D4 | Notify again after a real recovery | todo |
-| R04, main process | Clear old data when a VM points to a different host | todo |
-| R05, main process | Do not count the same sample twice for alerts | todo |
-| R08 | Use the chosen port when installing the agent for the first time | todo |
-| R03, callers | In `deleteVm` and `deleteAccount`, save first, then stop connections and timers. Fix callers listed by GPT | todo |
-| E4 | Clear message for servers that need a second factor | todo |
-| E6 | Remember alert times across restarts (needs a small addition to `store.ts`, requested from GPT) | todo |
+| D3, parts 1 and 2 | Actions must not block metrics | done |
+| D4 | Notify again after a real recovery | done |
+| R04, main process | Clear old data when a VM points to a different host | done |
+| R05, main process | Do not count the same sample twice for alerts | done |
+| R08 | Use the chosen port when installing the agent for the first time | done |
+| R03, callers | In `deleteVm` and `deleteAccount`, save first, then stop connections and timers. Fix callers listed by GPT | done |
+| E4 | Clear message for servers that need a second factor | done |
+| E6 | Remember alert times across restarts (needs a small addition to `store.ts`, requested from GPT) | done |
 
 - **R04 contract:** when `host`, `port` or `kind` changes, clear `info` and `services` and send the new event `vm:reset` with the VM ID.
   Expose it in preload as `onVmReset`. A normal reconnect to the same host must not send it.
@@ -147,14 +147,43 @@ Optional, low priority:
 
 | ID | Task | Status |
 |---|---|---|
-| R09 (same as E1) | Logs of the previous service, polling when the log tab is closed | todo |
-| R04, interface | On `vm:reset`, clear metrics, services, history and tabs of that VM | todo |
-| R05, interface | Do not add a sample with the same `ts` to the chart | todo |
-| D5, interface | Show `已保存` when `refreshed` is false | todo |
-| E2 | Ask before discarding input in the VM and billing forms | todo |
-| E3, part 2 | Disable chart windows that have too little data | todo |
-| E12 | Leave demo accounts out of real totals | todo |
-| E13 | Reset the 异常 filter when nothing is wrong any more | todo |
+| R09 (same as E1) | Logs of the previous service, polling when the log tab is closed | done |
+| R04, interface | On `vm:reset`, clear metrics, services, history and tabs of that VM | done |
+| R05, interface | Do not add a sample with the same `ts` to the chart | done |
+| D5, interface | Show `已保存` when `refreshed` is false | done |
+| E2 | Ask before discarding input in the VM and billing forms | done |
+| E3, part 2 | Disable chart windows that have too little data | done |
+| E12 | Leave demo accounts out of real totals | done |
+| E13 | Reset the 异常 filter when nothing is wrong any more | done |
+
+---
+
+## Review of round 2 (Claude, 2026-12-28)
+
+Reviewed: `fix2/gemini` at `b6fb89d` and `fix2/gpt` at `846c53d`. They merge without conflicts. Combined, typecheck, build and all tests
+pass: 43 agent and 94 desktop tests. The app window, real servers and real cloud accounts were not tested.
+
+**Result:** Gemini fixed G1–G3 (`2c5490b`, `3140a90`, `c6e640b`) and GPT fixed G4 (`88cca2f`). Claude reviewed them, and both branches are
+merged into local `main` as `d6fbf70`. The merge result passes typecheck, build, 43 agent and 99 desktop tests. The G1–G3 tests fail with
+the old code. Login with ed25519 and RSA keys was also checked against a local test server.
+
+### Fixes for Gemini, on `fix2/gemini` (all done)
+
+| ID | Problem | Solution |
+|---|---|---|
+| G1 | **An action can run on the wrong server.** Actions wait in a queue per VM, and the target is looked up only when they start. In a test, a "stop" queued for host A ran on host B after the VM's address was changed | Remember host, port and kind when the user clicks. If they differ when the action starts, or the VM was deleted, reject it with a clear message |
+| G2 | **Key and ssh-agent login no longer tries `none` first.** Servers that let users in with `none` worked before and now fail with "All configured authentication methods failed" | Try `none` first, then the key or agent once. Keep the second-factor check |
+| G3 | Every failed action also causes an unhandled promise rejection, because nobody handles the stored `tail` promise | Store a version with a `catch`. The caller must still get the error |
+
+### Fix for GPT, on `fix2/gpt` (done)
+
+| ID | Problem | Solution |
+|---|---|---|
+| G4 | **E6 has no effect yet.** Gemini's `notifier.ts` can save and load alert times, but nothing calls `setCooldownPersistence` or `loadCooldowns`. The request never reached GPT | First run `git merge fix2/gemini`. Add an optional `alertCooldowns` map to the stored data in `store.ts`, tolerate a damaged value, and connect both functions in `index.ts` after `store.load()` and before `manager.init()` and `cloudBillingManager.init()`. It must not appear in exported settings |
+
+One commit per fix, each with a test. For G4, test a real save, reload and suppressed alert.
+
+Optional, low priority: when the agent keeps sending the same sample for more than 15 s, the app shows old values without saying so.
 
 ---
 
@@ -165,8 +194,8 @@ Optional, low priority:
 | V1 | Check `REVIEW.md` against the code and merge both lists | done |
 | V2 | Review round 1: read each commit, run all checks, try to break the new code | done |
 | V3 | Check that both round 1 branches work together in a temporary worktree | done |
-| V4 | Review round 2 in the same way | todo |
-| V5 | Prepare the version bump (Agent 0.3.10, app 2.2.6) and release notes | todo |
+| V4 | Review round 2 in the same way | done |
+| V5 | Prepare the version bump (Agent 0.3.10, app 2.2.6) and [release notes](releases/v2.2.6.md) | done |
 
 V5 is the one time Claude edits version files. Claude does not fix findings in someone else's files; they go back to the owner of the task.
 
@@ -174,7 +203,7 @@ V5 is the one time Claude edits version files. Claude does not fix findings in s
 
 - [x] Commit `docs/TASKS.md`, `docs/REVIEW.md` and `docs/fix-plan/` first. New worktrees do not contain uncommitted files.
 - [x] After round 1, tell Claude to review, then merge.
-- [ ] After round 2, tell Claude to review (V4).
+- [x] After round 2, tell Claude to review (V4).
 - [ ] Before release, go through the manual checklist in `FIX_PLAN_2.md` and test on a real VM and real cloud accounts.
 - [ ] Optional: the three decisions at the end of `FIX_PLAN_2.md`. The defaults apply until then.
 
