@@ -1202,6 +1202,50 @@ class TestServiceVisibilityAndProbeHost(unittest.TestCase):
         )
         self.assertEqual(fp_es["web"]["port"], 19200)
 
+    def test_d2_companion_tools_exporters_and_cmdline_url_stripping(self) -> None:
+        me = vmmon_agent.match_fingerprint(image="mongo-express:1.0", ports=[{"port": 8081, "host_port": 8081, "proto": "tcp"}])
+        self.assertEqual((me["matched"], me["kind"], me["category"], me["web"]["port"]), (True, "mongo-express", "app", 8081))
+
+        rc = vmmon_agent.match_fingerprint(image="rediscommander/redis-commander:latest", ports=[{"port": 8081, "host_port": 8081, "proto": "tcp"}])
+        self.assertEqual((rc["matched"], rc["kind"], rc["category"], rc["web"]["port"]), (True, "redis-commander", "app", 8081))
+
+        ri = vmmon_agent.match_fingerprint(image="redis/redisinsight:latest", ports=[{"port": 5540, "host_port": 5540, "proto": "tcp"}])
+        self.assertEqual((ri["matched"], ri["kind"], ri["category"], ri["web"]["port"]), (True, "redisinsight", "app", 5540))
+
+        lk = vmmon_agent.match_fingerprint(image="grafana/loki:3.0")
+        self.assertEqual((lk["matched"], lk["kind"], lk["category"], lk["web"]), (True, "loki", "monitoring", None))
+
+        pt = vmmon_agent.match_fingerprint(image="grafana/promtail:3.0")
+        self.assertEqual((pt["matched"], pt["kind"], pt["category"], pt["web"]), (True, "promtail", "monitoring", None))
+
+        gr = vmmon_agent.match_fingerprint(image="gitea/act_runner:latest")
+        self.assertEqual((gr["matched"], gr["kind"], gr["category"], gr["web"]), (True, "gitea-runner", "app", None))
+        gr2 = vmmon_agent.match_fingerprint(unit="gitea-runner.service")
+        self.assertEqual((gr2["matched"], gr2["kind"], gr2["category"], gr2["web"]), (True, "gitea-runner", "app", None))
+
+        # Exporters (other than node-exporter) are unmatched monitoring exporters with no web
+        re_exp = vmmon_agent.match_fingerprint(image="oliver006/redis_exporter:v1.58", process="redis_exporter")
+        self.assertEqual((re_exp["matched"], re_exp["kind"], re_exp["category"], re_exp["web"]), (False, "exporter", "monitoring", None))
+        pg_exp = vmmon_agent.match_fingerprint(unit="postgres-exporter.service")
+        self.assertEqual((pg_exp["matched"], pg_exp["kind"], pg_exp["category"], pg_exp["web"]), (False, "exporter", "monitoring", None))
+
+        # URLs in cmdline must not misidentify an app as redis/postgres/mysql
+        app_with_url = vmmon_agent.match_fingerprint(
+            process="myworker",
+            cmdline="myworker --broker redis://127.0.0.1:6379/0 --db postgres://u:p@db/app",
+            ports=[{"port": 8125, "host_port": 8125, "proto": "tcp"}],
+        )
+        self.assertFalse(app_with_url["matched"])
+        self.assertEqual(app_with_url["kind"], "unknown")
+
+        # Existing core fingerprints stay unchanged
+        self.assertEqual(vmmon_agent.match_fingerprint(image="redis:7")["kind"], "redis")
+        self.assertEqual(vmmon_agent.match_fingerprint(image="mongo:7")["kind"], "mongodb")
+        self.assertEqual(vmmon_agent.match_fingerprint(image="grafana/grafana:11")["kind"], "grafana")
+        self.assertEqual(vmmon_agent.match_fingerprint(image="gitea/gitea:1")["kind"], "gitea")
+        ne = vmmon_agent.match_fingerprint(image="prom/node-exporter:v1.8")
+        self.assertEqual((ne["matched"], ne["kind"], ne["category"]), (True, "node-exporter", "monitoring"))
+
 
 if __name__ == "__main__":
     unittest.main()

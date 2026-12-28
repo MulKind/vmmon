@@ -1094,6 +1094,55 @@ def demux_docker_logs(data: bytes) -> List[str]:
 #   generic: bool (True for generic runtimes like nodejs/python/java matched only if no specific app matched)
 
 FINGERPRINTS: List[Dict[str, Any]] = [
+    # Companion UIs, log shippers & runners (must precede their base DB/monitoring/git tokens)
+    {
+        "kind": "mongo-express",
+        "display_name": "Mongo Express",
+        "category": "app",
+        "tokens": ("mongo-express",),
+        "ports": (8081,),
+        "web": {"port": 8081, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "redis-commander",
+        "display_name": "Redis Commander",
+        "category": "app",
+        "tokens": ("redis-commander",),
+        "ports": (8081,),
+        "web": {"port": 8081, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "redisinsight",
+        "display_name": "RedisInsight",
+        "category": "app",
+        "tokens": ("redisinsight",),
+        "ports": (5540,),
+        "web": {"port": 5540, "scheme": "http", "path": "/"},
+    },
+    {
+        "kind": "loki",
+        "display_name": "Loki",
+        "category": "monitoring",
+        "tokens": ("loki",),
+        "ports": (),
+        "web": None,
+    },
+    {
+        "kind": "promtail",
+        "display_name": "Promtail",
+        "category": "monitoring",
+        "tokens": ("promtail",),
+        "ports": (),
+        "web": None,
+    },
+    {
+        "kind": "gitea-runner",
+        "display_name": "Gitea Runner",
+        "category": "app",
+        "tokens": ("act_runner", "act-runner", "gitea-runner"),
+        "ports": (),
+        "web": None,
+    },
     # Panels
     {
         "kind": "portainer",
@@ -1755,7 +1804,24 @@ def match_fingerprint(
             unit_clean = unit_clean[:-8]
 
     proc_clean = (process or "").strip().lower()
-    cmd_clean = (cmdline or "").strip().lower()
+    cmd_clean = re.sub(r"[a-z][a-z0-9+.-]*://\S+", " ", (cmdline or "").strip().lower())
+
+    # Treat *-exporter / *_exporter images, units and processes (except node-exporter) as monitoring exporters
+    img_base = img_clean.split("/")[-1] if img_clean else ""
+    for candidate in (img_base, unit_clean, proc_clean):
+        if not candidate:
+            continue
+        if candidate.endswith("-exporter") or candidate.endswith("_exporter"):
+            if candidate in ("node-exporter", "node_exporter", "prometheus-node-exporter"):
+                break
+            fallback_name = unit_clean or proc_clean or img_base or "Exporter"
+            return {
+                "matched": False,
+                "kind": "exporter",
+                "display_name": prettify_service_name(fallback_name),
+                "category": "monitoring",
+                "web": None,
+            }
 
     specific_fps = [fp for fp in FINGERPRINTS if not fp.get("generic")]
     generic_fps = [fp for fp in FINGERPRINTS if fp.get("generic")]
