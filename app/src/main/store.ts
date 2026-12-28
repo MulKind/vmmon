@@ -143,6 +143,9 @@ function cloudBinding(acc: CloudBillingAccount): string {
   }
   return JSON.stringify([
     acc.provider,
+    acc.gcpProjectId,
+    acc.gcpBillingAccountId,
+    acc.gcpServiceAccountEmail,
     acc.awsAccessKeyId,
     acc.azureTenantId,
     acc.azureClientId,
@@ -269,7 +272,7 @@ class Store {
           const b = this.data.billing
           const hasLegacyGcp =
             b.mode !== 'unconfigured' ||
-            Boolean(b.serviceAccountJson) ||
+            Boolean(raw.billing?.serviceAccountJson) ||
             Boolean(b.projectId) ||
             (b.creditGrants && b.creditGrants.length > 0)
           if (hasLegacyGcp) {
@@ -291,6 +294,13 @@ class Store {
               gcpBillingAccountId: b.billingAccountId,
               gcpServiceAccountJson: b.serviceAccountJson,
               gcpServiceAccountEmail: b.serviceAccountEmail
+            }
+            if (failedBillingSecret && raw.billing?.serviceAccountJson) {
+              // Move the locked ciphertext to the same account as a successful migration.
+              this.undecrypted.set(`cloud:${migratedId}:gcpServiceAccountJson`, {
+                raw: raw.billing.serviceAccountJson,
+                binding: cloudBinding(migratedAcc)
+              })
             }
             this.data.cloudBillingAccounts = [migratedAcc]
             if (this.data.billingSummary) {
@@ -348,7 +358,7 @@ class Store {
     return kept.raw
   }
 
-  private save(data: StoreData): void {
+  private save(data: StoreData, clearGcpKeyFor?: string): void {
     if (this.saveBlockedReason) throw new Error(this.saveBlockedReason)
     const retained: typeof this.undecrypted = new Map()
     const out: StoreData = {
@@ -366,7 +376,10 @@ class Store {
       },
       cloudBillingAccounts: (data.cloudBillingAccounts || []).map((acc) => {
         const c: CloudBillingAccount = { ...acc }
-        for (const f of CLOUD_SECRET_FIELDS) c[f] = this.secretForDisk(retained, c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
+        for (const f of CLOUD_SECRET_FIELDS) {
+          if (f === 'gcpServiceAccountJson' && acc.id === clearGcpKeyFor && !c[f]) continue
+          c[f] = this.secretForDisk(retained, c[f], `cloud:${acc.id}:${f}`, cloudBinding(acc))
+        }
         return c
       })
     }
@@ -536,14 +549,14 @@ class Store {
       cloudBillingAccounts: nextAccounts,
       cloudBillingSummaries: nextSummaries
     }
-    this.save(nextData)
+    this.save(nextData, preMergedAcc.clearGcpKey ? cleaned.id : undefined)
     return cleaned
   }
 
   upsertCloudBillingAccount(acc: CloudBillingAccount): CloudBillingAccount {
     const existing = this.getCloudBillingAccount(acc.id)
     const merged = mergeCloudBillingSecrets(acc, existing)
-    return this.commitCloudBillingAccount(merged, undefined)
+    return this.commitCloudBillingAccount({ ...merged, clearGcpKey: acc.clearGcpKey }, undefined)
   }
 
   deleteCloudBillingAccount(id: string): void {

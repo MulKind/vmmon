@@ -56,3 +56,32 @@ it('R03: a failed replacement retains undecrypted ciphertext', () => {
   store.setTunnelPort('v|a', 21000)
   assert.equal(disk().vms[0].password, 'enc:RXRlc3Q=')
 })
+
+const legacy = { billing: { mode: 'bigquery', projectId: 'sample', serviceAccountJson: 'enc:RXRlc3Q=' } }
+it('R01: locked legacy migration preserves ciphertext across saves and unlock', () => {
+  stub.__decryptFails = true
+  load(legacy)
+  store.setTunnelPort('v|s', 21000)
+  assert.equal(disk().cloudBillingAccounts[0].gcpServiceAccountJson, legacy.billing.serviceAccountJson)
+  store.load()
+  store.setSettings(store.settings)
+  stub.__decryptFails = false
+  store.load()
+  assert.equal(store.getCloudBillingAccount('gcp-primary')?.gcpServiceAccountJson, 'test')
+})
+
+it('R01: even a legacy key without project metadata survives migration', () => {
+  stub.__decryptFails = true
+  load({ billing: { serviceAccountJson: legacy.billing.serviceAccountJson } })
+  store.setSettings(store.settings)
+  assert.equal(disk().cloudBillingAccounts[0]?.gcpServiceAccountJson, legacy.billing.serviceAccountJson)
+})
+
+it('R01: do not restore a locked key after explicit clear or account change', () => {
+  stub.__decryptFails = true
+  for (const patch of [{ clearGcpKey: true }, { gcpProjectId: 'another' }, { gcpServiceAccountEmail: 'other@example.invalid' }]) {
+    load(legacy)
+    store.upsertCloudBillingAccount({ ...store.cloudBillingAccounts[0], ...patch })
+    assert.equal(disk().cloudBillingAccounts[0].gcpServiceAccountJson, undefined)
+  }
+})
