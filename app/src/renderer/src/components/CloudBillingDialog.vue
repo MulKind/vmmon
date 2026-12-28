@@ -232,7 +232,7 @@ async function save(): Promise<void> {
     else state.cloudBillingAccounts.push(res.account)
     if (res.summary) state.cloudBillingSummaries[res.account.id] = res.summary
     else delete state.cloudBillingSummaries[res.account.id]
-    toast(`已保存「${res.account.name}」并完成同步`, 'ok')
+    toast(res.refreshed ? `已保存「${res.account.name}」并完成同步` : '已保存', 'ok')
     emit('saved', res.account.id)
     emit('close')
   } catch (e) {
@@ -719,7 +719,7 @@ async function removeAccount(): Promise<void> {
         <span class="grow" />
         <button @click="emit('close')">取消</button>
         <button class="primary" :disabled="saving" @click="save">
-          {{ saving ? '正在连接并同步…' : '保存并同步账单' }}
+          {{ saving ? '正在保存…' : '保存账单账户' }}
         </button>
       </footer>
     </template>

@@ -575,7 +575,7 @@ function registerIpc(): void {
     const res = await cloudBillingManager.saveAccount(incoming)
     if (consumedToken) stagedServiceAccounts.delete(consumedToken)
     updateTrayMenu()
-    return { account: redactCloudBillingAccount(res.account), summary: res.summary }
+    return { account: redactCloudBillingAccount(res.account), summary: res.summary, refreshed: res.refreshed }
   })
 
   ipcMain.handle('cloudBilling:delete', (_e, id: string) => {

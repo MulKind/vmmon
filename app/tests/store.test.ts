@@ -252,3 +252,16 @@ it('R05: repeated server timestamps consume just one history point per VM', asyn
   assert.deepEqual(ui.state.history.first.map(s => s.t), [12000, 13000])
   assert.equal(ui.state.history.second.length, 1)
 })
+
+it('D5: a cached summary does not imply a fresh synchronization', async () => {
+  const account = { id: 'example', name: 'Example', provider: 'aws', mode: 'demo' }
+  const messages: string[] = []
+  for (const refreshed of [false, true]) {
+    const { vm, stop } = setupView('components/CloudBillingDialog', { account }, {
+      saveCloudBillingAccount: async () => ({ account, summary: { fetchedAt: 42 }, refreshed })
+    }, { toast: (message: string) => messages.push(message) })
+    await vm.save()
+    stop()
+  }
+  assert.deepEqual(messages, ['已保存', '已保存「Example」并完成同步'])
+})
