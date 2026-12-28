@@ -594,6 +594,30 @@ describe('refreshAll', () => {
     assert.equal(azSum.dailyTrend.some((d) => d.date === '2026-11-10'), false)
   })
 
+  it('starts Azure daily query at earlier of prevMonthStart and thirtyDaysAgo so previous month is complete (F1)', async () => {
+    const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
+      computeAzureDailyQueryStart: (cal: unknown, grants?: unknown[]) => string
+    }
+    const signers = (await import('../src/main/cloudSigners.ts')) as unknown as {
+      billingCalendar: (d: Date, o: number) => { prevMonthStart: string; thirtyDaysAgo: string; today: string }
+    }
+    // On Dec 28, thirtyDaysAgo is 2026-11-29 while prevMonthStart is 2026-11-01
+    const dec28 = signers.billingCalendar(new Date('2026-12-28T12:00:00Z'), 0)
+    assert.equal(dec28.thirtyDaysAgo, '2026-11-29')
+    assert.equal(dec28.prevMonthStart, '2026-11-01')
+    assert.equal(mod.computeAzureDailyQueryStart(dec28, []), '2026-11-01')
+
+    // Earlier baselineDate still extends the range
+    assert.equal(
+      mod.computeAzureDailyQueryStart(dec28, [{ id: 'g1', name: 'G', totalAmount: 100, baselineDate: '2026-08-15' }]),
+      '2026-08-15'
+    )
+
+    // On March 1 (non-leap year), thirtyDaysAgo is 2026-01-31 which is earlier than prevMonthStart 2026-02-01
+    const mar1 = signers.billingCalendar(new Date('2026-03-01T12:00:00Z'), 0)
+    assert.equal(mod.computeAzureDailyQueryStart(mar1, []), mar1.thirtyDaysAgo)
+  })
+
   it('allows offline rename without fetching, still fetches on secret change, and skips fresh startup refreshes (D5)', async () => {
     const mod = (await import('../src/main/cloudBilling.ts')) as unknown as {
       shouldRefreshBillingOnInit: (acc: unknown, summary: unknown, nowMs?: number) => boolean

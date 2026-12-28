@@ -639,6 +639,15 @@ export function buildAzureSummaryFromRows(
   })
 }
 
+export function computeAzureDailyQueryStart(cal: BillingCalendar, grants: CreditGrant[] = []): string {
+  let dailyStart = cal.prevMonthStart < cal.thirtyDaysAgo ? cal.prevMonthStart : cal.thirtyDaysAgo
+  for (const g of grants) {
+    const b = (g.baselineDate || '').trim()
+    if (b && b <= cal.today && b < dailyStart) dailyStart = b
+  }
+  return dailyStart
+}
+
 async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<CloudBillingSummary> {
   const subId = (acc.azureSubscriptionId || '').trim()
   if (!subId) throw new Error('请填写 Azure Subscription ID')
@@ -661,11 +670,7 @@ async function fetchAzureAccountSummary(acc: CloudBillingAccount): Promise<Cloud
     return json as Record<string, unknown>
   }
 
-  let dailyStart = cal.thirtyDaysAgo
-  for (const g of acc.creditGrants || []) {
-    const b = (g.baselineDate || '').trim()
-    if (b && b <= cal.today && b < dailyStart) dailyStart = b
-  }
+  const dailyStart = computeAzureDailyQueryStart(cal, acc.creditGrants || [])
   const chunks = splitDateRangeMonths(dailyStart, cal.today, 12)
 
   const [dailyChunks, svcData] = await Promise.all([
